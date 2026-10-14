@@ -1,0 +1,120 @@
+"""Connector registry: discovers plugins by entry point and opens adapters behind their ports.
+
+Connectors are addressed like aisuite addresses models: `"<connector>:<account>"`, for
+example `"alpaca:paper"` or `"ibkr:main"`. The account part is a user-chosen label.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from importlib.metadata import EntryPoint, entry_points
+from typing import Any
+
+from ..core.ports import PORT_PROTOCOLS
+from .descriptor import Connector, ConnectorDescriptor, Mode
+
+log = logging.getLogger(__name__)
+
+ENTRY_POINT_GROUP = "opentrader.connectors"
+
+
+class ConnectorError(Exception):
+    pass
+
+
+class UnknownConnectorError(ConnectorError, KeyError):
+    pass
+
+
+class PortMismatchError(ConnectorError, TypeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ConnectorRef:
+    connector: str
+    account: str | None = None
+
+    @classmethod
+    def parse(cls, ref: str) -> ConnectorRef:
+        connector, sep, account = (ref or "").strip().partition(":")
+        if not connector or (sep and not account):
+            raise ValueError(f"invalid connector ref {ref!r} (expected 'connector[:account]')")
+        return cls(connector.lower(), account or None)
+
+    def __str__(self) -> str:
+        return f"{self.connector}:{self.account}" if self.account else self.connector
+
+
+@dataclass(frozen=True)
+class DiscoveryError:
+    entry_point: str
+    error: str
+
+
+class ConnectorRegistry:
+    def __init__(self) -> None:
+        self._connectors: dict[str, Connector] = {}
+        self.discovery_errors: list[DiscoveryError] = []
+
+    def register(self, connector: Connector, *, replace: bool = False) -> None:
+        if not isinstance(connector, Connector):
+            raise TypeError(f"{connector!r} does not implement the Connector contract")
+        cid = connector.descriptor.id
+        if cid in self._connectors and not replace:
+            raise ConnectorError(f"connector {cid!r} is already registered")
+        self._connectors[cid] = connector
+
+    def discover(self, eps: Iterable[EntryPoint] | None = None) -> list[str]:
+        """Load connectors from installed plugins. A broken plugin is recorded, not fatal."""
+        found: list[str] = []
+        for ep in entry_points(group=ENTRY_POINT_GROUP) if eps is None else eps:
+            try:
+                obj = ep.load()
+                connector = obj() if isinstance(obj, type) else obj
+                self.register(connector)
+                found.append(connector.descriptor.id)
+            except Exception as exc:  # one broken plugin must not break the rest
+                log.warning("failed to load connector %s: %s", ep.name, exc)
+                self.discovery_errors.append(
+                    DiscoveryError(ep.name, f"{type(exc).__name__}: {exc}")
+                )
+        return found
+
+    def get(self, connector_id: str) -> Connector:
+        try:
+            return self._connectors[connector_id.lower()]
+        except KeyError:
+            known = ", ".join(sorted(self._connectors)) or "none"
+            raise UnknownConnectorError(
+                f"unknown connector {connector_id!r} (installed: {known})"
+            ) from None
+
+    def descriptors(self) -> list[ConnectorDescriptor]:
+        return [c.descriptor for c in self._connectors.values()]
+
+    def open(self, ref: str | ConnectorRef, credentials: Mapping[str, str], mode: Mode) -> Any:
+        """Open an adapter and verify it implements every port its descriptor declares."""
+        parsed = ConnectorRef.parse(ref) if isinstance(ref, str) else ref
+        connector = self.get(parsed.connector)
+        desc = connector.descriptor
+        if mode not in desc.modes:
+            raise ConnectorError(f"connector {desc.id!r} does not support {mode} mode")
+        adapter = connector.open(credentials, mode)
+        check_ports(adapter, desc)
+        return adapter
+
+
+def check_ports(adapter: Any, descriptor: ConnectorDescriptor) -> None:
+    missing = [
+        port.value
+        for port in descriptor.ports
+        if port in PORT_PROTOCOLS and not isinstance(adapter, PORT_PROTOCOLS[port])
+    ]
+    if missing:
+        raise PortMismatchError(
+            f"connector {descriptor.id!r} declares {', '.join(sorted(missing))} "
+            "but its adapter does not implement them"
+        )
