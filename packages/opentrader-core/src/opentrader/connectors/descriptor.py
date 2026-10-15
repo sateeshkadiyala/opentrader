@@ -66,6 +66,9 @@ class Connector(Protocol):
         """Make one real read call to confirm the credentials work."""
         ...
 
-    def open(self, credentials: Mapping[str, str], mode: Mode) -> Any:
-        """Return an adapter implementing every port in `descriptor.ports`."""
+    def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> Any:
+        """Return an adapter implementing every port in `descriptor.ports`.
+
+        `context` carries harness services, for example `market_data` for a simulated broker.
+        """
         ...

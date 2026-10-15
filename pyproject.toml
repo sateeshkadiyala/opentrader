@@ -21,6 +21,7 @@ select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["packages"]
+addopts = "--import-mode=importlib"
 
 [tool.ruff.lint.isort]
 known-first-party = ["opentrader"]

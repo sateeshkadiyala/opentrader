@@ -1,0 +1,85 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+from opentrader_yfinance import YFinanceConnector, YFinanceMarketData
+
+from opentrader.connectors import Connector, ConnectorRegistry
+from opentrader.core import Instrument, MarketDataPort, Timeframe
+
+AAPL = Instrument("AAPL")
+
+
+class FakeTicker:
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self.fast_info = SimpleNamespace(last_price=231.456789)
+        self.calls = []
+
+    def history(self, **kwargs):
+        self.calls.append(kwargs)
+        index = pd.DatetimeIndex(
+            [datetime(2026, 10, 13, tzinfo=UTC), datetime(2026, 10, 14, tzinfo=UTC)]
+        )
+        return pd.DataFrame(
+            {
+                "Open": [230.0, 231.0],
+                "High": [232.0, 233.5],
+                "Low": [229.1, 230.2],
+                "Close": [231.0, 232.75],
+                "Volume": [1_000_000, 1_200_000],
+            },
+            index=index,
+        )
+
+
+def make():
+    tickers = {}
+
+    def factory(symbol):
+        return tickers.setdefault(symbol, FakeTicker(symbol))
+
+    return YFinanceMarketData(factory), tickers
+
+
+def test_adapter_implements_market_data_port():
+    data, _ = make()
+    assert isinstance(data, MarketDataPort)
+
+
+def test_quote_uses_last_price():
+    data, _ = make()
+    quote = data.quote(AAPL)
+    assert quote.last == Decimal("231.456789") and quote.bid is None
+
+
+def test_quote_without_price_raises():
+    data, tickers = make()
+    tickers["AAPL"] = FakeTicker("AAPL")
+    tickers["AAPL"].fast_info = SimpleNamespace(last_price=None)
+    with pytest.raises(LookupError):
+        data.quote(AAPL)
+
+
+def test_bars_map_columns_and_interval():
+    data, tickers = make()
+    start, end = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 15, tzinfo=UTC)
+    bars = data.bars(AAPL, Timeframe.H1, start, end)
+    assert [b.close for b in bars] == [Decimal("231.0"), Decimal("232.75")]
+    assert bars[0].volume == Decimal("1000000.0") and bars[0].ts.tzinfo is not None
+    assert tickers["AAPL"].calls[0]["interval"] == "60m"
+
+
+def test_connector_registers_and_opens():
+    reg = ConnectorRegistry()
+    connector = YFinanceConnector()
+    assert isinstance(connector, Connector)
+    reg.register(connector)
+    assert isinstance(reg.open("yfinance", {}, "paper"), YFinanceMarketData)
+
+
+def test_entry_point_is_installed():
+    reg = ConnectorRegistry()
+    assert "yfinance" in reg.discover()
