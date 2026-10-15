@@ -1,0 +1,221 @@
+"""The order gate: the only path from a proposal to a broker.
+
+propose ──> risk checks ──> ticket for the user ──> ApprovedOrder ──> broker ──> journal
+
+This module is the only caller of `approval.issue`. Each step lands in the journal under one
+ticket id. Orders that rest at the broker are picked up by `sync`, which journals their fills.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, time
+from decimal import Decimal
+from pathlib import Path
+from typing import Literal
+
+from ..core.approval import Approval, issue
+from ..core.models import Order, OrderIntent, OrderStatus
+from ..core.ports import BrokerPort, MarketDataPort
+from ..journal import Journal
+from .risk import MARKET_TZ, RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule
+
+TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
+
+
+@dataclass(frozen=True)
+class Ticket:
+    """What the user sees and approves: the order, its estimated cost and the checks it passed."""
+
+    ticket_id: str
+    intent: OrderIntent
+    mode: str
+    est_price: Decimal | None
+    est_notional: Decimal | None
+    report: RiskReport
+    created_at: datetime
+
+
+TicketApprover = Callable[[Ticket], bool]
+Outcome = Literal["blocked", "declined", "no_approver", "submitted"]
+
+
+@dataclass(frozen=True)
+class ProposalResult:
+    ticket_id: str
+    outcome: Outcome
+    report: RiskReport
+    order: Order | None = None
+    message: str = ""
+
+
+class OrderGate:
+    def __init__(
+        self,
+        broker: BrokerPort,
+        market_data: MarketDataPort,
+        journal: Journal,
+        limits: RiskLimits | None = None,
+        approver: TicketApprover | None = None,
+        *,
+        extra_rules: Sequence[RiskRule] = (),
+        halt_path: Path | None = None,
+        approved_by: str = "user:local",
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.broker = broker
+        self.data = market_data
+        self.journal = journal
+        self.risk = RiskEngine(limits or RiskLimits(), extra_rules)
+        self.approver = approver
+        self.halt_path = halt_path
+        self.approved_by = approved_by
+        self._clock = clock
+
+    # -- proposals -------------------------------------------------------------------
+    def propose(self, intent: OrderIntent) -> ProposalResult:
+        self.sync()
+        ticket_id = f"t-{uuid.uuid4().hex[:10]}"
+        account = intent.account_ref
+        self.journal.record(
+            "proposal", {"intent": intent}, account_ref=account, ticket_id=ticket_id
+        )
+
+        ctx = self._context(intent)
+        report = self.risk.check(ctx)
+        self.journal.record(
+            "risk_check",
+            {"passed": report.passed, "checks": report.checks},
+            account_ref=account,
+            ticket_id=ticket_id,
+        )
+        if not report.passed:
+            reasons = "; ".join(f"{c.name}: {c.detail}" for c in report.failures)
+            return ProposalResult(
+                ticket_id, "blocked", report, message=f"blocked by risk checks: {reasons}"
+            )
+
+        ticket = Ticket(
+            ticket_id, intent, ctx.mode, ctx.order_price, ctx.notional, report, self._clock()
+        )
+        if self.approver is None:
+            self.journal.record(
+                "decline",
+                {"by": "system", "reason": "no approver"},
+                account_ref=account,
+                ticket_id=ticket_id,
+            )
+            return ProposalResult(
+                ticket_id, "no_approver", report, message="nobody can approve tickets here"
+            )
+        if not self.approver(ticket):
+            self.journal.record(
+                "decline", {"by": self.approved_by}, account_ref=account, ticket_id=ticket_id
+            )
+            return ProposalResult(
+                ticket_id, "declined", report, message="the user declined the ticket"
+            )
+
+        approval = Approval(self.approved_by, self._clock(), report.passed_names)
+        self.journal.record(
+            "approval", {"approval": approval}, account_ref=account, ticket_id=ticket_id
+        )
+        try:
+            order = self.broker.submit(issue(intent, approval))
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            self.journal.record(
+                "order_error", {"error": msg}, account_ref=account, ticket_id=ticket_id
+            )
+            raise
+        self._record_order(order, ticket_id)
+        return ProposalResult(ticket_id, "submitted", report, order, f"order {order.status.value}")
+
+    def cancel(self, order_id: str) -> Order:
+        order = self.broker.cancel(order_id)
+        self._record_order(order, self._ticket_for(order_id))
+        return order
+
+    def sync(self) -> list[Order]:
+        """Journal status changes of orders that were still open, such as resting limit fills."""
+        open_ids = self._journaled_open_orders()
+        if not open_ids:
+            return []
+        changed = []
+        for order in self.broker.orders():
+            if order.order_id in open_ids and order.status is not OrderStatus.OPEN:
+                self._record_order(order, open_ids[order.order_id])
+                changed.append(order)
+        return changed
+
+    # -- helpers ---------------------------------------------------------------------
+    def _context(self, intent: OrderIntent) -> RiskContext:
+        now = self._clock()
+        try:
+            quote = self.data.quote(intent.instrument)
+        except Exception:
+            quote = None  # the price check reports it
+        account = self.broker.account()
+        day_start = self._market_day_start(now)
+        return RiskContext(
+            intent=intent,
+            mode=self.broker.mode,
+            account=account,
+            positions=self.broker.positions(),
+            open_orders=self.broker.orders(OrderStatus.OPEN),
+            quote=quote,
+            orders_today=self.journal.count(
+                "approval", account_ref=intent.account_ref, since=day_start
+            ),
+            start_of_day_equity=self._start_of_day_equity(
+                account.account_ref, account.equity, day_start
+            ),
+            now=now,
+            halted=bool(self.halt_path and self.halt_path.exists()),
+        )
+
+    def _start_of_day_equity(self, account_ref: str, equity: Decimal, since: datetime) -> Decimal:
+        snaps = self.journal.events(
+            kind="equity_snapshot", account_ref=account_ref, since=since, limit=1
+        )
+        if snaps:
+            return Decimal(snaps[0].payload["equity"])
+        self.journal.record("equity_snapshot", {"equity": equity}, account_ref=account_ref)
+        return equity
+
+    @staticmethod
+    def _market_day_start(now: datetime) -> datetime:
+        local = now.astimezone(MARKET_TZ)
+        return datetime.combine(local.date(), time(0), MARKET_TZ).astimezone(UTC)
+
+    def _record_order(self, order: Order, ticket_id: str | None) -> None:
+        account = order.intent.account_ref
+        self.journal.record(
+            "order",
+            {"order": order},
+            account_ref=account,
+            ticket_id=ticket_id,
+            order_id=order.order_id,
+        )
+        if order.status is OrderStatus.FILLED:
+            self.journal.record(
+                "fill",
+                {"quantity": order.filled_quantity, "price": order.avg_fill_price},
+                account_ref=account,
+                ticket_id=ticket_id,
+                order_id=order.order_id,
+            )
+
+    def _ticket_for(self, order_id: str) -> str | None:
+        rows = self.journal.events(kind="order", order_id=order_id, limit=1)
+        return rows[0].ticket_id if rows else None
+
+    def _journaled_open_orders(self) -> dict[str, str | None]:
+        latest: dict[str, tuple[str, str | None]] = {}
+        for event in self.journal.events(kind="order"):
+            latest[event.order_id or ""] = (event.payload["order"]["status"], event.ticket_id)
+        return {
+            oid: tid for oid, (status, tid) in latest.items() if status == OrderStatus.OPEN.value
+        }

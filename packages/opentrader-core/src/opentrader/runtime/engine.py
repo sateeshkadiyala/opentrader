@@ -39,14 +39,23 @@ class Policy(Protocol):
 
 
 class TierPolicy:
-    """Read, analyze and notify tools run freely; trade tools need the approver's yes."""
+    """Read, analyze and notify tools run freely; trade tools need the approver's yes.
 
-    def __init__(self, approver: Approver | None = None) -> None:
+    `gate_approved` names trade tools that ask for approval themselves, inside the order gate
+    after the risk checks, so the user sees one ticket with the checks rather than two prompts.
+    """
+
+    def __init__(
+        self, approver: Approver | None = None, gate_approved: frozenset[str] = frozenset()
+    ) -> None:
         self._approver = approver
+        self._gate_approved = gate_approved
 
     def decide(self, spec: ToolSpec, call: ToolCall) -> Decision:
         if spec.tier is not Tier.TRADE:
             return Decision(True, f"{spec.tier.value} tools run without approval")
+        if spec.name in self._gate_approved:
+            return Decision(True, "risk checks and approval run in the order gate", "gate")
         if self._approver is None:
             return Decision(False, "trade tools need an approver and none is configured")
         if self._approver(spec, call):
@@ -108,6 +117,7 @@ class Engine:
                 model=session.model, messages=session.messages, tools=self.tools.schemas() or None
             )
             session.messages.append(_assistant_message(turn))
+            self._emit("model_turn", turn)
             if not turn.tool_calls:
                 text = turn.text or ""
                 self._emit("answer", text)

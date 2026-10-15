@@ -7,6 +7,7 @@ license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "aisuite[anthropic,openai,mcp]>=0.2.0",  # mcp extra: aisuite 0.2.0 needs it to accept schema-dict tools
+    "tzdata; sys_platform == 'win32'",  # market hours use zoneinfo, which has no tz database on Windows
 ]
 
 [project.scripts]

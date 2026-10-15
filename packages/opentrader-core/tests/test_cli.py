@@ -40,3 +40,78 @@ def test_chat_exits_cleanly(monkeypatch, capsys, tmp_path):
     assert cli.main([*argv, "--paper-state", ""]) == 0
     out = capsys.readouterr().out
     assert "fake:model" in out and "csv" in out and "paper account" in out
+
+
+def test_halt_resume_and_risk(capsys, isolated_home):
+    assert cli.main(["halt"]) == 0
+    assert (isolated_home / "HALT").exists()
+    cli.main(["risk"])
+    out = capsys.readouterr().out
+    assert "defaults" in out and "max_order_notional = 10000" in out and "halted = yes" in out
+    assert cli.main(["resume"]) == 0
+    assert not (isolated_home / "HALT").exists()
+    assert "resumed" in capsys.readouterr().out
+
+
+def test_risk_reports_a_bad_file(tmp_path, capsys):
+    bad = tmp_path / "risk.toml"
+    bad.write_text("max_oder = 5\n")
+    assert cli.main(["risk", "--risk", str(bad)]) == 2
+    assert "unknown risk settings" in capsys.readouterr().err
+
+
+def test_ticket_text():
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from opentrader.core import Instrument, OrderIntent, Side
+    from opentrader.governance import RiskReport, Ticket
+    from opentrader.governance.risk import CheckResult
+
+    intent = OrderIntent(
+        "paper:main", Instrument("AAPL"), Side.BUY, Decimal("10"), rationale="breakout"
+    )
+    report = RiskReport((CheckResult("a", True), CheckResult("b", True)))
+    ticket = Ticket(
+        "t-1", intent, "paper", Decimal("231.5"), Decimal("2315"), report, datetime.now(UTC)
+    )
+    text = cli.format_ticket(ticket)
+    assert "BUY 10 AAPL market, about $2,315.00 at 231.5" in text
+    assert "Why: breakout" in text and "all 2 passed" in text
+
+
+def test_chat_places_an_approved_order_and_journals_it(monkeypatch, capsys, tmp_path):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4, "rationale": "test"}
+    turns = [
+        AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)),
+        AssistantTurn("Bought 4 ABC."),
+    ]
+
+    class Gateway:
+        def complete(self, **kwargs):
+            return turns.pop(0)
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    inputs = iter(["buy 4 abc", "y", "exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    (tmp_path / "ABC.csv").write_text(CSV)
+    journal = tmp_path / "journal.db"
+    argv = ["chat", "--model", "fake:model", "--data", "csv", "--data-dir", str(tmp_path)]
+    assert cli.main([*argv, "--paper-state", "", "--journal", str(journal)]) == 0
+    out = capsys.readouterr().out
+    assert "BUY 4 ABC market, about $42.00 at 10.5" in out and "Bought 4 ABC." in out
+
+    assert cli.main(["journal", "--journal", str(journal)]) == 0
+    log = capsys.readouterr().out
+    for kind in ("proposal", "risk_check", "approval", "order", "fill"):
+        assert kind in log
+    assert "buy 4 ABC market (test)" in log and "filled at 10.5" in log
+    cli.main(["journal", "--journal", str(journal), "--all"])
+    assert "model_turn" in capsys.readouterr().out
+
+
+def test_journal_without_a_file(tmp_path, capsys):
+    assert cli.main(["journal", "--journal", str(tmp_path / "none.db")]) == 0
+    assert "no journal yet" in capsys.readouterr().out

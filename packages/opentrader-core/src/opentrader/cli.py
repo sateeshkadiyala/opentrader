@@ -1,4 +1,4 @@
-"""`opentrader` command line. Phase 0 ships one command: `opentrader chat`."""
+"""`opentrader` command line: `chat` with the agent, plus `halt`, `resume`, `risk` and `journal`."""
 
 from __future__ import annotations
 
@@ -14,18 +14,30 @@ from .builtin import BUILTIN_CONNECTORS
 from .connectors import ConnectorRegistry
 from .connectors.tools import broker_tools, market_data_tools
 from .core.ports import BrokerPort, MarketDataPort
-from .models.gateway import AisuiteGateway, ToolCall
-from .runtime.engine import Engine, Session, TierPolicy, ToolRun
+from .governance import GATE_APPROVED, OrderGate, RiskLimits, Ticket, trade_tools
+from .journal import Journal, JournalEvent
+from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
+from .runtime.engine import Engine, EventHandler, Session, TierPolicy, ToolRun
 from .tools import BUILTIN_TOOLS, ToolRegistry, ToolSpec
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_DATA = "yfinance"
-DEFAULT_PAPER_STATE = "~/.opentrader/paper.json"
 EXIT_WORDS = {"exit", "quit", ":q"}
 
 
+def home() -> Path:
+    """Where opentrader keeps its files (env OPENTRADER_HOME, default ~/.opentrader)."""
+    return Path(os.environ.get("OPENTRADER_HOME", "~/.opentrader")).expanduser()
+
+
+def halt_path() -> Path:
+    return home() / "HALT"
+
+
 def build_registry(
-    data: MarketDataPort | None = None, broker: BrokerPort | None = None
+    data: MarketDataPort | None = None,
+    broker: BrokerPort | None = None,
+    gate: OrderGate | None = None,
 ) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register_all(BUILTIN_TOOLS)
@@ -33,6 +45,8 @@ def build_registry(
         registry.register_all(market_data_tools(data))
     if broker is not None:
         registry.register_all(broker_tools(broker))
+    if gate is not None:
+        registry.register_all(trade_tools(gate, gate.broker.account().account_ref))
     return registry
 
 
@@ -60,12 +74,38 @@ def open_connectors(
     return data, broker
 
 
-def ask_approval(spec: ToolSpec, call: ToolCall) -> bool:
-    print(f"\n  {spec.name} wants to run with {json.dumps(call.arguments)}")
+def _confirm(prompt: str) -> bool:
     try:
-        return input("  Approve? [y/N] ").strip().lower() in {"y", "yes"}
+        return input(prompt).strip().lower() in {"y", "yes"}
     except EOFError:
         return False
+
+
+def ask_approval(spec: ToolSpec, call: ToolCall) -> bool:
+    print(f"\n  {spec.name} wants to run with {json.dumps(call.arguments)}")
+    return _confirm("  Approve? [y/N] ")
+
+
+def format_ticket(ticket: Ticket) -> str:
+    i = ticket.intent
+    qty = f"{i.quantity.normalize():f}"
+    how = f"limit {i.limit_price}" if i.limit_price is not None else "market"
+    est = ""
+    if ticket.est_notional is not None:
+        est = f", about ${ticket.est_notional:,.2f} at {ticket.est_price}"
+    lines = [
+        f"  Order ticket {ticket.ticket_id} ({ticket.mode} account {i.account_ref})",
+        f"    {i.side.value.upper()} {qty} {i.instrument.symbol} {how}{est}",
+    ]
+    if i.rationale:
+        lines.append(f"    Why: {i.rationale}")
+    lines.append(f"    Risk checks: all {len(ticket.report.checks)} passed")
+    return "\n".join(lines)
+
+
+def ask_ticket(ticket: Ticket) -> bool:
+    print("\n" + format_ticket(ticket))
+    return _confirm("  Place this order? [y/N] ")
 
 
 def render(kind: str, data: Any) -> None:
@@ -73,21 +113,76 @@ def render(kind: str, data: Any) -> None:
         print(f"  · {data.name}({json.dumps(data.arguments)})", file=sys.stderr)
     elif kind == "tool_end" and isinstance(data, ToolRun) and not data.ok:
         print(f"  · {data.call.name} failed: {data.result}", file=sys.stderr)
+    elif kind == "tool_end" and isinstance(data, ToolRun) and data.call.name == "propose_order":
+        res = data.result
+        if isinstance(res, dict) and res.get("outcome") != "submitted":
+            print(f"  · ticket {res.get('ticket_id')} {res.get('message')}", file=sys.stderr)
     elif kind == "thinking":
         print(data, file=sys.stderr)
 
 
-def chat(model: str, data_ref: str, data_dir: str | None, paper_state: str | None) -> int:
+def journaling(journal: Journal, model: str, then: EventHandler) -> EventHandler:
+    """Record model turns and tool runs in the journal, then pass events on."""
+
+    def handle(kind: str, data: Any) -> None:
+        if kind == "model_turn" and isinstance(data, AssistantTurn):
+            journal.record(
+                "model_turn",
+                {
+                    "model": model,
+                    "text": data.text,
+                    "tool_calls": [
+                        {"name": c.name, "arguments": c.arguments} for c in data.tool_calls
+                    ],
+                    "usage": data.usage,
+                },
+            )
+        elif kind == "tool_end" and isinstance(data, ToolRun):
+            journal.record(
+                "tool_run",
+                {
+                    "name": data.call.name,
+                    "arguments": data.call.arguments,
+                    "ok": data.ok,
+                    "decided_by": data.decision.decided_by,
+                    "error": None if data.ok else str(data.result),
+                },
+            )
+        then(kind, data)
+
+    return handle
+
+
+def chat(
+    model: str,
+    data_ref: str,
+    data_dir: str | None,
+    paper_state: str | None,
+    risk_config: str | None = None,
+    journal_path: str | None = None,
+) -> int:
+    try:
+        limits = RiskLimits.load(Path(risk_config) if risk_config else None)
+    except (ValueError, OSError) as exc:
+        print(f"error: risk settings in {risk_config}: {exc}", file=sys.stderr)
+        return 2
+    journal = Journal(journal_path or ":memory:")
+    journal.record("session_start", {"model": model, "data": data_ref, "limits": limits.describe()})
     data, broker = open_connectors(data_ref, data_dir, paper_state)
+    gate = None
+    if data is not None and broker is not None:
+        gate = OrderGate(broker, data, journal, limits, ask_ticket, halt_path=halt_path())
     engine = Engine(
         AisuiteGateway(),
-        build_registry(data, broker),
-        TierPolicy(approver=ask_approval),
-        on_event=render,
+        build_registry(data, broker, gate),
+        TierPolicy(approver=ask_approval, gate_approved=GATE_APPROVED),
+        on_event=journaling(journal, model, render),
     )
     session = Session(model=model)
     feed = data_ref if data is not None else "no data"
     print(f"opentrader {__version__} · {model} · {feed} · paper account · type 'exit' to quit")
+    if halt_path().exists():
+        print("trading is halted; run `opentrader resume` to allow orders again")
     while True:
         try:
             text = input("\nyou> ").strip()
@@ -103,13 +198,96 @@ def chat(model: str, data_ref: str, data_dir: str | None, paper_state: str | Non
         except Exception as exc:  # keep the session alive on provider errors
             print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
             continue
+        if gate is not None:
+            for order in gate.sync():
+                print(f"  · order {order.order_id} is now {order.status.value}", file=sys.stderr)
         print(f"\nopentrader> {result.text}")
+
+
+def halt() -> int:
+    path = halt_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    print(f"trading halted: every new order is blocked until `opentrader resume` ({path})")
+    return 0
+
+
+def resume() -> int:
+    path = halt_path()
+    if path.exists():
+        path.unlink()
+        print("trading resumed")
+    else:
+        print("trading was not halted")
+    return 0
+
+
+def show_risk(risk_config: str | None) -> int:
+    path = Path(risk_config) if risk_config else None
+    try:
+        limits = RiskLimits.load(path)
+    except (ValueError, OSError) as exc:
+        print(f"error: risk settings in {risk_config}: {exc}", file=sys.stderr)
+        return 2
+    source = str(path) if path and path.exists() else "defaults (no risk file found)"
+    print(f"risk limits from {source}")
+    for name, value in limits.describe().items():
+        print(f"  {name} = {value}")
+    print(f"  halted = {'yes' if halt_path().exists() else 'no'}")
+    return 0
+
+
+def summarize(event: JournalEvent) -> str:
+    p = event.payload
+    if event.kind == "proposal":
+        i = p["intent"]
+        how = f"limit {i['limit_price']}" if i.get("limit_price") else i["order_type"]
+        why = f" ({i['rationale']})" if i.get("rationale") else ""
+        return f"{i['side']} {i['quantity']} {i['instrument']['symbol']} {how}{why}"
+    if event.kind == "risk_check":
+        failed = [f"{c['name']}: {c['detail']}" for c in p["checks"] if not c["passed"]]
+        return "passed" if p["passed"] else "blocked: " + "; ".join(failed)
+    if event.kind == "order":
+        o = p["order"]
+        fill = f" at {o['avg_fill_price']}" if o.get("avg_fill_price") else ""
+        return f"{event.order_id} {o['status']}{fill}"
+    if event.kind == "approval":
+        return f"approved by {p['approval']['approved_by']}"
+    if event.kind == "decline":
+        return f"declined by {p['by']}" + (f" ({p['reason']})" if p.get("reason") else "")
+    if event.kind == "fill":
+        return f"{p['quantity']} at {p['price']}"
+    if event.kind == "tool_run":
+        return f"{p['name']} {'ok' if p['ok'] else 'failed: ' + str(p['error'])}"
+    if event.kind == "model_turn":
+        calls = ", ".join(c["name"] for c in p["tool_calls"])
+        return f"called {calls}" if calls else (p.get("text") or "")[:80]
+    return json.dumps(p, default=str)[:100]
+
+
+def show_journal(journal_path: str, limit: int, ticket: str | None, everything: bool) -> int:
+    if not Path(journal_path).exists():
+        print(f"no journal yet at {journal_path}")
+        return 0
+    journal = Journal(journal_path)
+    events = journal.events(ticket_id=ticket, limit=limit, newest_first=True)
+    if not (everything or ticket):
+        noise = {"model_turn", "tool_run", "session_start", "equity_snapshot"}
+        events = [e for e in events if e.kind not in noise]
+    for e in reversed(events):
+        local = e.ts.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"{local}  {e.kind:<12} {e.ticket_id or '':<12}  {summarize(e)}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="opentrader")
     parser.add_argument("--version", action="version", version=f"opentrader {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+    state = home()
+    risk_default = os.environ.get("OPENTRADER_RISK", str(state / "risk.toml"))
+    journal_default = os.environ.get("OPENTRADER_JOURNAL", str(state / "journal.db"))
+
     chat_cmd = sub.add_parser("chat", help="talk to the agent in this terminal")
     chat_cmd.add_argument(
         "--model",
@@ -124,13 +302,42 @@ def main(argv: list[str] | None = None) -> int:
     chat_cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
     chat_cmd.add_argument(
         "--paper-state",
-        default=os.environ.get("OPENTRADER_PAPER_STATE", DEFAULT_PAPER_STATE),
+        default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
         help="file that keeps the paper account between runs; empty string for in-memory",
     )
+    chat_cmd.add_argument(
+        "--risk", default=risk_default, help="risk limits TOML (env OPENTRADER_RISK)"
+    )
+    chat_cmd.add_argument(
+        "--journal",
+        default=journal_default,
+        help="SQLite journal file; empty string for in-memory (env OPENTRADER_JOURNAL)",
+    )
+
+    sub.add_parser("halt", help="block every new order (kill switch)")
+    sub.add_parser("resume", help="lift the kill switch")
+    risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
+    risk_cmd.add_argument("--risk", default=risk_default)
+    journal_cmd = sub.add_parser("journal", help="show recent proposals, checks and orders")
+    journal_cmd.add_argument("--journal", default=journal_default)
+    journal_cmd.add_argument("-n", "--limit", type=int, default=30)
+    journal_cmd.add_argument("--ticket", help="show every event for one ticket")
+    journal_cmd.add_argument("--all", action="store_true", help="include model turns and tool runs")
+
     args = parser.parse_args(argv)
     if args.command == "chat":
-        state = str(Path(args.paper_state).expanduser()) if args.paper_state else None
-        return chat(args.model, args.data, args.data_dir, state)
+        paper = str(Path(args.paper_state).expanduser()) if args.paper_state else None
+        journal = str(Path(args.journal).expanduser()) if args.journal else None
+        risk = str(Path(args.risk).expanduser()) if args.risk else None
+        return chat(args.model, args.data, args.data_dir, paper, risk, journal)
+    if args.command == "halt":
+        return halt()
+    if args.command == "resume":
+        return resume()
+    if args.command == "risk":
+        return show_risk(str(Path(args.risk).expanduser()) if args.risk else None)
+    if args.command == "journal":
+        return show_journal(str(Path(args.journal).expanduser()), args.limit, args.ticket, args.all)
     return 2
 
 
