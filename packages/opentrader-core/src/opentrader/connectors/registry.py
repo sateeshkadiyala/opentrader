@@ -95,14 +95,24 @@ class ConnectorRegistry:
     def descriptors(self) -> list[ConnectorDescriptor]:
         return [c.descriptor for c in self._connectors.values()]
 
-    def open(self, ref: str | ConnectorRef, credentials: Mapping[str, str], mode: Mode) -> Any:
-        """Open an adapter and verify it implements every port its descriptor declares."""
+    def open(
+        self,
+        ref: str | ConnectorRef,
+        credentials: Mapping[str, str],
+        mode: Mode,
+        **context: Any,
+    ) -> Any:
+        """Open an adapter and verify it implements every port its descriptor declares.
+
+        `context` passes services an adapter may need from the harness, such as the
+        `market_data` adapter the paper broker fills against.
+        """
         parsed = ConnectorRef.parse(ref) if isinstance(ref, str) else ref
         connector = self.get(parsed.connector)
         desc = connector.descriptor
         if mode not in desc.modes:
             raise ConnectorError(f"connector {desc.id!r} does not support {mode} mode")
-        adapter = connector.open(credentials, mode)
+        adapter = connector.open(credentials, mode, **context)
         check_ports(adapter, desc)
         return adapter
 
