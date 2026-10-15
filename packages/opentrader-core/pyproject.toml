@@ -5,7 +5,12 @@ description = "An agent harness for traders: one assistant across brokers, data 
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "aisuite[anthropic,openai,mcp]>=0.2.0",  # mcp extra: aisuite 0.2.0 needs it to accept schema-dict tools
+]
+
+[project.scripts]
+opentrader = "opentrader.cli:main"
 
 [build-system]
 requires = ["hatchling"]
