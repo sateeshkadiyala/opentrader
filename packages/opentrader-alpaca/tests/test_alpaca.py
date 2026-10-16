@@ -1,0 +1,241 @@
+import json
+import os
+import time
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import pytest
+from opentrader_alpaca import AlpacaAdapter, AlpacaAuthError, AlpacaConnector
+from opentrader_alpaca.fake import FakeAlpaca
+
+from opentrader.connectors import ConnectorRegistry, MissingCredentialsError, resolve_credentials
+from opentrader.core import (
+    Instrument,
+    OrderIntent,
+    OrderStatus,
+    OrderType,
+    Side,
+    Timeframe,
+)
+from opentrader.testing import BrokerContract, MarketDataContract, contract_approval
+
+D = Decimal
+AAPL = Instrument("AAPL")
+
+
+def adapter(fake=None, **kw):
+    fake = fake or FakeAlpaca(AAPL=100)
+    return AlpacaAdapter(fake.key_id, fake.secret, transport=fake.transport, **kw), fake
+
+
+# -- the shared contracts, against the fake ------------------------------------------------
+
+
+class TestAlpacaBrokerContract(BrokerContract):
+    def make_broker(self):
+        return adapter()[0]
+
+    def resting_limit_price(self, broker, symbol):
+        return D("50")
+
+
+class TestAlpacaMarketDataContract(MarketDataContract):
+    unknown_symbol = "ZZZZ"
+
+    def make_market_data(self):
+        return adapter()[0]
+
+
+# -- the shared contracts, against a real Alpaca paper account (opt-in) --------------------
+
+LIVE = bool(os.environ.get("APCA_API_KEY_ID") and os.environ.get("OPENTRADER_ALPACA_LIVE_TESTS"))
+
+
+@pytest.mark.skipif(not LIVE, reason="set APCA_API_* keys and OPENTRADER_ALPACA_LIVE_TESTS=1")
+class TestAlpacaPaperAccountContract(BrokerContract):
+    """Places and cancels real orders on your Alpaca PAPER account."""
+
+    symbol = "SPY"
+
+    def make_broker(self):
+        creds = resolve_credentials(AlpacaConnector.descriptor, "paper")
+        return AlpacaConnector().open(creds, "paper")
+
+    def resting_limit_price(self, broker, symbol):
+        price = broker.quote(Instrument(symbol))
+        ref = price.last or price.bid or price.ask
+        return (ref * D("0.5")).quantize(D("0.01"))
+
+    def settle(self, broker, order):
+        for _ in range(20):  # Alpaca processes orders asynchronously
+            current = {o.order_id: o for o in broker.orders()}.get(order.order_id, order)
+            if current.status is not OrderStatus.PENDING and (
+                current.broker_payload.get("alpaca_status") != "pending_cancel"
+            ):
+                return current
+            time.sleep(0.5)
+        return current
+
+
+# -- mapping details -----------------------------------------------------------------------
+
+
+def test_requests_carry_keys_and_use_paper_endpoints():
+    a, fake = adapter()
+    a.account()
+    a.quote(AAPL)
+    hosts = {r.url.host for r in fake.requests}
+    assert hosts == {"paper-api.alpaca.markets", "data.alpaca.markets"}
+    assert all(r.headers["APCA-API-KEY-ID"] == "PKTEST" for r in fake.requests)
+
+
+def test_bad_keys_raise_an_auth_error():
+    fake = FakeAlpaca(AAPL=100)
+    a = AlpacaAdapter("wrong", "keys", transport=fake.transport)
+    with pytest.raises(AlpacaAuthError):
+        a.account()
+
+
+def test_order_payload_and_mapping():
+    a, fake = adapter()
+    intent = OrderIntent(
+        "alpaca:paper", AAPL, Side.BUY, D("2.50"), OrderType.LIMIT, limit_price=D("99.5")
+    )
+    order = a.submit(contract_approval(intent))
+    body = json.loads(fake.requests[-1].content)
+    assert body["qty"] == "2.5" and body["limit_price"] == "99.5" and body["type"] == "limit"
+    assert body["time_in_force"] == "day" and body["client_order_id"].startswith("ot-")
+    assert order.status is OrderStatus.OPEN and order.intent is intent
+    assert order.submitted_at.tzinfo is not None
+    listed = a.orders(OrderStatus.OPEN)[0]
+    assert listed.intent.limit_price == D("99.5") and listed.intent.quantity == D("2.5")
+
+
+def test_rejected_by_alpaca_becomes_a_rejected_order():
+    a, _ = adapter(FakeAlpaca(cash=D(100), AAPL=100))
+    order = a.submit(contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(5))))
+    assert order.status is OrderStatus.REJECTED
+    assert "buying power" in order.broker_payload["reason"]
+
+
+def test_cancel_of_a_filled_order_returns_it_unchanged():
+    a, _ = adapter()
+    filled = a.submit(contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1))))
+    assert a.cancel(filled.order_id).status is OrderStatus.FILLED
+
+
+def test_statuses_map_to_the_core_set():
+    a, fake = adapter()
+    order = a.submit(
+        contract_approval(
+            OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1), OrderType.LIMIT, limit_price=D(50))
+        )
+    )
+    for alpaca, ours in [
+        ("pending_new", OrderStatus.PENDING),
+        ("partially_filled", OrderStatus.PARTIALLY_FILLED),
+        ("pending_cancel", OrderStatus.OPEN),
+        ("expired", OrderStatus.EXPIRED),
+        ("something_new", OrderStatus.OPEN),
+    ]:
+        fake.orders[order.order_id]["status"] = alpaca
+        assert {o.order_id: o for o in a.orders()}[order.order_id].status is ours
+
+
+def test_bars_follow_pagination_and_parse_timestamps():
+    a, fake = adapter()
+    start, end = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 15, tzinfo=UTC)
+    bars = a.bars(AAPL, Timeframe.D1, start, end)
+    assert len(bars) == 3 and bars[0].ts < bars[-1].ts
+    pages = [r for r in fake.requests if r.url.path.endswith("/bars")]
+    assert len(pages) == 2 and pages[0].url.params["timeframe"] == "1Day"
+    assert pages[0].url.params["start"] == "2026-10-01T00:00:00Z"
+    assert pages[0].url.params["feed"] == "iex"
+
+
+def test_zero_prices_mean_no_quote():
+    a, fake = adapter()
+    fake.prices["AAPL"] = D(0)
+    with pytest.raises(LookupError):
+        a.quote(AAPL)
+
+
+def test_connector_registers_resolves_credentials_and_refuses_live():
+    fake = FakeAlpaca(AAPL=100)
+    reg = ConnectorRegistry()
+    reg.register(AlpacaConnector(transport=fake.transport))
+    env = {"APCA_API_KEY_ID": "PKTEST", "APCA_API_SECRET_KEY": "secret"}
+    creds = resolve_credentials(AlpacaConnector.descriptor, "paper", environ=env, keyring_get=None)
+    broker = reg.open("alpaca:paper", creds, "paper")
+    assert broker.account().account_ref == "alpaca:paper"
+    with pytest.raises(Exception, match="live"):
+        reg.open("alpaca:live", creds, "live")
+    with pytest.raises(MissingCredentialsError):
+        resolve_credentials(AlpacaConnector.descriptor, "paper", environ={}, keyring_get=None)
+
+
+def test_validate_reports_identity_or_error():
+    fake = FakeAlpaca(AAPL=100)
+    connector = AlpacaConnector(transport=fake.transport)
+    good = connector.validate({"key_id": "PKTEST", "secret_key": "secret"}, "paper")
+    assert good.ok and "PA3FAKE0001" in good.identity
+    bad = connector.validate({"key_id": "x", "secret_key": "y"}, "paper")
+    assert not bad.ok and "not authorized" in bad.error
+
+
+def test_entry_point_is_installed():
+    assert "alpaca" in ConnectorRegistry().discover()
+
+
+# -- the CLI with an Alpaca paper account --------------------------------------------------
+
+
+def test_chat_trades_on_alpaca_paper_end_to_end(monkeypatch, capsys, tmp_path):
+    import opentrader_alpaca
+
+    from opentrader import cli
+    from opentrader.journal import Journal
+    from opentrader.models import AssistantTurn, ToolCall
+
+    fake = FakeAlpaca(AAPL=100)
+    original = opentrader_alpaca.AlpacaConnector.__init__
+    monkeypatch.setattr(
+        opentrader_alpaca.AlpacaConnector,
+        "__init__",
+        lambda self, transport=None: original(self, fake.transport),
+    )
+    monkeypatch.setenv("OPENTRADER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("APCA_API_KEY_ID", "PKTEST")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "secret")
+    args = {"symbol": "AAPL", "side": "buy", "quantity": 3}
+    turns = [AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)), AssistantTurn("ok")]
+
+    class Gateway:
+        def complete(self, **kwargs):
+            return turns.pop(0)
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    inputs = iter(["buy 3 apple", "y", "exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    journal = tmp_path / "journal.db"
+    argv = ["chat", "--model", "m", "--broker", "alpaca:paper", "--journal", str(journal)]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "alpaca:paper" in out and "paper account alpaca:paper" in out
+    assert fake.positions["AAPL"][0] == D(3)
+    orders = Journal(journal).events(kind="order")
+    assert orders[0].account_ref == "alpaca:paper"
+    assert orders[0].payload["order"]["status"] == "filled"
+    snapshots = [r for r in fake.requests if r.url.path.endswith("/snapshot")]
+    assert snapshots, "quotes came from Alpaca's data API, not Yahoo"
+
+
+def test_chat_without_alpaca_keys_says_which_to_set(monkeypatch, capsys, tmp_path):
+    from opentrader import cli
+
+    for var in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr("opentrader.connectors.credentials._keyring_get", lambda: None)
+    data, broker = cli.open_connectors(None, None, None, "alpaca:paper")
+    assert (data, broker) == (None, None)
+    assert "APCA_API_KEY_ID" in capsys.readouterr().err

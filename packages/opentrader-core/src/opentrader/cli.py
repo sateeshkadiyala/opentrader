@@ -11,9 +11,9 @@ from typing import Any
 
 from . import __version__
 from .builtin import BUILTIN_CONNECTORS
-from .connectors import ConnectorRegistry
+from .connectors import ConnectorRef, ConnectorRegistry, resolve_credentials
 from .connectors.tools import broker_tools, market_data_tools
-from .core.ports import BrokerPort, MarketDataPort
+from .core.ports import BrokerPort, MarketDataPort, Port
 from .governance import GATE_APPROVED, OrderGate, RiskLimits, Ticket, trade_tools
 from .journal import Journal, JournalEvent
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
@@ -22,6 +22,7 @@ from .tools import BUILTIN_TOOLS, ToolRegistry, ToolSpec
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_DATA = "yfinance"
+DEFAULT_BROKER = "paper"
 EXIT_WORDS = {"exit", "quit", ":q"}
 
 
@@ -50,27 +51,58 @@ def build_registry(
     return registry
 
 
-def open_connectors(
-    data_ref: str, data_dir: str | None, paper_state: str | None
-) -> tuple[MarketDataPort | None, BrokerPort | None]:
-    """Open the market data feed and the paper broker. Phase 0 trades on paper only."""
+def connector_registry() -> ConnectorRegistry:
     connectors = ConnectorRegistry()
     for cls in BUILTIN_CONNECTORS:
         connectors.register(cls())
     connectors.discover()
     for err in connectors.discovery_errors:
         print(f"warning: plugin {err.entry_point} failed to load: {err.error}", file=sys.stderr)
-    creds = {"directory": data_dir} if data_dir else {}
+    return connectors
+
+
+def _open(connectors: ConnectorRegistry, ref: str, explicit: dict[str, str], **context: Any) -> Any:
+    parsed = ConnectorRef.parse(ref)
+    descriptor = connectors.get(parsed.connector).descriptor
+    creds = resolve_credentials(descriptor, parsed.account, explicit)
+    return connectors.open(parsed, creds, "paper", account=parsed.account, **context)
+
+
+def open_connectors(
+    data_ref: str | None,
+    data_dir: str | None,
+    paper_state: str | None,
+    broker_ref: str = DEFAULT_BROKER,
+) -> tuple[MarketDataPort | None, BrokerPort | None]:
+    """Open the market data feed and the broker. Phase 1 trades on paper accounts only.
+
+    With no data feed named, a broker that also serves market data (Alpaca) is used for both;
+    otherwise the default feed is Yahoo Finance.
+    """
+    connectors = connector_registry()
     try:
-        data = connectors.open(data_ref, creds, "paper")
+        broker_desc = connectors.get(ConnectorRef.parse(broker_ref).connector).descriptor
     except Exception as exc:
-        print(
-            f"warning: no market data ({exc}); quotes and the paper broker are off", file=sys.stderr
-        )
+        print(f"warning: no broker ({exc}); trading is off", file=sys.stderr)
+        broker_desc = None
+    if data_ref is None:
+        serves_data = broker_desc is not None and Port.MARKET_DATA in broker_desc.ports
+        data_ref = broker_ref if serves_data else DEFAULT_DATA
+    try:
+        data = _open(connectors, data_ref, {"directory": data_dir} if data_dir else {})
+    except Exception as exc:
+        print(f"warning: no market data ({exc}); quotes and trading are off", file=sys.stderr)
         return None, None
-    broker = connectors.open(
-        "paper:main", {"state_path": paper_state} if paper_state else {}, "paper", market_data=data
-    )
+    if broker_desc is None:
+        return data, None
+    if data_ref == broker_ref:
+        return data, data  # one adapter serves both ports
+    explicit = {"state_path": paper_state} if paper_state else {}
+    try:
+        broker = _open(connectors, broker_ref, explicit, market_data=data)
+    except Exception as exc:
+        print(f"warning: could not open {broker_ref} ({exc}); trading is off", file=sys.stderr)
+        return data, None
     return data, broker
 
 
@@ -156,11 +188,12 @@ def journaling(journal: Journal, model: str, then: EventHandler) -> EventHandler
 
 def chat(
     model: str,
-    data_ref: str,
+    data_ref: str | None,
     data_dir: str | None,
     paper_state: str | None,
     risk_config: str | None = None,
     journal_path: str | None = None,
+    broker_ref: str = DEFAULT_BROKER,
 ) -> int:
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
@@ -169,7 +202,7 @@ def chat(
         return 2
     journal = Journal(journal_path or ":memory:")
     journal.record("session_start", {"model": model, "data": data_ref, "limits": limits.describe()})
-    data, broker = open_connectors(data_ref, data_dir, paper_state)
+    data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
     gate = None
     if data is not None and broker is not None:
         gate = OrderGate(broker, data, journal, limits, ask_ticket, halt_path=halt_path())
@@ -181,8 +214,9 @@ def chat(
         on_event=journaling(journal, model, render),
     )
     session = Session(model=model)
-    feed = data_ref if data is not None else "no data"
-    print(f"opentrader {__version__} · {model} · {feed} · paper account · type 'exit' to quit")
+    feed = (data_ref or "data") if data is not None else "no data"
+    account = broker.account().account_ref if broker is not None else "no broker"
+    print(f"opentrader {__version__} · {model} · {feed} · {account} · type 'exit' to quit")
     if halt_path().exists():
         print("trading is halted; run `opentrader resume` to allow orders again")
     while True:
@@ -301,8 +335,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     chat_cmd.add_argument(
         "--data",
-        default=os.environ.get("OPENTRADER_DATA", DEFAULT_DATA),
-        help="market data connector, for example yfinance or csv (env OPENTRADER_DATA)",
+        default=os.environ.get("OPENTRADER_DATA") or None,
+        help="market data connector: yfinance, csv or alpaca (env OPENTRADER_DATA; default: "
+        "the broker's own data if it has any, else yfinance)",
+    )
+    chat_cmd.add_argument(
+        "--broker",
+        default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER,
+        help="broker account: paper (the simulator) or alpaca:paper (env OPENTRADER_BROKER)",
     )
     chat_cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
     chat_cmd.add_argument(
@@ -334,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         paper = str(Path(args.paper_state).expanduser()) if args.paper_state else None
         journal = str(Path(args.journal).expanduser()) if args.journal else None
         risk = str(Path(args.risk).expanduser()) if args.risk else None
-        return chat(args.model, args.data, args.data_dir, paper, risk, journal)
+        return chat(args.model, args.data, args.data_dir, paper, risk, journal, args.broker)
     if args.command == "halt":
         return halt()
     if args.command == "resume":

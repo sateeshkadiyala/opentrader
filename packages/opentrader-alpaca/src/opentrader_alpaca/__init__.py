@@ -1,0 +1,404 @@
+"""Alpaca for opentrader: one adapter serving the broker and market data ports.
+
+Talks to Alpaca's REST APIs directly with httpx: the trading API for the account, positions
+and orders, and the market data API for snapshots and bars. Phase 1 is paper only, so the
+connector refuses live mode and always uses the paper trading endpoint.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal
+
+import httpx
+
+from opentrader.connectors import AuthField, ConnectorDescriptor, Mode, ValidationResult
+from opentrader.core import (
+    Account,
+    ApprovedOrder,
+    AssetClass,
+    Bar,
+    Instrument,
+    Order,
+    OrderIntent,
+    OrderStatus,
+    OrderType,
+    Port,
+    Position,
+    Quote,
+    Side,
+    Timeframe,
+    TimeInForce,
+)
+
+PAPER_URL = "https://paper-api.alpaca.markets"
+DATA_URL = "https://data.alpaca.markets"
+
+TIMEFRAMES = {
+    Timeframe.M1: "1Min",
+    Timeframe.M5: "5Min",
+    Timeframe.M15: "15Min",
+    Timeframe.H1: "1Hour",
+    Timeframe.D1: "1Day",
+    Timeframe.W1: "1Week",
+}
+
+# Alpaca has many order states; opentrader keeps the few the gate and journal reason about.
+STATUSES = {
+    "new": OrderStatus.OPEN,
+    "accepted": OrderStatus.OPEN,
+    "held": OrderStatus.OPEN,
+    "calculated": OrderStatus.OPEN,
+    "done_for_day": OrderStatus.OPEN,
+    "pending_replace": OrderStatus.OPEN,
+    "pending_cancel": OrderStatus.OPEN,
+    "stopped": OrderStatus.OPEN,
+    "suspended": OrderStatus.OPEN,
+    "accepted_for_bidding": OrderStatus.OPEN,
+    "pending_new": OrderStatus.PENDING,
+    "partially_filled": OrderStatus.PARTIALLY_FILLED,
+    "filled": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELED,
+    "replaced": OrderStatus.CANCELED,
+    "expired": OrderStatus.EXPIRED,
+    "rejected": OrderStatus.REJECTED,
+}
+
+
+class AlpacaError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        self.status = status
+        super().__init__(f"Alpaca {status}: {message}")
+
+
+class AlpacaNotFound(AlpacaError, LookupError):
+    pass
+
+
+class AlpacaAuthError(AlpacaError, PermissionError):
+    pass
+
+
+def _dec(value: Any) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    try:
+        d = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return d if d.is_finite() else None
+
+
+def _price(value: Any) -> Decimal | None:
+    d = _dec(value)
+    return d if d is not None and d > 0 else None  # Alpaca sends 0 for "no quote"
+
+
+def _when(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    # Alpaca sends RFC 3339 with up to nanoseconds; Python parses microseconds.
+    text = value.replace("Z", "+00:00")
+    head, dot, rest = text.partition(".")
+    if dot:
+        n = len(rest) - len(rest.lstrip("0123456789"))
+        digits, tz = rest[:n], rest[n:]
+        text = f"{head}.{digits[:6]}{tz}"
+    return datetime.fromisoformat(text)
+
+
+def _rfc3339(when: datetime) -> str:
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _qty(value: Decimal) -> str:
+    return format(value.normalize(), "f")
+
+
+class AlpacaAdapter:
+    mode: Literal["paper", "live"] = "paper"
+
+    def __init__(
+        self,
+        key_id: str,
+        secret_key: str,
+        *,
+        account_label: str = "paper",
+        feed: str = "iex",
+        trading_url: str = PAPER_URL,
+        data_url: str = DATA_URL,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
+        self._trading = httpx.Client(
+            base_url=trading_url, headers=headers, transport=transport, timeout=timeout
+        )
+        self._data = httpx.Client(
+            base_url=data_url, headers=headers, transport=transport, timeout=timeout
+        )
+        self.account_ref = f"alpaca:{account_label}"
+        self.feed = feed
+
+    # -- HTTP --------------------------------------------------------------------------
+    def _request(self, client: httpx.Client, method: str, path: str, **kw: Any) -> Any:
+        resp = client.request(method, path, **kw)
+        if resp.status_code >= 400:
+            try:
+                message = resp.json().get("message", resp.text)
+            except ValueError:
+                message = resp.text
+            if resp.status_code in (401, 403):
+                raise AlpacaAuthError(resp.status_code, message)
+            if resp.status_code == 404:
+                raise AlpacaNotFound(resp.status_code, message)
+            raise AlpacaError(resp.status_code, message)
+        if resp.status_code == 204 or not resp.content:
+            return None
+        return resp.json()
+
+    # -- BrokerPort --------------------------------------------------------------------
+    def account(self) -> Account:
+        a = self._request(self._trading, "GET", "/v2/account")
+        return Account(
+            self.account_ref,
+            a.get("currency", "USD"),
+            _dec(a.get("cash")) or Decimal(0),
+            _dec(a.get("equity")) or Decimal(0),
+            _dec(a.get("buying_power")) or Decimal(0),
+        )
+
+    def positions(self) -> list[Position]:
+        out = []
+        for p in self._request(self._trading, "GET", "/v2/positions"):
+            qty = _dec(p.get("qty")) or Decimal(0)
+            if p.get("side") == "short" and qty > 0:
+                qty = -qty
+            out.append(
+                Position(
+                    self.account_ref,
+                    self._instrument(p),
+                    qty,
+                    _dec(p.get("avg_entry_price")) or Decimal(0),
+                    _dec(p.get("market_value")),
+                )
+            )
+        return out
+
+    def orders(self, status: OrderStatus | None = None) -> list[Order]:
+        query = "open" if status in (OrderStatus.OPEN, OrderStatus.PENDING) else "all"
+        params = {"status": query, "limit": 500, "direction": "desc", "nested": "false"}
+        rows = self._request(self._trading, "GET", "/v2/orders", params=params)
+        orders = [self._order(o) for o in rows]
+        return [o for o in orders if status is None or o.status is status]
+
+    def submit(self, order: ApprovedOrder) -> Order:
+        if not isinstance(order, ApprovedOrder):
+            raise TypeError("AlpacaAdapter.submit needs an ApprovedOrder from the governance layer")
+        intent = order.intent
+        if intent.instrument.asset_class is not AssetClass.EQUITY:
+            raise ValueError("the Alpaca connector trades US equities only for now")
+        client_id = f"ot-{uuid.uuid4().hex[:20]}"
+        body: dict[str, Any] = {
+            "symbol": intent.instrument.symbol,
+            "qty": _qty(intent.quantity),
+            "side": intent.side.value,
+            "type": intent.order_type.value,
+            "time_in_force": intent.time_in_force.value,
+            "client_order_id": client_id,
+        }
+        if intent.limit_price is not None:
+            body["limit_price"] = str(intent.limit_price)
+        if intent.stop_price is not None:
+            body["stop_price"] = str(intent.stop_price)
+        try:
+            row = self._request(self._trading, "POST", "/v2/orders", json=body)
+        except AlpacaError as exc:
+            if exc.status not in (403, 422):
+                raise
+            # Alpaca refuses orders it will not accept (buying power, bad qty) with 403/422;
+            # report them as rejected orders, the same way the paper broker does.
+            return Order(
+                client_id,
+                intent,
+                OrderStatus.REJECTED,
+                submitted_at=datetime.now(UTC),
+                broker_payload={"reason": str(exc)},
+            )
+        return self._order(row, intent)
+
+    def cancel(self, order_id: str) -> Order:
+        try:
+            self._request(self._trading, "DELETE", f"/v2/orders/{order_id}")
+        except AlpacaNotFound:
+            raise
+        except AlpacaError as exc:
+            if exc.status != 422:  # 422: not cancelable (already closed) or a malformed id
+                raise
+        try:
+            row = self._request(self._trading, "GET", f"/v2/orders/{order_id}")
+        except AlpacaError as exc:
+            if exc.status in (404, 422):
+                raise AlpacaNotFound(exc.status, f"no Alpaca order {order_id!r}") from None
+            raise
+        return self._order(row)
+
+    # -- MarketDataPort ----------------------------------------------------------------
+    def quote(self, instrument: Instrument) -> Quote:
+        symbol = instrument.symbol
+        try:
+            snap = self._request(
+                self._data, "GET", f"/v2/stocks/{symbol}/snapshot", params={"feed": self.feed}
+            )
+        except AlpacaError as exc:
+            if exc.status in (400, 404, 422):
+                raise LookupError(f"no Alpaca data for {symbol}: {exc}") from None
+            raise
+        q = (snap or {}).get("latestQuote") or {}
+        t = (snap or {}).get("latestTrade") or {}
+        bid, ask, last = _price(q.get("bp")), _price(q.get("ap")), _price(t.get("p"))
+        if bid is None and ask is None and last is None:
+            raise LookupError(f"no price for {symbol} from Alpaca")
+        ts = _when(t.get("t")) or _when(q.get("t")) or datetime.now(UTC)
+        return Quote(instrument, bid=bid, ask=ask, last=last, ts=ts)
+
+    def bars(
+        self, instrument: Instrument, timeframe: Timeframe, start: datetime, end: datetime
+    ) -> list[Bar]:
+        params: dict[str, Any] = {
+            "timeframe": TIMEFRAMES[timeframe],
+            "start": _rfc3339(start),
+            "end": _rfc3339(end),
+            "limit": 10000,
+            "adjustment": "raw",
+            "feed": self.feed,
+        }
+        bars: list[Bar] = []
+        while True:
+            try:
+                page = self._request(
+                    self._data, "GET", f"/v2/stocks/{instrument.symbol}/bars", params=params
+                )
+            except AlpacaError as exc:
+                if exc.status in (400, 404, 422):
+                    raise LookupError(f"no Alpaca bars for {instrument.symbol}: {exc}") from None
+                raise
+            for b in page.get("bars") or []:
+                values = [_dec(b.get(k)) for k in ("o", "h", "l", "c")]
+                ts = _when(b.get("t"))
+                if ts is None or any(v is None for v in values):
+                    continue
+                o, h, low, c = values
+                bars.append(
+                    Bar(instrument, timeframe, ts, o, h, low, c, _dec(b.get("v")) or Decimal(0))
+                )
+            token = page.get("next_page_token")
+            if not token:
+                return sorted(bars, key=lambda bar: bar.ts)
+            params["page_token"] = token
+
+    # -- mapping -----------------------------------------------------------------------
+    @staticmethod
+    def _instrument(row: Mapping[str, Any]) -> Instrument:
+        asset = row.get("asset_class", "us_equity")
+        cls = AssetClass.CRYPTO if asset == "crypto" else AssetClass.EQUITY
+        return Instrument(row["symbol"], cls)
+
+    def _order(self, row: Mapping[str, Any], intent: OrderIntent | None = None) -> Order:
+        if intent is None:
+            kind = OrderType(row.get("type") or row.get("order_type") or "market")
+            try:
+                tif = TimeInForce(row.get("time_in_force", "day"))
+            except ValueError:
+                tif = TimeInForce.DAY
+            qty = _dec(row.get("qty")) or _dec(row.get("filled_qty")) or Decimal(1)
+            intent = OrderIntent(
+                self.account_ref,
+                self._instrument(row),
+                Side(row["side"]),
+                qty,
+                kind,
+                limit_price=_dec(row.get("limit_price"))
+                if kind in (OrderType.LIMIT, OrderType.STOP_LIMIT)
+                else None,
+                stop_price=_dec(row.get("stop_price"))
+                if kind in (OrderType.STOP, OrderType.STOP_LIMIT)
+                else None,
+                time_in_force=tif,
+                source="broker",
+            )
+        return Order(
+            row["id"],
+            intent,
+            STATUSES.get(row.get("status", ""), OrderStatus.OPEN),
+            _dec(row.get("filled_qty")) or Decimal(0),
+            _dec(row.get("filled_avg_price")),
+            _when(row.get("submitted_at")),
+            {"alpaca_status": row.get("status"), "client_order_id": row.get("client_order_id")},
+        )
+
+    def close(self) -> None:
+        self._trading.close()
+        self._data.close()
+
+
+class AlpacaConnector:
+    descriptor = ConnectorDescriptor(
+        id="alpaca",
+        title="Alpaca",
+        ports=frozenset({Port.BROKER, Port.MARKET_DATA}),
+        asset_classes=frozenset({AssetClass.EQUITY}),
+        modes=frozenset({"paper"}),  # live trading is not enabled in phase 1
+        auth_fields=(
+            AuthField("key_id", "API key ID", env=("APCA_API_KEY_ID",)),
+            AuthField("secret_key", "API secret key", secret=True, env=("APCA_API_SECRET_KEY",)),
+            AuthField(
+                "feed",
+                "Market data feed",
+                required=False,
+                help="iex (free, default) or sip (paid plans)",
+            ),
+        ),
+        description="US stocks: paper account, positions, orders, quotes and bars.",
+        docs_url="https://docs.alpaca.markets/",
+    )
+
+    def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
+        self._transport = transport  # tests inject a fake Alpaca here
+
+    def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> AlpacaAdapter:
+        if mode != "paper":
+            raise ValueError("the Alpaca connector supports paper accounts only for now")
+        return AlpacaAdapter(
+            credentials["key_id"],
+            credentials["secret_key"],
+            account_label=context.get("account") or "paper",
+            feed=credentials.get("feed") or "iex",
+            transport=self._transport,
+        )
+
+    def validate(self, credentials: Mapping[str, str], mode: Mode) -> ValidationResult:
+        try:
+            adapter = self.open(credentials, mode)
+            raw = adapter._request(adapter._trading, "GET", "/v2/account")
+        except Exception as exc:
+            return ValidationResult(ok=False, error=f"{type(exc).__name__}: {exc}")
+        if raw.get("trading_blocked") or raw.get("account_blocked"):
+            return ValidationResult(ok=False, error="this Alpaca account is blocked from trading")
+        return ValidationResult(
+            ok=True, identity=f"Alpaca paper account {raw.get('account_number', '')}".strip()
+        )
+
+
+__all__ = [
+    "AlpacaAdapter",
+    "AlpacaAuthError",
+    "AlpacaConnector",
+    "AlpacaError",
+    "AlpacaNotFound",
+]
