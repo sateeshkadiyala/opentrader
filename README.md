@@ -93,12 +93,13 @@ adapter must pass the shared contract tests in `opentrader.testing`
 from decimal import Decimal
 from opentrader.testing import BrokerContract
 
+
 class TestMyBroker(BrokerContract):
     def make_broker(self):
-        return MyBroker(...)                # a paper or sandbox account, never live money
+        return MyBroker(...)  # a paper or sandbox account, never live money
 
     def resting_limit_price(self, broker, symbol):
-        return Decimal("1.00")              # a buy limit low enough to stay open
+        return Decimal("1.00")  # a buy limit low enough to stay open
 ```
 
 `MarketDataContract` does the same for data feeds. Run `uv run pytest` to check everything,
