@@ -10,6 +10,9 @@ dependencies = [
     "tzdata; sys_platform == 'win32'",  # market hours use zoneinfo, which has no tz database on Windows
 ]
 
+[project.optional-dependencies]
+testing = ["pytest>=8"]  # for opentrader.testing, the adapter contract tests
+
 [project.scripts]
 opentrader = "opentrader.cli:main"
 

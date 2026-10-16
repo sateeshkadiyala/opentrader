@@ -8,6 +8,7 @@ from opentrader_yfinance import YFinanceConnector, YFinanceMarketData
 
 from opentrader.connectors import Connector, ConnectorRegistry
 from opentrader.core import Instrument, MarketDataPort, Timeframe
+from opentrader.testing import MarketDataContract
 
 AAPL = Instrument("AAPL")
 
@@ -83,3 +84,16 @@ def test_connector_registers_and_opens():
 def test_entry_point_is_installed():
     reg = ConnectorRegistry()
     assert "yfinance" in reg.discover()
+
+
+class TestYFinanceContract(MarketDataContract):
+    unknown_symbol = "ZZZZ"
+
+    def make_market_data(self):
+        def factory(symbol):
+            ticker = FakeTicker(symbol)
+            if symbol == self.unknown_symbol:
+                ticker.fast_info = SimpleNamespace(last_price=None)
+            return ticker
+
+        return YFinanceMarketData(factory)
