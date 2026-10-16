@@ -115,3 +115,23 @@ def test_chat_places_an_approved_order_and_journals_it(monkeypatch, capsys, tmp_
 def test_journal_without_a_file(tmp_path, capsys):
     assert cli.main(["journal", "--journal", str(tmp_path / "none.db")]) == 0
     assert "no journal yet" in capsys.readouterr().out
+
+
+def test_empty_opentrader_home_falls_back_to_the_default(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("OPENTRADER_HOME", "")
+    assert cli.home() == Path("~/.opentrader").expanduser()
+
+
+def test_ctrl_c_at_a_prompt_means_no(monkeypatch):
+    def interrupt(prompt=""):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupt)
+    assert cli._confirm("ok? ") is False
+
+
+def test_journal_command_with_the_journal_off(capsys):
+    assert cli.main(["journal", "--journal", ""]) == 0
+    assert "in-memory" in capsys.readouterr().out

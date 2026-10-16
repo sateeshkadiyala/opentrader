@@ -116,3 +116,77 @@ def test_connector_needs_market_data():
     with pytest.raises(ValueError, match="market_data"):
         reg.open("paper", {}, "paper")
     assert isinstance(reg.open("paper", {}, "paper", market_data=Prices(AAPL=1)), PaperBroker)
+
+
+# -- regressions from the phase 0 review --------------------------------------------------
+
+
+def test_open_sell_orders_reserve_shares_so_they_cannot_oversell():
+    b = broker(AAPL=100)
+    b.submit(approved(Side.BUY, 10))
+    first = b.submit(approved(Side.SELL, 10, order_type=OrderType.LIMIT, limit_price=D(104)))
+    second = b.submit(approved(Side.SELL, 10, order_type=OrderType.LIMIT, limit_price=D(105)))
+    assert first.status is OrderStatus.OPEN
+    assert second.status is OrderStatus.REJECTED and "free" in second.broker_payload["reason"]
+    b._data.prices["AAPL"] = D(106)
+    assert [p.quantity for p in b.positions()] == []
+    assert b.account().cash == D(10_000) - D(1000) + D(1040)
+
+
+def test_open_buy_orders_reserve_buying_power():
+    b = broker(cash="1000", AAPL=100)
+    resting = b.submit(approved(Side.BUY, 6, order_type=OrderType.LIMIT, limit_price=D(90)))
+    assert resting.status is OrderStatus.OPEN
+    assert b.account().buying_power == D(460) and b.account().cash == D(1000)
+    second = b.submit(approved(Side.BUY, 6, order_type=OrderType.LIMIT, limit_price=D(90)))
+    assert second.status is OrderStatus.REJECTED
+    market = b.submit(approved(Side.BUY, 5))  # $500 against $460 free
+    assert market.status is OrderStatus.REJECTED
+    b._data.prices["AAPL"] = D(90)
+    assert b.positions()[0].quantity == D(6) and b.account().buying_power == D(460)
+
+
+def test_restart_keeps_resting_orders_and_fills(tmp_path):
+    path = tmp_path / "paper.json"
+    b = PaperBroker(Prices(AAPL=100), state_path=path, clock=lambda: NOW)
+    b.submit(approved(Side.BUY, 2))
+    resting = b.submit(approved(Side.BUY, 3, order_type=OrderType.LIMIT, limit_price=D(95)))
+    again = PaperBroker(Prices(AAPL=94), state_path=path, clock=lambda: NOW)
+    assert len(again.fills) == 1 and again.fills[0].price == D(100)
+    filled = {o.order_id: o for o in again.orders()}[resting.order_id]
+    assert filled.status is OrderStatus.FILLED and filled.avg_fill_price == D(95)
+    assert again.positions()[0].quantity == D(5)
+    third = PaperBroker(Prices(AAPL=100), state_path=path, clock=lambda: NOW)
+    assert len(third.fills) == 2 and len(third.orders()) == 2
+
+
+def test_cancel_after_restart_and_unknown_order(tmp_path):
+    path = tmp_path / "paper.json"
+    b = PaperBroker(Prices(AAPL=100), state_path=path)
+    resting = b.submit(approved(Side.BUY, 1, order_type=OrderType.LIMIT, limit_price=D(50)))
+    again = PaperBroker(Prices(AAPL=100), state_path=path)
+    assert again.cancel(resting.order_id).status is OrderStatus.CANCELED
+    with pytest.raises(LookupError):
+        again.cancel("nope")
+
+
+def test_bad_or_missing_quotes_do_not_lock_the_account():
+    class Flaky(Prices):
+        broken = False
+
+        def quote(self, instrument):
+            if self.broken and instrument.symbol == "BAD":
+                raise LookupError("no price")
+            if self.broken and instrument.symbol == "NAN":
+                n = D("NaN")
+                return Quote(instrument, bid=n, ask=n, last=n, ts=NOW)
+            return super().quote(instrument)
+
+    data = Flaky(BAD=100, NAN=100)
+    b = PaperBroker(data, clock=lambda: NOW)
+    b.submit(approved(Side.BUY, 1, symbol="NAN"))
+    b.submit(approved(Side.BUY, 1, symbol="BAD", order_type=OrderType.LIMIT, limit_price=D(50)))
+    data.broken = True
+    account = b.account()  # NAN is marked at cost; the BAD order keeps resting
+    assert account.equity == account.cash + D(100)
+    assert [o.status for o in b.orders()].count(OrderStatus.OPEN) == 1

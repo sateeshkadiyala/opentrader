@@ -191,3 +191,32 @@ def test_cancel_tool_still_needs_the_users_yes():
     result = Engine(gw, reg, policy).run(Session(model="m"), "cancel it")
     assert result.tool_runs[0].decision.reason == "declined by the user"
     assert broker.orders()[0].status is OrderStatus.OPEN
+
+
+# -- regressions from the phase 0 review --------------------------------------------------
+
+
+def test_cancelling_a_filled_order_does_not_journal_the_fill_again():
+    gate, _, journal, _ = setup()
+    order = gate.propose(buy("1")).order
+    gate.cancel(order.order_id)
+    gate.cancel(order.order_id)
+    gate.sync()
+    assert journal.count("fill") == 1 and journal.count("order") == 1
+
+
+def test_resting_buys_count_toward_position_size_and_open_positions():
+    limits = RiskLimits(max_position_pct=D(25), max_open_positions=2, max_order_notional=D(50_000))
+    gate, _, _, _ = setup(limits=limits, AAPL=100, MSFT=100, NVDA=100)
+    assert gate.propose(buy("200", limit=97)).outcome == "submitted"  # $19,400 resting, 19%
+    assert "position_size" in gate.propose(buy("100", limit=96)).message  # would be 29%
+    assert gate.propose(buy("10", limit=97, symbol="MSFT")).outcome == "submitted"
+    assert "open_positions" in gate.propose(buy("10", limit=97, symbol="NVDA")).message
+
+
+def test_sync_takes_the_opening_equity_snapshot():
+    gate, _, journal, _ = setup()
+    gate.sync()
+    assert journal.count("equity_snapshot") == 1
+    gate.propose(buy("1"))
+    assert journal.count("equity_snapshot") == 1

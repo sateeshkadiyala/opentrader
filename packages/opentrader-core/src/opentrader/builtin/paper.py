@@ -4,9 +4,12 @@ Rules, kept deliberately simple for phase 0:
 - Market orders fill in full at the ask (buys) or bid (sells), falling back to the last price.
 - Limit orders fill at the limit when marketable; otherwise they rest and are re-checked
   whenever the account is read. Stop orders are rejected for now.
-- Cash only: no margin, no short selling. Orders that would need either are rejected.
+- Cash only: no margin, no short selling. Orders that would need either are rejected, and
+  resting orders count: open buys reserve cash (buying power is cash minus that reserve) and
+  open sells reserve shares. Both are checked again when a resting order fills.
 - No fees or slippage.
-State lives in memory, or in a JSON file when `state_path` is given.
+State lives in memory, or in a JSON file when `state_path` is given. The file keeps cash,
+positions, orders and fills, so resting orders survive a restart.
 """
 
 from __future__ import annotations
@@ -27,11 +30,16 @@ from ..core.models import (
     AssetClass,
     Fill,
     Instrument,
+    OptionDetails,
+    OptionRight,
     Order,
+    OrderIntent,
     OrderStatus,
     OrderType,
     Position,
+    Quote,
     Side,
+    TimeInForce,
 )
 from ..core.ports import MarketDataPort, Port
 
@@ -67,7 +75,7 @@ class PaperBroker:
         equity = self.cash + sum(
             (self._mark(sym) * qty for sym, (qty, _) in self._positions.items()), Decimal(0)
         )
-        return Account(self._ref, "USD", self.cash, equity, self.cash)
+        return Account(self._ref, "USD", self.cash, equity, self.cash - self._reserved_cash())
 
     def positions(self) -> list[Position]:
         self._work_resting_orders()
@@ -99,6 +107,8 @@ class PaperBroker:
         return new
 
     def cancel(self, order_id: str) -> Order:
+        if order_id not in self._orders:
+            raise KeyError(f"no paper order {order_id!r}")
         order = self._orders[order_id]
         if order.status is OrderStatus.OPEN:
             order = dataclasses.replace(order, status=OrderStatus.CANCELED)
@@ -113,15 +123,58 @@ class PaperBroker:
         if intent.order_type not in (OrderType.MARKET, OrderType.LIMIT):
             return f"{intent.order_type.value} orders are not simulated yet"
         if intent.side is Side.SELL:
-            held = self._positions.get(intent.instrument.symbol, (Decimal(0), Decimal(0)))[0]
-            if intent.quantity > held:
-                return f"cannot sell {intent.quantity}; holding {held} (no short selling)"
+            free = self._held(intent.instrument.symbol) - self._reserved_shares(
+                intent.instrument.symbol
+            )
+            if intent.quantity > free:
+                return (
+                    f"cannot sell {intent.quantity}; {free} shares are free after open sell "
+                    "orders (no short selling)"
+                )
+        elif intent.order_type is OrderType.LIMIT:
+            cost = intent.limit_price * intent.quantity
+            available = self.cash - self._reserved_cash()
+            if cost > available:
+                return f"insufficient buying power: need {cost}, have {available}"
         return None
+
+    def _held(self, symbol: str) -> Decimal:
+        return self._positions.get(symbol, (Decimal(0), Decimal(0)))[0]
+
+    def _open(self, side: Side, exclude: str | None = None) -> list[Order]:
+        return [
+            o
+            for o in self._orders.values()
+            if o.status is OrderStatus.OPEN and o.intent.side is side and o.order_id != exclude
+        ]
+
+    def _reserved_cash(self, exclude: str | None = None) -> Decimal:
+        return sum(
+            (
+                o.intent.limit_price * o.intent.quantity
+                for o in self._open(Side.BUY, exclude)
+                if o.intent.limit_price is not None
+            ),
+            Decimal(0),
+        )
+
+    def _reserved_shares(self, symbol: str, exclude: str | None = None) -> Decimal:
+        return sum(
+            (
+                o.intent.quantity
+                for o in self._open(Side.SELL, exclude)
+                if o.intent.instrument.symbol == symbol
+            ),
+            Decimal(0),
+        )
 
     def _try_fill(self, order: Order) -> Order:
         intent = order.intent
-        quote = self._data.quote(intent.instrument)
-        touch = (quote.ask if intent.side is Side.BUY else quote.bid) or quote.last
+        try:
+            quote = self._data.quote(intent.instrument)
+        except Exception:
+            return order  # no price right now; the order keeps resting
+        touch = _touch(quote, intent.side)
         if touch is None:
             return order  # no price yet; rests until one arrives
         if intent.order_type is OrderType.LIMIT:
@@ -132,13 +185,20 @@ class PaperBroker:
             price = limit
         else:
             price = touch
-        if intent.side is Side.BUY and price * intent.quantity > self.cash:
+        reason = None
+        if intent.side is Side.BUY:
+            available = self.cash - self._reserved_cash(exclude=order.order_id)
+            if price * intent.quantity > available:
+                reason = f"insufficient cash: need {price * intent.quantity}, have {available}"
+        else:
+            free = self._held(intent.instrument.symbol) - self._reserved_shares(
+                intent.instrument.symbol, exclude=order.order_id
+            )
+            if intent.quantity > free:
+                reason = f"cannot sell {intent.quantity}; holding {free} (no short selling)"
+        if reason:
             return dataclasses.replace(
-                order,
-                status=OrderStatus.REJECTED,
-                broker_payload={
-                    "reason": f"insufficient cash: need {price * intent.quantity}, have {self.cash}"
-                },
+                order, status=OrderStatus.REJECTED, broker_payload={"reason": reason}
             )
         self._apply_fill(intent.instrument.symbol, intent.side, intent.quantity, price)
         fill = Fill(
@@ -175,8 +235,14 @@ class PaperBroker:
             self._save()
 
     def _mark(self, symbol: str) -> Decimal:
-        q = self._data.quote(Instrument(symbol))
-        return q.last or q.bid or q.ask or self._positions[symbol][1]
+        try:
+            q = self._data.quote(Instrument(symbol))
+        except Exception:
+            return self._positions[symbol][1]  # no quote: value at cost
+        for price in (q.last, q.bid, q.ask):
+            if _usable(price):
+                return price
+        return self._positions[symbol][1]
 
     # -- persistence -----------------------------------------------------------------
     def _save(self) -> None:
@@ -187,18 +253,102 @@ class PaperBroker:
         state = {
             "cash": str(self.cash),
             "positions": {s: [str(q), str(a)] for s, (q, a) in self._positions.items()},
-            "orders": [to_jsonable(o) for o in self._orders.values()],
+            "orders": [
+                {**to_jsonable(o), "broker_payload": o.broker_payload}
+                for o in self._orders.values()
+            ],
+            "fills": [to_jsonable(f) for f in self.fills],
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2))
+        tmp.write_text(json.dumps(state, indent=2, default=str))
         tmp.replace(self._path)
 
     def _load(self, path: Path) -> None:
         state = json.loads(path.read_text())
         self.cash = Decimal(state["cash"])
         self._positions = {s: (Decimal(q), Decimal(a)) for s, (q, a) in state["positions"].items()}
-        # Order history is kept in the file for the user; only cash and positions are reloaded.
+        orders = [_order_from_json(o) for o in state.get("orders", [])]
+        self._orders = {o.order_id: o for o in orders}
+        self.fills = [_fill_from_json(f) for f in state.get("fills", [])]
+
+
+def _usable(price: Decimal | None) -> bool:
+    return price is not None and price.is_finite() and price > 0
+
+
+def _touch(quote: Quote, side: Side) -> Decimal | None:
+    """The price a market order would trade at: ask for buys, bid for sells, else last."""
+    first = quote.ask if side is Side.BUY else quote.bid
+    for price in (first, quote.last):
+        if _usable(price):
+            return price
+    return None
+
+
+def _dec(value: Any) -> Decimal | None:
+    return None if value is None else Decimal(str(value))
+
+
+def _when(value: str | None) -> datetime | None:
+    return None if value is None else datetime.fromisoformat(value)
+
+
+def _instrument_from_json(d: dict[str, Any]) -> Instrument:
+    opt = d.get("option")
+    option = None
+    if opt:
+        option = OptionDetails(
+            opt["underlying"],
+            datetime.fromisoformat(opt["expiry"]),
+            Decimal(opt["strike"]),
+            OptionRight(opt["right"]),
+            int(opt.get("multiplier", 100)),
+        )
+    return Instrument(
+        d["symbol"],
+        AssetClass(d.get("asset_class", "equity")),
+        d.get("exchange"),
+        d.get("currency", "USD"),
+        option,
+    )
+
+
+def _order_from_json(d: dict[str, Any]) -> Order:
+    i = d["intent"]
+    intent = OrderIntent(
+        i["account_ref"],
+        _instrument_from_json(i["instrument"]),
+        Side(i["side"]),
+        Decimal(i["quantity"]),
+        OrderType(i["order_type"]),
+        limit_price=_dec(i.get("limit_price")),
+        stop_price=_dec(i.get("stop_price")),
+        time_in_force=TimeInForce(i.get("time_in_force", "day")),
+        rationale=i.get("rationale", ""),
+        source=i.get("source", "agent"),
+    )
+    return Order(
+        d["order_id"],
+        intent,
+        OrderStatus(d["status"]),
+        Decimal(d.get("filled_quantity", "0")),
+        _dec(d.get("avg_fill_price")),
+        _when(d.get("submitted_at")),
+        d.get("broker_payload") or {},
+    )
+
+
+def _fill_from_json(d: dict[str, Any]) -> Fill:
+    return Fill(
+        d["order_id"],
+        _instrument_from_json(d["instrument"]),
+        Side(d["side"]),
+        Decimal(d["quantity"]),
+        Decimal(d["price"]),
+        datetime.fromisoformat(d["ts"]),
+        Decimal(d.get("fee", "0")),
+    )
 
 
 class PaperConnector:

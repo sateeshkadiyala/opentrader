@@ -60,10 +60,21 @@ class RiskLimits:
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} must be true or false")
                 values[name] = value
-            elif isinstance(default, Decimal):
-                values[name] = Decimal(str(value))
-            elif isinstance(default, int):
-                values[name] = int(value)
+            elif isinstance(default, Decimal | int):
+                if isinstance(value, bool) or not isinstance(value, int | float | str):
+                    raise ValueError(f"{name} must be a number")
+                try:
+                    number = Decimal(str(value))
+                except ArithmeticError:
+                    raise ValueError(f"{name} must be a number") from None
+                if not number.is_finite() or number < 0:
+                    raise ValueError(f"{name} must be zero or more")
+                if isinstance(default, int):
+                    if number != number.to_integral_value():
+                        raise ValueError(f"{name} must be a whole number")
+                    values[name] = int(number)
+                else:
+                    values[name] = number
             elif name == "asset_classes":
                 values[name] = frozenset(AssetClass(v) for v in value)
             else:
@@ -110,9 +121,8 @@ class RiskContext:
         q = self.quote
         if q is None:
             return None
-        if self.intent.side is Side.BUY:
-            return q.ask or q.last or q.bid
-        return q.bid or q.last or q.ask
+        order = (q.ask, q.last, q.bid) if self.intent.side is Side.BUY else (q.bid, q.last, q.ask)
+        return next((p for p in order if p is not None and p.is_finite() and p > 0), None)
 
     @property
     def order_price(self) -> Decimal | None:
@@ -127,6 +137,15 @@ class RiskContext:
 
     def held(self, symbol: str) -> Position | None:
         return next((p for p in self.positions if p.instrument.symbol == symbol), None)
+
+    def open_buys(self, symbol: str | None = None) -> list[Order]:
+        """Open buy orders, which will add to positions if they fill."""
+        return [
+            o
+            for o in self.open_orders
+            if o.intent.side is Side.BUY
+            and (symbol is None or o.intent.instrument.symbol == symbol)
+        ]
 
 
 @dataclass(frozen=True)
@@ -237,11 +256,22 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     if ctx.intent.side is Side.SELL:
         return CheckResult("position_size", True, "reduces the position")
     notional, equity = ctx.notional, ctx.account.equity
-    if notional is None or equity <= 0:
+    if notional is None:
+        return CheckResult("position_size", False, "cannot value the order without a price")
+    if equity <= 0:
         return CheckResult("position_size", False, "cannot size against zero equity")
-    held = ctx.held(ctx.intent.instrument.symbol)
+    symbol = ctx.intent.instrument.symbol
+    held = ctx.held(symbol)
     current = (held.market_value or held.avg_price * held.quantity) if held else Decimal(0)
-    pct = (current + notional) / equity * 100
+    # Resting buys in the same symbol count too; otherwise several small limit orders could
+    # add up to a position far over the limit once they fill.
+    pending = Decimal(0)
+    for order in ctx.open_buys(symbol):
+        price = order.intent.limit_price or ctx.reference_price
+        if price is None:
+            return CheckResult("position_size", False, "cannot value open orders without a price")
+        pending += price * (order.intent.quantity - order.filled_quantity)
+    pct = (current + pending + notional) / equity * 100
     if pct > limits.max_position_pct:
         return CheckResult(
             "position_size",
@@ -252,11 +282,17 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_open_positions(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
-    opening = ctx.intent.side is Side.BUY and ctx.held(ctx.intent.instrument.symbol) is None
-    if opening and len(ctx.positions) >= limits.max_open_positions:
-        return CheckResult(
-            "open_positions", False, f"already holding {len(ctx.positions)} positions"
-        )
+    symbol = ctx.intent.instrument.symbol
+    # Symbols with resting buys count as positions: they become one if the order fills.
+    symbols = {p.instrument.symbol for p in ctx.positions if p.quantity}
+    symbols |= {o.intent.instrument.symbol for o in ctx.open_buys()}
+    if ctx.intent.side is Side.BUY and symbol not in symbols:
+        if len(symbols) >= limits.max_open_positions:
+            return CheckResult(
+                "open_positions",
+                False,
+                f"already {len(symbols)} positions, counting open buy orders",
+            )
     return CheckResult("open_positions", True)
 
 

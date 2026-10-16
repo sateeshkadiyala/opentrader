@@ -139,7 +139,15 @@ class OrderGate:
         return order
 
     def sync(self) -> list[Order]:
-        """Journal status changes of orders that were still open, such as resting limit fills."""
+        """Journal status changes of orders that were still open, such as resting limit fills.
+
+        Also takes the day's opening equity snapshot, the daily-loss baseline, the first time it
+        runs each market day. The CLI calls this when a session starts and after every turn.
+        """
+        account = self.broker.account()
+        self._start_of_day_equity(
+            account.account_ref, account.equity, self._market_day_start(self._clock())
+        )
         open_ids = self._journaled_open_orders()
         if not open_ids:
             return []
@@ -191,6 +199,13 @@ class OrderGate:
         return datetime.combine(local.date(), time(0), MARKET_TZ).astimezone(UTC)
 
     def _record_order(self, order: Order, ticket_id: str | None) -> None:
+        """Journal an order's new state. Repeats of the last journaled state are skipped, so a
+        cancel of a filled order or a second sync never records the fill again."""
+        previous = self.journal.events(
+            kind="order", order_id=order.order_id, limit=1, newest_first=True
+        )
+        if previous and previous[0].payload["order"]["status"] == order.status.value:
+            return
         account = order.intent.account_ref
         self.journal.record(
             "order",

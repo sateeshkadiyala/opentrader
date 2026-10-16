@@ -163,3 +163,24 @@ def test_limits_reject_unknown_or_mistyped_settings():
         RiskLimits.from_mapping({"max_oder": 1})
     with pytest.raises(ValueError, match="true or false"):
         RiskLimits.from_mapping({"kill_switch": "no"})
+
+
+def test_nan_quote_counts_as_no_quote():
+    nan = D("NaN")
+    i = intent()
+    f = failures(ctx(i, quote=Quote(i.instrument, nan, nan, nan, NOON_ET)))
+    assert "no quote" in f["price"]
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"max_order_notional": True}, "must be a number"),
+        ({"max_order_notional": "lots"}, "must be a number"),
+        ({"max_position_pct": -5}, "zero or more"),
+        ({"max_open_positions": 2.5}, "whole number"),
+    ],
+)
+def test_limits_reject_bad_numbers(settings, message):
+    with pytest.raises(ValueError, match=message):
+        RiskLimits.from_mapping(settings)

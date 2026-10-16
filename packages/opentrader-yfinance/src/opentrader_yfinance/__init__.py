@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -24,6 +25,13 @@ def _dec(value: Any) -> Decimal:
     return Decimal(str(round(float(value), 6)))
 
 
+def _finite(value: Any) -> bool:
+    try:
+        return value is not None and math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
 def _default_ticker(symbol: str) -> Any:
     import yfinance
 
@@ -37,7 +45,7 @@ class YFinanceMarketData:
     def quote(self, instrument: Instrument) -> Quote:
         info = self._ticker(instrument.symbol).fast_info
         last = info.last_price
-        if last is None:
+        if not _finite(last) or float(last) <= 0:
             raise LookupError(f"no price for {instrument.symbol} from Yahoo Finance")
         return Quote(instrument, bid=None, ask=None, last=_dec(last), ts=datetime.now(UTC))
 
@@ -49,6 +57,8 @@ class YFinanceMarketData:
         )
         bars = []
         for ts, row in frame.iterrows():
+            if not all(_finite(row[k]) for k in ("Open", "High", "Low", "Close")):
+                continue  # Yahoo leaves gaps (holidays, halts) as NaN rows
             stamp = ts.to_pydatetime()
             bars.append(
                 Bar(
@@ -59,7 +69,7 @@ class YFinanceMarketData:
                     _dec(row["High"]),
                     _dec(row["Low"]),
                     _dec(row["Close"]),
-                    _dec(row["Volume"]),
+                    _dec(row["Volume"]) if _finite(row["Volume"]) else Decimal(0),
                 )
             )
         return bars

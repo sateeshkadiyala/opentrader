@@ -27,7 +27,7 @@ EXIT_WORDS = {"exit", "quit", ":q"}
 
 def home() -> Path:
     """Where opentrader keeps its files (env OPENTRADER_HOME, default ~/.opentrader)."""
-    return Path(os.environ.get("OPENTRADER_HOME", "~/.opentrader")).expanduser()
+    return Path(os.environ.get("OPENTRADER_HOME") or "~/.opentrader").expanduser()
 
 
 def halt_path() -> Path:
@@ -77,7 +77,8 @@ def open_connectors(
 def _confirm(prompt: str) -> bool:
     try:
         return input(prompt).strip().lower() in {"y", "yes"}
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):  # Ctrl-D or Ctrl-C at a prompt means no
+        print()
         return False
 
 
@@ -172,6 +173,7 @@ def chat(
     gate = None
     if data is not None and broker is not None:
         gate = OrderGate(broker, data, journal, limits, ask_ticket, halt_path=halt_path())
+        gate.sync()  # snapshot opening equity and pick up orders that filled while away
     engine = Engine(
         AisuiteGateway(),
         build_registry(data, broker, gate),
@@ -266,7 +268,10 @@ def summarize(event: JournalEvent) -> str:
 
 
 def show_journal(journal_path: str, limit: int, ticket: str | None, everything: bool) -> int:
-    if not Path(journal_path).exists():
+    if not journal_path:
+        print("the journal is off (in-memory only); set --journal or OPENTRADER_JOURNAL")
+        return 0
+    if not Path(journal_path).is_file():
         print(f"no journal yet at {journal_path}")
         return 0
     journal = Journal(journal_path)
@@ -337,7 +342,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "risk":
         return show_risk(str(Path(args.risk).expanduser()) if args.risk else None)
     if args.command == "journal":
-        return show_journal(str(Path(args.journal).expanduser()), args.limit, args.ticket, args.all)
+        path = str(Path(args.journal).expanduser()) if args.journal else ""
+        return show_journal(path, args.limit, args.ticket, args.all)
     return 2
 
 
