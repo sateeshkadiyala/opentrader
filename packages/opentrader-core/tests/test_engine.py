@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from opentrader.models import AssistantTurn, ToolCall, parse_openai_response
 from opentrader.runtime import Engine, Session, TierPolicy
 from opentrader.tools import BUILTIN_TOOLS, Tier, ToolRegistry, tool
@@ -154,3 +156,43 @@ def test_parse_openai_response_flags_bad_arguments():
     msg = SimpleNamespace(content="", tool_calls=[SimpleNamespace(id="t1", function=fn)])
     turn = parse_openai_response(SimpleNamespace(choices=[SimpleNamespace(message=msg)]))
     assert turn.tool_calls[0].parse_error
+
+
+def test_empty_answer_is_stored_as_a_placeholder():
+    session = Session(model="m")
+    result = Engine(ScriptedGateway([AssistantTurn(text=None)]), registry()).run(session, "hi")
+    assert result.text == ""
+    assert session.messages[-1] == {"role": "assistant", "content": "(no answer)"}
+
+
+def test_interrupt_during_a_tool_still_answers_every_tool_call():
+    def stop(spec, call):
+        raise KeyboardInterrupt
+
+    calls = (
+        call("position_size", account_equity=1, risk_percent=1, entry=2, stop=1),
+        call("propose_order", symbol="AAPL", quantity=1),
+        call("risk_reward", entry=1, stop=0.5, target=2),
+    )
+    session = Session(model="m")
+    gw = ScriptedGateway([AssistantTurn(None, calls)])
+    engine = Engine(gw, registry(propose_order), TierPolicy(approver=stop))
+    with pytest.raises(KeyboardInterrupt):
+        engine.run(session, "go")
+    tool_ids = [m["tool_call_id"] for m in session.messages if m["role"] == "tool"]
+    assert tool_ids == [c.id for c in calls]
+    assert tool_messages(session)[1:] == [{"ok": False, "result": "not run: interrupted"}] * 2
+
+
+def test_non_finite_tool_results_never_reach_the_provider():
+    @tool(Tier.ANALYZE)
+    def blowup() -> dict:
+        """Return infinity."""
+        return {"x": float("inf")}
+
+    gw = ScriptedGateway([AssistantTurn(None, (call("blowup"),)), AssistantTurn("ok")])
+    session = Session(model="m")
+    Engine(gw, registry(blowup)).run(session, "go")
+    assert tool_messages(session) == [
+        {"ok": False, "result": "the tool returned a non-finite number"}
+    ]

@@ -97,3 +97,26 @@ class TestYFinanceContract(MarketDataContract):
             return ticker
 
         return YFinanceMarketData(factory)
+
+
+def test_nan_or_zero_price_is_no_price():
+    for bad in (float("nan"), 0.0):
+        data, tickers = make()
+        tickers["AAPL"] = FakeTicker("AAPL")
+        tickers["AAPL"].fast_info = SimpleNamespace(last_price=bad)
+        with pytest.raises(LookupError):
+            data.quote(AAPL)
+
+
+def test_nan_history_rows_are_skipped():
+    class GappyTicker(FakeTicker):
+        def history(self, **kwargs):
+            frame = super().history(**kwargs)
+            frame.iloc[0, frame.columns.get_loc("Close")] = float("nan")
+            frame.iloc[1, frame.columns.get_loc("Volume")] = float("nan")
+            return frame
+
+    data = YFinanceMarketData(GappyTicker)
+    start, end = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 15, tzinfo=UTC)
+    bars = data.bars(AAPL, Timeframe.D1, start, end)
+    assert [b.close for b in bars] == [Decimal("232.75")] and bars[0].volume == 0

@@ -57,3 +57,19 @@ def test_risk_reward():
     assert risk_reward(100, 95, 115) == {"ratio": 3.0, "side": "long"}
     with pytest.raises(ValueError):
         risk_reward(100, 95, 90)
+
+
+def test_position_size_uses_exact_decimal_math():
+    assert position_size(10_000, 1, 1.1, 1.0)["shares"] == 1000
+    assert position_size(10_000, 1, 0.3, 0.2)["shares"] == 1000
+
+
+def test_tools_reject_non_finite_numbers_and_flat_targets():
+    with pytest.raises(ValueError, match="finite"):
+        position_size(float("inf"), 1, 100, 95)
+    with pytest.raises(ValueError, match="finite"):
+        risk_reward(100, 95, float("nan"))
+    with pytest.raises(ValueError, match="profit side"):
+        risk_reward(100, 110, 100)  # short, target at entry
+    with pytest.raises(ValueError, match="profit side"):
+        risk_reward(100, 90, 100)
