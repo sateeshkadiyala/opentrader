@@ -1069,10 +1069,14 @@ version = "0.0.1"
 source = { editable = "packages/opentrader-core" }
 dependencies = [
     { name = "aisuite", extra = ["anthropic", "mcp", "openai"] },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "aisuite", extras = ["anthropic", "openai", "mcp"], specifier = ">=0.2.0" }]
+requires-dist = [
+    { name = "aisuite", extras = ["anthropic", "openai", "mcp"], specifier = ">=0.2.0" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
+]
 
 [[package]]
 name = "opentrader-workspace"
