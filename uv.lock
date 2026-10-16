@@ -1072,11 +1072,18 @@ dependencies = [
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 
+[package.optional-dependencies]
+testing = [
+    { name = "pytest" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "aisuite", extras = ["anthropic", "openai", "mcp"], specifier = ">=0.2.0" },
+    { name = "pytest", marker = "extra == 'testing'", specifier = ">=8" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
+provides-extras = ["testing"]
 
 [[package]]
 name = "opentrader-workspace"
