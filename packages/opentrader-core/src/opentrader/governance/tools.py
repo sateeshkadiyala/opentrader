@@ -38,7 +38,8 @@ def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
         limit_price: float | None = None,
         rationale: str = "",
     ) -> dict:
-        """Propose a stock order: risk checks run, then the user approves or declines a ticket.
+        """Place a stock order at the user's broker. Risk checks run first, then the user
+        approves or declines a ticket in the terminal; an approved order is sent right away.
 
         Args:
             symbol: Ticker symbol, for example AAPL.
