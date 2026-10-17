@@ -1,5 +1,6 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
-`rules`, `playbooks`, `skills`, `halt`, `resume`, `risk` and `journal` commands."""
+`rules`, `playbooks`, `skills`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
+commands."""
 
 from __future__ import annotations
 
@@ -46,7 +47,8 @@ from .governance import (
     trade_tools,
 )
 from .governance.calendar import MARKET_TZ
-from .journal import Journal, JournalEvent
+from .journal import Journal, JournalEvent, results_tools, trade_results
+from .journal.results import Summary
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
 from .runtime.engine import (
@@ -319,6 +321,8 @@ def chat(
         )
         gate.sync()  # snapshot opening equity and pick up orders that filled while away
     registry = build_registry(data, broker, gate)
+    if journal_path:
+        registry.register_all(results_tools(journal))
     if skills:
         registry.register_all(skill_tools(skills))
     if playbook is not None and playbook.tools is not None:
@@ -914,6 +918,81 @@ def show_journal(journal_path: str, limit: int, ticket: str | None, everything: 
     return 0
 
 
+def _signed(value: Decimal) -> str:
+    return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+
+
+def _summary_line(s: Summary) -> str:
+    rate = f" ({s.win_rate:.0f}% won)" if s.win_rate is not None else ""
+    noun = "trade" if s.trades == 1 else "trades"
+    return f"{s.trades} closed {noun}, {s.wins} won, {s.losses} lost{rate}"
+
+
+def show_report(
+    journal_path: str,
+    days: float | None,
+    account: str | None,
+    playbook: str | None,
+    limit: int = 20,
+) -> int:
+    if not journal_path:
+        print("the journal is off (in-memory only); set --journal or OPENTRADER_JOURNAL")
+        return 0
+    if not Path(journal_path).is_file():
+        print(f"no journal yet at {journal_path}")
+        return 0
+    since = datetime.now(UTC) - timedelta(days=days) if days else None
+    results = trade_results(
+        Journal(journal_path), since=since, account_ref=account, playbook=playbook
+    )
+    window = f"the last {days:g} days" if days else "all time"
+    scope = ", ".join(x for x in (account, f"{playbook} playbook" if playbook else None) if x)
+    print(f"results for {window}" + (f" ({scope})" if scope else ""))
+    s = results.summary
+    print(f"  {_summary_line(s)}")
+    if s.trades:
+        parts = [f"P&L {_signed(s.pnl)}"]
+        if s.average_win is not None:
+            parts.append(f"average win {_signed(s.average_win)}")
+        if s.average_loss is not None:
+            parts.append(f"average loss {_signed(s.average_loss)}")
+        if s.profit_factor is not None:
+            parts.append(f"profit factor {s.profit_factor:.2f}")
+        print("  " + " · ".join(parts))
+        if s.average_r is not None:
+            noun = "trade" if s.with_stop == 1 else "trades"
+            print(f"  average {s.average_r:+.2f}R over {s.with_stop} {noun} with a stop-loss")
+    groups = results.by_playbook()
+    if len(groups) > 1 or (groups and None not in groups):
+        print("by playbook")
+        for name, g in sorted(groups.items(), key=lambda kv: kv[0] or ""):
+            rate = f"{g.win_rate:.0f}% won" if g.win_rate is not None else ""
+            print(f"  {name or '(none)':<12} {g.trades:>4} trades  {rate:>8}  {_signed(g.pnl)}")
+    if results.trades:
+        print("recent trades")
+        for t in results.trades[-limit:]:
+            qty = f"{t.quantity.normalize():f}"
+            r = f"  {t.r_multiple:+.2f}R" if t.r_multiple is not None else ""
+            print(
+                f"  {t.closed_at.astimezone().date()}  {t.symbol:<6} {qty} @ {t.entry_price}"
+                f" -> {t.exit_price}  {_signed(t.pnl)}{r}  {t.exit}"
+                + (f"  {t.playbook}" if t.playbook else "")
+            )
+    if results.open_lots:
+        print("still open")
+        for lot in results.open_lots:
+            qty = f"{lot.quantity.normalize():f}"
+            print(
+                f"  {lot.symbol:<6} {qty} @ {lot.price} since {lot.opened_at.astimezone().date()}"
+            )
+    if results.unmatched_sells:
+        print(
+            f"  ({results.unmatched_sells} sells had no buy in the journal to match, such as "
+            "shares bought before opentrader; they are left out)"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="opentrader")
     parser.add_argument("--version", action="version", version=f"opentrader {__version__}")
@@ -1030,6 +1109,12 @@ def main(argv: list[str] | None = None) -> int:
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
     risk_cmd.add_argument("--risk", default=risk_default)
     risk_cmd.add_argument("--playbook", help="show the limits as this playbook tightens them")
+    report_cmd = sub.add_parser("report", help="closed trades, win rate and P&L from the journal")
+    report_cmd.add_argument("--journal", default=journal_default)
+    report_cmd.add_argument("--days", type=float, default=30, help="look back this far (0: all)")
+    report_cmd.add_argument("--account", help="only this account, such as alpaca:paper")
+    report_cmd.add_argument("--playbook", help="only trades opened under this playbook")
+    report_cmd.add_argument("-n", "--limit", type=int, default=20, help="recent trades to list")
     journal_cmd = sub.add_parser("journal", help="show recent proposals, checks and orders")
     journal_cmd.add_argument("--journal", default=journal_default)
     journal_cmd.add_argument("-n", "--limit", type=int, default=30)
@@ -1087,6 +1172,12 @@ def main(argv: list[str] | None = None) -> int:
         return resume()
     if args.command == "risk":
         return show_risk(str(Path(args.risk).expanduser()) if args.risk else None, args.playbook)
+    if args.command == "report":
+        path = str(Path(args.journal).expanduser()) if args.journal else ""
+        if not (args.days >= 0 and math.isfinite(args.days)):
+            print("error: --days must be zero or more", file=sys.stderr)
+            return 2
+        return show_report(path, args.days, args.account, args.playbook, args.limit)
     if args.command == "journal":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         return show_journal(path, args.limit, args.ticket, args.all)
