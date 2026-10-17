@@ -239,3 +239,82 @@ def test_chat_without_alpaca_keys_says_which_to_set(monkeypatch, capsys, tmp_pat
     data, broker = cli.open_connectors(None, None, None, "alpaca:paper")
     assert (data, broker) == (None, None)
     assert "APCA_API_KEY_ID" in capsys.readouterr().err
+
+
+# -- connect and connectors --check ----------------------------------------------------------
+
+
+@pytest.fixture
+def fake_alpaca(monkeypatch):
+    import opentrader_alpaca
+
+    fake = FakeAlpaca(AAPL=100)
+    original = opentrader_alpaca.AlpacaConnector.__init__
+    monkeypatch.setattr(
+        opentrader_alpaca.AlpacaConnector,
+        "__init__",
+        lambda self, transport=None: original(self, fake.transport),
+    )
+    for var in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    return fake
+
+
+def typed(monkeypatch, *values):
+    """Answer connect's prompts; the secret goes through getpass, so it is never echoed."""
+    asked = []
+
+    def answer(prompt=""):
+        asked.append(prompt)
+        return values[len(asked) - 1]
+
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "SECRET:" + answer(prompt))
+    return asked
+
+
+def test_connect_alpaca_saves_keys_that_alpaca_accepts(
+    monkeypatch, capsys, fake_alpaca, memory_keychain
+):
+    from opentrader import cli
+
+    fake_alpaca.secret = "SECRET:secret"
+    typed(monkeypatch, "PKTEST", "secret", "")
+    assert cli.main(["connect", "alpaca:paper"]) == 0
+    out = capsys.readouterr().out
+    assert "Checked: Alpaca paper account" in out and "chat --broker alpaca:paper" in out
+    assert memory_keychain.saved == {
+        ("opentrader", "alpaca:paper:key_id"): "PKTEST",
+        ("opentrader", "alpaca:paper:secret_key"): "SECRET:secret",
+    }
+    assert cli.main(["connectors", "--check", "alpaca:paper"]) == 0
+    out = capsys.readouterr().out
+    assert "API secret key: from the OS keychain" in out and "check: ok" in out
+    assert "SECRET" not in out and "PKTEST" not in out
+
+
+def test_connect_alpaca_refuses_bad_keys_and_saves_nothing(
+    monkeypatch, capsys, fake_alpaca, memory_keychain
+):
+    from opentrader import cli
+
+    typed(monkeypatch, "PKWRONG", "nope", "")
+    assert cli.main(["connect", "alpaca:paper"]) == 1
+    assert "nothing was saved" in capsys.readouterr().err
+    assert memory_keychain.saved == {}
+
+
+def test_environment_keys_win_and_connect_says_so(
+    monkeypatch, capsys, fake_alpaca, memory_keychain
+):
+    from opentrader import cli
+
+    fake_alpaca.secret = "SECRET:secret"
+    monkeypatch.setenv("APCA_API_KEY_ID", "PKTEST")
+    typed(monkeypatch, "PKTEST", "secret", "iex")
+    assert cli.main(["connect", "alpaca:paper"]) == 0
+    assert "APCA_API_KEY_ID is set in your environment" in capsys.readouterr().out
+    assert cli.main(["connectors", "--check", "alpaca:paper"]) == 0
+    out = capsys.readouterr().out
+    assert "API key ID: from APCA_API_KEY_ID" in out
+    assert "Market data feed: from the OS keychain" in out

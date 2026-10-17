@@ -3,11 +3,17 @@ import pytest
 from opentrader.connectors import (
     AuthField,
     ConnectorDescriptor,
+    KeychainUnavailableError,
     MissingCredentialsError,
+    credential_sources,
+    forget_credentials,
+    require_keychain,
     resolve_credentials,
+    store_credentials,
 )
 from opentrader.connectors.credentials import KEYRING_SERVICE, env_names
 from opentrader.core import Port
+from opentrader.testing import MemoryKeychain
 
 DESC = ConnectorDescriptor(
     id="acme-broker",
@@ -71,3 +77,53 @@ def test_a_broken_keychain_counts_as_empty():
     env = {"ACME_KEY": "k"}
     with pytest.raises(MissingCredentialsError):
         resolve_credentials(DESC, None, environ=env, keyring_get=broken)
+
+
+def test_stored_values_are_found_and_sources_name_no_values():
+    keychain = MemoryKeychain()
+    written = store_credentials(
+        DESC, "main", {"api_key": "k", "secret": "s", "region": ""}, backend=keychain
+    )
+    assert written == ["acme-broker:main:api_key", "acme-broker:main:secret"]
+    got = resolve_credentials(DESC, "main", environ={}, keyring_get=keychain.get_password)
+    assert got == {"api_key": "k", "secret": "s"}
+    env = {"ACME_KEY": "from-env"}
+    sources = credential_sources(DESC, "main", environ=env, keyring_get=keychain.get_password)
+    assert [(f.key, src) for f, src in sources] == [
+        ("api_key", "ACME_KEY"),
+        ("secret", "keychain"),
+        ("region", None),
+    ]
+
+
+def test_forget_removes_only_what_was_saved():
+    keychain = MemoryKeychain()
+    store_credentials(DESC, "main", {"secret": "s"}, backend=keychain)
+    assert forget_credentials(DESC, "main", backend=keychain) == ["acme-broker:main:secret"]
+    assert keychain.saved == {}
+    assert forget_credentials(DESC, "main", backend=keychain) == []
+
+
+def test_storing_needs_a_keychain_and_known_fields(monkeypatch):
+    monkeypatch.setattr("opentrader.connectors.credentials._keyring", lambda: None)
+    with pytest.raises(KeychainUnavailableError, match="keyring package"):
+        store_credentials(DESC, "main", {"secret": "s"})
+    with pytest.raises(KeyError):
+        store_credentials(DESC, "main", {"nope": "x"}, backend=MemoryKeychain())
+
+    class Locked(MemoryKeychain):
+        def set_password(self, service, user, value):
+            raise RuntimeError("no backend")
+
+    with pytest.raises(KeychainUnavailableError, match="no backend"):
+        store_credentials(DESC, "main", {"secret": "s"}, backend=Locked())
+
+
+def test_a_machine_without_a_keychain_is_reported_up_front(monkeypatch):
+    import keyring
+    from keyring.backends.fail import Keyring as Fail
+
+    monkeypatch.setattr(keyring, "get_keyring", lambda: Fail())
+    monkeypatch.setattr("opentrader.connectors.credentials._keyring", lambda: keyring)
+    with pytest.raises(KeychainUnavailableError, match="no OS keychain"):
+        require_keychain()

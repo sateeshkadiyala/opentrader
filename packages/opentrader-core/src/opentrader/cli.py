@@ -1,8 +1,10 @@
-"""`opentrader` command line: `chat` with the agent, plus `halt`, `resume`, `risk` and `journal`."""
+"""`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
+`halt`, `resume`, `risk` and `journal` commands."""
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -11,7 +13,20 @@ from typing import Any
 
 from . import __version__
 from .builtin import BUILTIN_CONNECTORS
-from .connectors import ConnectorRef, ConnectorRegistry, resolve_credentials
+from .connectors import (
+    AuthField,
+    ConnectorError,
+    ConnectorRef,
+    ConnectorRegistry,
+    KeychainUnavailableError,
+    MissingCredentialsError,
+    credential_sources,
+    forget_credentials,
+    require_keychain,
+    resolve_credentials,
+    store_credentials,
+)
+from .connectors.credentials import env_names
 from .connectors.tools import broker_tools, market_data_tools
 from .core.ports import BrokerPort, MarketDataPort, Port
 from .governance import GATE_APPROVED, OrderGate, RiskLimits, Ticket, trade_tools
@@ -240,6 +255,168 @@ def chat(
         print(f"\nopentrader> {result.text}")
 
 
+def _find_connector(connectors: ConnectorRegistry, ref: str) -> tuple[ConnectorRef, Any] | None:
+    try:
+        parsed = ConnectorRef.parse(ref)
+        return parsed, connectors.get(parsed.connector)
+    except (ValueError, ConnectorError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+
+
+def _ask(field: AuthField) -> str:
+    if field.help:
+        print(f"  {field.label}: {field.help}")
+    prompt = f"  {field.label}{'' if field.required else ' (optional, Enter to skip)'}: "
+    return (getpass.getpass(prompt) if field.secret else input(prompt)).strip()
+
+
+def _usage(parsed: ConnectorRef, connector: Any) -> str:
+    ports = connector.descriptor.ports
+    flag = "--broker" if Port.BROKER in ports else "--data"
+    return f"opentrader chat {flag} {parsed}"
+
+
+def connect(ref: str, check: bool = True) -> int:
+    """Ask for a connector's credentials, check them, and save them to the OS keychain."""
+    found = _find_connector(connector_registry(), ref)
+    if found is None:
+        return 2
+    parsed, connector = found
+    desc = connector.descriptor
+    if "paper" not in desc.modes:
+        print(f"error: {desc.title} has no paper mode; paper accounts only", file=sys.stderr)
+        return 2
+    if not any(f.required or f.secret for f in desc.auth_fields):
+        print(f"{desc.title} needs no keys; use it with: {_usage(parsed, connector)}")
+        return 0
+    required = [f for f in desc.auth_fields if f.required]
+    names = ", ".join(env_names(desc.id, parsed.account, f)[-1] for f in required)
+    try:
+        require_keychain()
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}; set {names} in your environment instead", file=sys.stderr)
+        return 1
+    print(f"Connecting {desc.title} as {parsed}.")
+    if desc.docs_url:
+        print(f"Get your paper account keys from {desc.docs_url}")
+    print("Values go to your OS keychain, not a file. The agent never sees them.")
+    values: dict[str, str] = {}
+    try:
+        for field in desc.auth_fields:
+            value = _ask(field)
+            if not value and field.required:
+                print(f"error: {field.label} is required; nothing was saved", file=sys.stderr)
+                return 2
+            if value:
+                values[field.key] = value
+    except (EOFError, KeyboardInterrupt):
+        print("\ncancelled; nothing was saved")
+        return 1
+    if check:
+        try:
+            result = connector.validate(values, "paper")
+        except Exception as exc:
+            result = None
+            error = f"{type(exc).__name__}: {exc}"
+        else:
+            error = result.error
+        if result is None or not result.ok:
+            print(f"error: {parsed} refused these: {error}; nothing was saved", file=sys.stderr)
+            return 1
+        print(f"Checked: {result.identity or 'ok'}")
+    try:
+        written = store_credentials(desc, parsed.account, values)
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}; set {names} in your environment instead", file=sys.stderr)
+        return 1
+    print(f"Saved {len(written)} values to the OS keychain (service 'opentrader').")
+    for _field, source in credential_sources(desc, parsed.account):
+        if source not in (None, "keychain"):
+            print(f"note: {source} is set in your environment and wins over the keychain")
+    print(f"Use it with: {_usage(parsed, connector)}")
+    return 0
+
+
+def disconnect(ref: str) -> int:
+    found = _find_connector(connector_registry(), ref)
+    if found is None:
+        return 2
+    parsed, connector = found
+    try:
+        removed = forget_credentials(connector.descriptor, parsed.account)
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if removed:
+        print(f"Removed {len(removed)} saved values for {parsed} from the OS keychain.")
+    else:
+        print(f"Nothing was saved for {parsed} in the OS keychain.")
+    return 0
+
+
+def _ports(connector: Any) -> str:
+    return ", ".join(sorted(p.value for p in connector.descriptor.ports))
+
+
+def list_connectors() -> int:
+    connectors = connector_registry()
+    rows = sorted(connectors.descriptors(), key=lambda d: d.id)
+    width = max((len(d.id) for d in rows), default=0)
+    title_width = max((len(d.title) for d in rows), default=0)
+    print(f"  {'id':<{width}}  {'name':<{title_width}}  {'serves':<20}  needs")
+    for d in rows:
+        keys = ", ".join(f.key for f in d.auth_fields if f.required) or "no keys"
+        ports = ", ".join(sorted(p.value for p in d.ports))
+        print(f"  {d.id:<{width}}  {d.title:<{title_width}}  {ports:<20}  {keys}")
+    for err in connectors.discovery_errors:
+        print(f"  {err.entry_point:<{width}}  failed to load: {err.error}")
+    print("check one with: opentrader connectors --check <connector>:<account>")
+    return 1 if connectors.discovery_errors else 0
+
+
+def check_connector(connectors: ConnectorRegistry, ref: str) -> bool:
+    """Show where each credential comes from (never the value) and make one real call."""
+    found = _find_connector(connectors, ref)
+    if found is None:
+        return False
+    parsed, connector = found
+    desc = connector.descriptor
+    print(f"{parsed} ({desc.title}: {_ports(connector)})")
+    for field, source in credential_sources(desc, parsed.account):
+        if source == "keychain":
+            where = "from the OS keychain"
+        elif source:
+            where = f"from {source}"
+        else:
+            where = "not set" + ("" if field.required else " (optional)")
+        print(f"  {field.label}: {where}")
+    try:
+        creds = resolve_credentials(desc, parsed.account)
+    except MissingCredentialsError as exc:
+        labels = ", ".join(f.label for f in exc.fields)
+        names = ", ".join(env_names(desc.id, parsed.account, f)[-1] for f in exc.fields)
+        print(f"  check: skipped, missing {labels}")
+        print(f"  run `opentrader connect {parsed}` or set {names}")
+        return False
+    try:
+        result = connector.validate(creds, "paper")
+    except Exception as exc:
+        print(f"  check: failed, {type(exc).__name__}: {exc}")
+        return False
+    if not result.ok:
+        print(f"  check: failed, {result.error}")
+        return False
+    print(f"  check: ok, {result.identity or 'connected'}")
+    return True
+
+
+def check_connectors(refs: list[str]) -> int:
+    connectors = connector_registry()
+    results = [check_connector(connectors, ref) for ref in refs]
+    return 0 if all(results) else 1
+
+
 def halt() -> int:
     path = halt_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -359,6 +536,21 @@ def main(argv: list[str] | None = None) -> int:
         help="SQLite journal file; empty string for in-memory (env OPENTRADER_JOURNAL)",
     )
 
+    connect_cmd = sub.add_parser("connect", help="save a connector's keys to the OS keychain")
+    connect_cmd.add_argument("ref", help="connector and account label, such as alpaca:paper")
+    connect_cmd.add_argument(
+        "--no-check", action="store_true", help="save without calling the service first"
+    )
+    disconnect_cmd = sub.add_parser("disconnect", help="remove a connector's saved keys")
+    disconnect_cmd.add_argument("ref", help="the same ref given to connect, such as alpaca:paper")
+    connectors_cmd = sub.add_parser("connectors", help="list installed connectors or check one")
+    connectors_cmd.add_argument(
+        "--check",
+        action="append",
+        metavar="REF",
+        help="check a connector account's credentials with one real call; can repeat",
+    )
+
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
@@ -375,6 +567,12 @@ def main(argv: list[str] | None = None) -> int:
         journal = str(Path(args.journal).expanduser()) if args.journal else None
         risk = str(Path(args.risk).expanduser()) if args.risk else None
         return chat(args.model, args.data, args.data_dir, paper, risk, journal, args.broker)
+    if args.command == "connect":
+        return connect(args.ref, check=not args.no_check)
+    if args.command == "disconnect":
+        return disconnect(args.ref)
+    if args.command == "connectors":
+        return check_connectors(args.check) if args.check else list_connectors()
     if args.command == "halt":
         return halt()
     if args.command == "resume":

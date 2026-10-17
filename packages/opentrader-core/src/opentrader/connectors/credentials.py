@@ -8,7 +8,9 @@ Each auth field is looked up in this order:
 2. The OS keychain, through the optional `keyring` package, under the service `opentrader`
    and the user name `<connector>:<account>:<field>`.
 
-Values passed explicitly (such as a CLI flag) win over both.
+Values passed explicitly (such as a CLI flag) win over both. `opentrader connect` writes to the
+keychain with `store_credentials`; `opentrader connectors --check` reports where each value was
+found with `credential_sources`, never the value itself.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Mapping
+from typing import Any
 
 from .descriptor import AuthField, ConnectorDescriptor
 
@@ -30,6 +33,10 @@ class MissingCredentialsError(LookupError):
         super().__init__(
             f"{connector} needs {hints}; set them in the environment or the OS keychain"
         )
+
+
+class KeychainUnavailableError(RuntimeError):
+    """No usable OS keychain: the `keyring` package is missing or has no backend."""
 
 
 def _env_part(text: str) -> str:
@@ -51,12 +58,41 @@ def keyring_user(connector: str, account: str | None, field: AuthField) -> str:
     return f"{connector}:{account or 'default'}:{field.key}"
 
 
-def _keyring_get() -> Callable[[str, str], str | None] | None:
+def _keyring() -> Any | None:
     try:
         import keyring
     except ImportError:
         return None
-    return keyring.get_password
+    return keyring
+
+
+def _keyring_get() -> Callable[[str, str], str | None] | None:
+    backend = _keyring()
+    return backend.get_password if backend is not None else None
+
+
+Lookup = Callable[[str, str], str | None]
+
+
+def _find(
+    descriptor: ConnectorDescriptor,
+    account: str | None,
+    field: AuthField,
+    env: Mapping[str, str],
+    get: Lookup | None,
+) -> tuple[str | None, str | None]:
+    """The field's value and where it came from: an env var name or "keychain"."""
+    for name in env_names(descriptor.id, account, field):
+        if env.get(name):
+            return env[name], name
+    if get is not None:
+        try:
+            value = get(KEYRING_SERVICE, keyring_user(descriptor.id, account, field))
+        except Exception:  # a locked or absent keychain is the same as no entry
+            value = None
+        if value:
+            return value, "keychain"
+    return None, None
 
 
 def resolve_credentials(
@@ -65,7 +101,7 @@ def resolve_credentials(
     explicit: Mapping[str, str] | None = None,
     *,
     environ: Mapping[str, str] | None = None,
-    keyring_get: Callable[[str, str], str | None] | None = None,
+    keyring_get: Lookup | None = None,
 ) -> dict[str, str]:
     """Collect every auth field the descriptor declares. Raises if a required one is missing."""
     env = os.environ if environ is None else environ
@@ -75,12 +111,7 @@ def resolve_credentials(
     for field in descriptor.auth_fields:
         if field.key in values:
             continue
-        value = next((env[n] for n in env_names(descriptor.id, account, field) if env.get(n)), None)
-        if value is None and get is not None:
-            try:
-                value = get(KEYRING_SERVICE, keyring_user(descriptor.id, account, field))
-            except Exception:  # a locked or absent keychain is the same as no entry
-                value = None
+        value, _ = _find(descriptor, account, field, env, get)
         if value:
             values[field.key] = value
         elif field.required:
@@ -88,3 +119,77 @@ def resolve_credentials(
     if missing:
         raise MissingCredentialsError(descriptor.id, missing)
     return values
+
+
+def credential_sources(
+    descriptor: ConnectorDescriptor,
+    account: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    keyring_get: Lookup | None = None,
+) -> list[tuple[AuthField, str | None]]:
+    """Where each auth field would be read from (None when it is not set). No values."""
+    env = os.environ if environ is None else environ
+    get = keyring_get if keyring_get is not None else _keyring_get()
+    return [(f, _find(descriptor, account, f, env, get)[1]) for f in descriptor.auth_fields]
+
+
+def require_keychain(backend: Any | None = None) -> Any:
+    """The keyring module (or the given backend), or an error saying why there is none."""
+    keychain = backend if backend is not None else _keyring()
+    if keychain is None:
+        raise KeychainUnavailableError("the OS keychain needs the keyring package")
+    if backend is None and _has_no_backend(keychain):
+        raise KeychainUnavailableError("no OS keychain was found on this machine")
+    return keychain
+
+
+def _has_no_backend(keyring: Any) -> bool:
+    """True when keyring fell back to its fail backend, as on a headless Linux box."""
+    try:
+        from keyring.backends.fail import Keyring as Fail
+
+        return isinstance(keyring.get_keyring(), Fail)
+    except Exception:
+        return False
+
+
+def store_credentials(
+    descriptor: ConnectorDescriptor,
+    account: str | None,
+    values: Mapping[str, str],
+    *,
+    backend: Any | None = None,
+) -> list[str]:
+    """Save values to the OS keychain. Returns the keychain user names written."""
+    keychain = require_keychain(backend)
+    known = {f.key: f for f in descriptor.auth_fields}
+    written = []
+    for key, value in values.items():
+        if key not in known:
+            raise KeyError(f"{descriptor.id} has no credential field {key!r}")
+        if not value:
+            continue
+        user = keyring_user(descriptor.id, account, known[key])
+        try:
+            keychain.set_password(KEYRING_SERVICE, user, value)
+        except Exception as exc:
+            raise KeychainUnavailableError(f"could not write to the OS keychain: {exc}") from exc
+        written.append(user)
+    return written
+
+
+def forget_credentials(
+    descriptor: ConnectorDescriptor, account: str | None, *, backend: Any | None = None
+) -> list[str]:
+    """Remove every saved field of one connector account from the keychain."""
+    keychain = require_keychain(backend)
+    removed = []
+    for field in descriptor.auth_fields:
+        user = keyring_user(descriptor.id, account, field)
+        try:
+            keychain.delete_password(KEYRING_SERVICE, user)
+        except Exception:  # nothing saved under this name
+            continue
+        removed.append(user)
+    return removed

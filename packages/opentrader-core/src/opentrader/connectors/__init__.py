@@ -1,6 +1,14 @@
 """Connector contract, descriptors and the plugin registry."""
 
-from .credentials import MissingCredentialsError, resolve_credentials
+from .credentials import (
+    KeychainUnavailableError,
+    MissingCredentialsError,
+    credential_sources,
+    forget_credentials,
+    require_keychain,
+    resolve_credentials,
+    store_credentials,
+)
 from .descriptor import AuthField, Connector, ConnectorDescriptor, Mode, ValidationResult
 from .registry import (
     ENTRY_POINT_GROUP,
@@ -20,11 +28,16 @@ __all__ = [
     "ConnectorError",
     "ConnectorRef",
     "ConnectorRegistry",
+    "KeychainUnavailableError",
     "MissingCredentialsError",
     "Mode",
     "PortMismatchError",
     "UnknownConnectorError",
     "ValidationResult",
     "check_ports",
+    "credential_sources",
+    "forget_credentials",
+    "require_keychain",
     "resolve_credentials",
+    "store_credentials",
 ]
