@@ -429,3 +429,11 @@ def test_chat_ends_when_the_token_budget_is_spent(monkeypatch, capsys, tmp_path)
     assert "used 600 tokens; its budget is 500" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         cli.main([*argv, "--token-budget", "-1"])
+
+
+@pytest.mark.parametrize("days", ["nan", "inf", "1e12", "-1"])
+def test_rules_add_rejects_bad_days_without_a_traceback(capsys, tmp_path, days):
+    journal = str(tmp_path / "journal.db")
+    argv = ["rules", "--journal", journal, "add", "--max-notional", "5", "--days", days]
+    assert cli.main(argv) == 2
+    assert "positive number of days" in capsys.readouterr().err

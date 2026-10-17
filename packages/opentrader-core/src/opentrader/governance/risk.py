@@ -95,6 +95,9 @@ class RiskLimits:
                     values[name] = int(number)
                 else:
                     values[name] = number
+            elif isinstance(value, str) or not isinstance(value, list | tuple):
+                # A bare "TSLA" would otherwise become the letters T, S, L and A.
+                raise ValueError(f"{name} must be a list, such as [{value!r}]")
             elif name == "asset_classes":
                 values[name] = frozenset(AssetClass(v) for v in value)
             elif name == "market_closed_dates":
@@ -130,6 +133,10 @@ class RiskLimits:
             elif isinstance(mine, Decimal | int):
                 values[f.name] = min(mine, theirs)
             elif f.name == "asset_classes":
+                if not mine & theirs:
+                    raise ValueError(
+                        "asset_classes in the playbook and in risk.toml do not overlap"
+                    )
                 values[f.name] = mine & theirs
             elif f.name == "symbols":  # empty allows any symbol
                 if not mine or not theirs:
@@ -147,7 +154,7 @@ class RiskLimits:
         for f in fields(self):
             value = getattr(self, f.name)
             if isinstance(value, frozenset):
-                empty = "any" if f.name in {"symbols", "asset_classes"} else "none"
+                empty = "any" if f.name == "symbols" else "none"
                 value = ", ".join(sorted(str(v) for v in value)) or empty
             elif isinstance(value, bool):
                 value = "true" if value else "false"

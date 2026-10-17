@@ -226,3 +226,19 @@ def test_quote_age_tightens_and_has_a_hard_cap():
     assert tight.check_quote_age and tight.max_quote_age_minutes == 5
     assert not loose.tightened({"check_quote_age": False}).check_quote_age
     assert RiskLimits().tightened({"check_quote_age": False}).check_quote_age
+
+
+def test_a_single_symbol_string_is_refused_not_split_into_letters():
+    for name in ("blocked_symbols", "symbols", "asset_classes", "market_closed_dates"):
+        with pytest.raises(ValueError, match="must be a list"):
+            RiskLimits.from_mapping({name: "TSLA"})
+        with pytest.raises(ValueError, match="must be a list"):
+            RiskLimits().tightened({name: "TSLA"})
+    assert RiskLimits.from_mapping({"blocked_symbols": ["tsla"]}).blocked_symbols == {"TSLA"}
+
+
+def test_asset_classes_that_do_not_overlap_are_an_error_not_a_silent_block():
+    with pytest.raises(ValueError, match="do not overlap"):
+        RiskLimits().tightened({"asset_classes": ["crypto"]})
+    empty = RiskLimits(asset_classes=frozenset())
+    assert empty.describe()["asset_classes"] == "none"

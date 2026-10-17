@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import os
 import sys
 from datetime import UTC, datetime, timedelta
@@ -775,10 +776,17 @@ def add_rule(journal_path: str, args: argparse.Namespace) -> int:
         print(f"error: --max-notional {args.max_notional!r} is not a number", file=sys.stderr)
         return 2
     sides = [Side(args.side)] if args.side else [Side.BUY, Side.SELL]
-    expires = datetime.now(UTC) + timedelta(days=args.days) if args.days else None
-    if args.days is not None and args.days <= 0:
-        print("error: --days must be more than zero", file=sys.stderr)
-        return 2
+    expires = None
+    if args.days is not None:
+        try:
+            if not math.isfinite(args.days) or args.days <= 0:
+                raise ValueError
+            expires = datetime.now(UTC) + timedelta(days=args.days)
+        except (ValueError, OverflowError):
+            print(
+                f"error: --days must be a positive number of days, not {args.days}", file=sys.stderr
+            )
+            return 2
     symbols = [s for group in args.symbol or [] for s in group.split(",")]
     try:
         rule = store.add(

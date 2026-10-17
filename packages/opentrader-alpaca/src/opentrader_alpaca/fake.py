@@ -178,7 +178,8 @@ class FakeAlpaca:
 
     def _work(self) -> None:
         for order in self.orders.values():
-            if self._is_open(order):
+            # Orders a test adds by hand (as if placed in Alpaca's app) are left alone.
+            if self._is_open(order) and order["client_order_id"].startswith("ot-"):
                 self._try_fill(order)
 
     # -- market data -------------------------------------------------------------------
