@@ -32,7 +32,12 @@ def _price(value: float | None) -> Decimal | None:
     return None if value is None else Decimal(str(value))
 
 
-def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
+def trade_tools(
+    gate: OrderGate, account_ref: str, source: str = "agent"
+) -> list[Callable[..., Any]]:
+    """`source` is recorded on every proposal: agent in a chat, or the signal or job that
+    started an unattended run."""
+
     @tool(Tier.TRADE)
     def propose_order(
         symbol: str,
@@ -83,6 +88,7 @@ def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
             rationale=rationale,
             stop_loss=_price(stop_loss),
             take_profit=_price(take_profit),
+            source=source,
         )
         return _result(gate.propose(intent))
 

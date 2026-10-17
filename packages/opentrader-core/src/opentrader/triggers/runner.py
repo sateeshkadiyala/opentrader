@@ -1,0 +1,99 @@
+"""Unattended runs: hand each new signal, and each scheduled job when it is due, to an agent.
+
+The agent runs with nobody at the terminal. It has the same tools and risk checks as a chat,
+but its order gate puts every ticket in the inbox instead of asking, and no standing rule
+applies, so nothing it proposes is placed until the user approves it. `make_agent` builds a
+fresh agent for each run (fresh broker state, fresh history), so one run can't steer the next.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from ..governance.calendar import MarketCalendar
+from ..journal import Journal
+from ..runtime.engine import Engine, Session, TurnResult
+from .config import AutomationConfig, Job
+from .signals import SignalQueue, signal_prompt
+
+
+@dataclass
+class Agent:
+    engine: Engine
+    session: Session
+
+
+# (playbook, model, origin, token budget) -> an agent ready to run one prompt
+AgentFactory = Callable[[str | None, str | None, str, int], Agent]
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    origin: str  # signal:<id> or job:<name>
+    tickets: tuple[str, ...]  # tickets the run put in the inbox
+    answer: str
+    error: str | None = None
+
+
+class Automation:
+    def __init__(
+        self,
+        journal: Journal,
+        config: AutomationConfig,
+        make_agent: AgentFactory,
+        *,
+        calendar: MarketCalendar | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.journal = journal
+        self.config = config
+        self.make_agent = make_agent
+        self.signals = SignalQueue(journal)
+        self.calendar = calendar or MarketCalendar()
+        self._clock = clock
+
+    def run_once(self) -> list[RunOutcome]:
+        """Handle every waiting signal, then every job that is due now."""
+        outcomes = []
+        for signal in self.signals.unhandled():
+            origin = f"signal:{signal.signal_id}"
+            outcome = self._run(
+                self.config.signal_playbook, self.config.signal_model, origin, signal_prompt(signal)
+            )
+            self.signals.mark_handled(signal, outcome.error or "handled", list(outcome.tickets))
+            outcomes.append(outcome)
+        now = self._clock()
+        for job in self.config.jobs:
+            if job.due(now, self.last_run(job), self.calendar):
+                outcome = self._run(job.playbook, job.model, f"job:{job.name}", job.prompt)
+                self.journal.record(
+                    "job_run",
+                    {"job": job.name, "tickets": list(outcome.tickets), "error": outcome.error},
+                )
+                outcomes.append(outcome)
+        return outcomes
+
+    def last_run(self, job: Job) -> datetime | None:
+        runs = [e for e in self.journal.events(kind="job_run") if e.payload["job"] == job.name]
+        return runs[-1].ts if runs else None
+
+    def _run(self, playbook: str | None, model: str | None, origin: str, prompt: str) -> RunOutcome:
+        try:
+            agent = self.make_agent(playbook, model, origin, self.config.token_budget)
+            result = agent.engine.run(agent.session, prompt)
+        except Exception as exc:  # one bad run must not stop the loop
+            return RunOutcome(origin, (), "", f"{type(exc).__name__}: {exc}")
+        return RunOutcome(origin, queued_tickets(result), result.text)
+
+
+def queued_tickets(result: TurnResult) -> tuple[str, ...]:
+    tickets = []
+    for run in result.tool_runs:
+        res: Any = run.result
+        if run.call.name == "propose_order" and isinstance(res, dict):
+            if res.get("outcome") == "queued":
+                tickets.append(res["ticket_id"])
+    return tuple(tickets)

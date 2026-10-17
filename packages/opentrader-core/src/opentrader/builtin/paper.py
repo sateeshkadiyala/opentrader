@@ -34,8 +34,6 @@ from ..core.models import (
     AssetClass,
     Fill,
     Instrument,
-    OptionDetails,
-    OptionRight,
     Order,
     OrderIntent,
     OrderStatus,
@@ -46,6 +44,7 @@ from ..core.models import (
     TimeInForce,
 )
 from ..core.ports import MarketDataPort, Port
+from ..core.serialize import fill_from_json, order_from_json
 
 DEFAULT_STARTING_CASH = Decimal("100000")
 
@@ -319,9 +318,9 @@ class PaperBroker:
         state = json.loads(path.read_text())
         self.cash = Decimal(state["cash"])
         self._positions = {s: (Decimal(q), Decimal(a)) for s, (q, a) in state["positions"].items()}
-        orders = [_order_from_json(o) for o in state.get("orders", [])]
+        orders = [order_from_json(o) for o in state.get("orders", [])]
         self._orders = {o.order_id: o for o in orders}
-        self.fills = [_fill_from_json(f) for f in state.get("fills", [])]
+        self.fills = [fill_from_json(f) for f in state.get("fills", [])]
 
 
 def _group(order: Order) -> str:
@@ -339,74 +338,6 @@ def _touch(quote: Quote, side: Side) -> Decimal | None:
         if _usable(price):
             return price
     return None
-
-
-def _dec(value: Any) -> Decimal | None:
-    return None if value is None else Decimal(str(value))
-
-
-def _when(value: str | None) -> datetime | None:
-    return None if value is None else datetime.fromisoformat(value)
-
-
-def _instrument_from_json(d: dict[str, Any]) -> Instrument:
-    opt = d.get("option")
-    option = None
-    if opt:
-        option = OptionDetails(
-            opt["underlying"],
-            datetime.fromisoformat(opt["expiry"]),
-            Decimal(opt["strike"]),
-            OptionRight(opt["right"]),
-            int(opt.get("multiplier", 100)),
-        )
-    return Instrument(
-        d["symbol"],
-        AssetClass(d.get("asset_class", "equity")),
-        d.get("exchange"),
-        d.get("currency", "USD"),
-        option,
-    )
-
-
-def _order_from_json(d: dict[str, Any]) -> Order:
-    i = d["intent"]
-    intent = OrderIntent(
-        i["account_ref"],
-        _instrument_from_json(i["instrument"]),
-        Side(i["side"]),
-        Decimal(i["quantity"]),
-        OrderType(i["order_type"]),
-        limit_price=_dec(i.get("limit_price")),
-        stop_price=_dec(i.get("stop_price")),
-        time_in_force=TimeInForce(i.get("time_in_force", "day")),
-        rationale=i.get("rationale", ""),
-        source=i.get("source", "agent"),
-        stop_loss=_dec(i.get("stop_loss")),
-        take_profit=_dec(i.get("take_profit")),
-    )
-    return Order(
-        d["order_id"],
-        intent,
-        OrderStatus(d["status"]),
-        Decimal(d.get("filled_quantity", "0")),
-        _dec(d.get("avg_fill_price")),
-        _when(d.get("submitted_at")),
-        d.get("broker_payload") or {},
-        d.get("parent_id"),
-    )
-
-
-def _fill_from_json(d: dict[str, Any]) -> Fill:
-    return Fill(
-        d["order_id"],
-        _instrument_from_json(d["instrument"]),
-        Side(d["side"]),
-        Decimal(d["quantity"]),
-        Decimal(d["price"]),
-        datetime.fromisoformat(d["ts"]),
-        Decimal(d.get("fee", "0")),
-    )
 
 
 class PaperConnector:
