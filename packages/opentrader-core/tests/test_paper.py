@@ -190,3 +190,70 @@ def test_bad_or_missing_quotes_do_not_lock_the_account():
     account = b.account()  # NAN is marked at cost; the BAD order keeps resting
     assert account.equity == account.cash + D(100)
     assert [o.status for o in b.orders()].count(OrderStatus.OPEN) == 1
+
+
+def bracket(b, qty=10, stop="90", target="120"):
+    return b.submit(
+        approved(
+            Side.BUY,
+            qty,
+            stop_loss=D(stop) if stop else None,
+            take_profit=D(target) if target else None,
+        )
+    )
+
+
+def legs(b, parent):
+    return {o.intent.order_type: o for o in b.orders() if o.parent_id == parent.order_id}
+
+
+def test_bracket_places_both_legs_once_the_buy_fills():
+    b = broker()
+    parent = bracket(b)
+    assert parent.status is OrderStatus.FILLED
+    sides = legs(b, parent)
+    assert sides[OrderType.STOP].intent.stop_price == D(90)
+    assert sides[OrderType.LIMIT].intent.limit_price == D(120)
+    assert all(o.status is OrderStatus.OPEN and o.intent.side is Side.SELL for o in sides.values())
+    # the two legs hold the 10 shares once, not twice
+    assert b.submit(approved(Side.SELL, 1)).status is OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize(
+    ("price", "fills", "canceled"), [(89, "stop", "limit"), (121, "limit", "stop")]
+)
+def test_one_leg_filling_cancels_the_other(price, fills, canceled):
+    data = Prices(AAPL=100)
+    b = PaperBroker(data, starting_cash=D(10000), clock=lambda: NOW)
+    parent = bracket(b)
+    data.prices["AAPL"] = D(price)
+    sides = {o.intent.order_type.value: o for o in b.orders() if o.parent_id == parent.order_id}
+    assert sides[fills].status is OrderStatus.FILLED
+    assert sides[canceled].status is OrderStatus.CANCELED
+    assert b.positions() == []
+    expected = D(89) if fills == "stop" else D(120)  # a stop fills at the market
+    assert b.account().cash == D(10000) - D(1000) + expected * 10
+
+
+def test_bracket_legs_survive_a_restart(tmp_path):
+    path = tmp_path / "paper.json"
+    first = PaperBroker(Prices(AAPL=100), state_path=path, clock=lambda: NOW)
+    parent = bracket(first, target=None)
+    again = PaperBroker(Prices(AAPL=100), state_path=path, clock=lambda: NOW)
+    (leg,) = [o for o in again.orders() if o.parent_id == parent.order_id]
+    assert leg.intent.stop_price == D(90) and leg.intent.order_type is OrderType.STOP
+    reloaded = next(o for o in again.orders() if o.order_id == parent.order_id)
+    assert reloaded.intent.stop_loss == D(90) and reloaded.intent.take_profit is None
+
+
+def test_a_sell_stop_protects_shares_already_held():
+    data = Prices(AAPL=100)
+    b = PaperBroker(data, clock=lambda: NOW)
+    b.submit(approved(Side.BUY, 10))
+    stop = b.submit(approved(Side.SELL, 10, order_type=OrderType.STOP, stop_price=D(95)))
+    assert stop.status is OrderStatus.OPEN
+    data.prices["AAPL"] = D(96)
+    assert b.orders(OrderStatus.OPEN)
+    data.prices["AAPL"] = D(94)
+    (filled,) = [o for o in b.orders(OrderStatus.FILLED) if o.order_id == stop.order_id]
+    assert filled.avg_fill_price == D(94) and b.positions() == []

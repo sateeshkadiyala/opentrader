@@ -437,3 +437,23 @@ def test_rules_add_rejects_bad_days_without_a_traceback(capsys, tmp_path, days):
     argv = ["rules", "--journal", journal, "add", "--max-notional", "5", "--days", days]
     assert cli.main(argv) == 2
     assert "positive number of days" in capsys.readouterr().err
+
+
+def test_ticket_shows_the_bracket():
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from opentrader.core import Instrument, OrderIntent, Side
+    from opentrader.governance import RiskReport, Ticket
+
+    intent = OrderIntent(
+        "paper:main",
+        Instrument("AAPL"),
+        Side.BUY,
+        Decimal("10"),
+        stop_loss=Decimal("220"),
+        take_profit=Decimal("250"),
+    )
+    ticket = Ticket("t-1", intent, "paper", Decimal("231.5"), None, RiskReport(), datetime.now(UTC))
+    text = cli.format_ticket(ticket)
+    assert "Protected by: stop-loss 220 (loses about $115.00), take-profit 250" in text

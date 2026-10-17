@@ -7,6 +7,7 @@ connector refuses live mode and always uses the paper trading endpoint.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 import uuid
@@ -215,17 +216,24 @@ class AlpacaAdapter:
         return out
 
     def orders(self, status: OrderStatus | None = None) -> list[Order]:
-        query = "open" if status in (OrderStatus.OPEN, OrderStatus.PENDING) else "all"
-        params = {"status": query, "limit": 500, "direction": "desc", "nested": "false"}
+        # Always "all": a bracket's legs stay open after the buy itself has filled, and with
+        # Alpaca's "open" filter they would go missing along with their filled parent.
+        params = {"status": "all", "limit": 500, "direction": "desc", "nested": "true"}
         rows = self._request(self._trading, "GET", "/v2/orders", params=params)
         orders = []
         for row in rows:
-            # One order this connector cannot describe (placed from Alpaca's own app, say) must
-            # not break the listing, which every proposal reads.
-            try:
-                orders.append(self._order(row))
-            except (KeyError, ValueError, ArithmeticError) as exc:
-                log.warning("skipping Alpaca order %s: %s", row.get("id"), exc)
+            items = [(row, None)] + [(leg, row.get("id")) for leg in row.get("legs") or []]
+            for item, parent_id in items:
+                # One order this connector cannot describe (placed from Alpaca's own app, say)
+                # must not break the listing, which every proposal reads.
+                try:
+                    order = self._order(item)
+                except (KeyError, ValueError, ArithmeticError) as exc:
+                    log.warning("skipping Alpaca order %s: %s", item.get("id"), exc)
+                    continue
+                if parent_id is not None:
+                    order = dataclasses.replace(order, parent_id=parent_id)
+                orders.append(order)
         return [o for o in orders if status is None or o.status is status]
 
     def submit(self, order: ApprovedOrder) -> Order:
@@ -247,6 +255,14 @@ class AlpacaAdapter:
             body["limit_price"] = str(intent.limit_price)
         if intent.stop_price is not None:
             body["stop_price"] = str(intent.stop_price)
+        if intent.bracketed:
+            # Alpaca places the legs once the buy fills: "bracket" for both, "oto" for one.
+            both = intent.stop_loss is not None and intent.take_profit is not None
+            body["order_class"] = "bracket" if both else "oto"
+            if intent.take_profit is not None:
+                body["take_profit"] = {"limit_price": str(intent.take_profit)}
+            if intent.stop_loss is not None:
+                body["stop_loss"] = {"stop_price": str(intent.stop_loss)}
         try:
             row = self._request(self._trading, "POST", "/v2/orders", json=body)
         except AlpacaError as exc:
@@ -385,6 +401,16 @@ class AlpacaAdapter:
             tif = TimeInForce(row.get("time_in_force", "day"))
         except ValueError:  # opg and cls; the raw value stays in the payload
             tif = TimeInForce.DAY
+        stop_loss = take_profit = None
+        bracket_entry = row["side"] == "buy" and kind in (OrderType.MARKET, OrderType.LIMIT)
+        if bracket_entry and row.get("order_class") in ("bracket", "oto"):
+            for leg in row.get("legs") or []:
+                if leg.get("type") == "limit":
+                    take_profit = _price(leg.get("limit_price"))
+                elif "stop" in (leg.get("type") or ""):
+                    stop_loss = _price(leg.get("stop_price"))
+            if stop_loss is not None and take_profit is not None and stop_loss >= take_profit:
+                stop_loss = take_profit = None  # not a shape opentrader can describe
         return OrderIntent(
             self.account_ref,
             instrument,
@@ -395,6 +421,8 @@ class AlpacaAdapter:
             stop_price=stop if kind in (OrderType.STOP, OrderType.STOP_LIMIT) else None,
             time_in_force=tif,
             source="broker",
+            stop_loss=stop_loss,
+            take_profit=take_profit,
         )
 
     def _quantity(

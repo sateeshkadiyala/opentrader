@@ -17,5 +17,7 @@ Use this when the user asks how many shares to buy, or before proposing any new 
      tight for the size, and offer a smaller risk percent or a wider stop.
    - If it is more than the buying power, size down to what the account can pay for.
 6. Report the shares, the dollar risk if the stop is hit, and the position's share of equity.
+   The risk checks block a buy whose stop-loss would lose more than the account's
+   `max_risk_per_trade_pct` (2% unless the user changed it), so stay under it.
 
 Round shares down, never up. Sizing is arithmetic, not advice: it says how much, not whether.

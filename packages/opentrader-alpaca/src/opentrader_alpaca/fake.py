@@ -2,7 +2,10 @@
 
 It speaks the endpoints the adapter uses, with Alpaca's JSON shapes, through an
 `httpx.MockTransport`. Market orders fill at the ask (buys) or bid (sells); limit orders fill
-when marketable and otherwise stay `new`, and are re-checked when orders are listed.
+when marketable and otherwise stay `new`, and are re-checked when orders are listed. Sell
+stops fill at the market once the price falls to the stop. Bracket and OTO orders get their
+legs at submission, `held` until the buy fills; when one leg fills the other is canceled.
+Listings nest the legs under their parent, as Alpaca does with `nested=true`.
 """
 
 from __future__ import annotations
@@ -60,7 +63,11 @@ class FakeAlpaca:
         if path == "/v2/orders" and method == "GET":
             self._work()
             status = request.url.params.get("status", "open")
-            rows = [o for o in self.orders.values() if status == "all" or self._is_open(o)]
+            rows = [
+                o
+                for o in self.orders.values()
+                if "_parent" not in o and (status == "all" or self._is_open(o))
+            ]
             return self._json(200, list(reversed(rows)))
         if len(parts) == 3 and parts[:2] == ["v2", "orders"]:
             order = self.orders.get(parts[2])
@@ -71,7 +78,9 @@ class FakeAlpaca:
                     return self._json(
                         422, {"message": f"order is already in {order['status']} state"}
                     )
-                order["status"] = "canceled"
+                for leg in [order, *order.get("legs", [])]:
+                    if self._is_open(leg) or leg["status"] == "held":
+                        leg["status"] = "canceled"
                 return httpx.Response(204)
             return self._json(200, order)
         return self._json(404, {"message": "not found"})
@@ -150,13 +159,42 @@ class FakeAlpaca:
             "status": "new",
             "submitted_at": _iso(self.now),
         }
+        order_class = body.get("order_class")
+        if order_class in ("bracket", "oto"):
+            order["order_class"] = order_class
+            order["legs"] = []
+            legs = []
+            if body.get("take_profit"):
+                legs.append(("limit", body["take_profit"]["limit_price"], None))
+            if body.get("stop_loss"):
+                legs.append(("stop", None, body["stop_loss"]["stop_price"]))
+            for kind, limit, stop in legs:
+                leg = {
+                    **order,
+                    "id": str(uuid.uuid4()),
+                    "client_order_id": str(uuid.uuid4()),
+                    "side": "sell",
+                    "type": kind,
+                    "order_type": kind,
+                    "limit_price": limit,
+                    "stop_price": stop,
+                    "status": "held",
+                    "_parent": order["id"],
+                }
+                leg.pop("legs")
+                leg.pop("order_class")
+                order["legs"].append(leg)
+                self.orders[leg["id"]] = leg
         self.orders[order["id"]] = order
         self._try_fill(order)
         return self._json(200, order)
 
     def _try_fill(self, order: dict[str, Any]) -> None:
         price = self.prices[order["symbol"]]
-        if order["type"] == "limit":
+        if order["type"] == "stop":
+            if price > Decimal(order["stop_price"]):
+                return
+        elif order["type"] == "limit":
             limit = Decimal(order["limit_price"])
             ok = price <= limit if order["side"] == "buy" else price >= limit
             if not ok:
@@ -175,11 +213,18 @@ class FakeAlpaca:
             else:
                 self.positions.pop(order["symbol"], None)
         order.update(status="filled", filled_qty=order["qty"], filled_avg_price=str(price))
+        for leg in order.get("legs", []):  # the buy filled: its legs go live
+            leg["status"] = "new"
+        parent = self.orders.get(order.get("_parent", ""))
+        for sibling in parent.get("legs", []) if parent else []:
+            if sibling is not order and self._is_open(sibling):
+                sibling["status"] = "canceled"
 
     def _work(self) -> None:
-        for order in self.orders.values():
+        for order in list(self.orders.values()):
             # Orders a test adds by hand (as if placed in Alpaca's app) are left alone.
-            if self._is_open(order) and order["client_order_id"].startswith("ot-"):
+            parent = self.orders.get(order.get("_parent", ""), order)
+            if self._is_open(order) and parent["client_order_id"].startswith("ot-"):
                 self._try_fill(order)
 
     # -- market data -------------------------------------------------------------------

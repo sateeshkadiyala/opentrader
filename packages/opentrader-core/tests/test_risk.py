@@ -56,7 +56,7 @@ def failures(context, limits=None, **overrides):
 def test_ordinary_order_passes_every_check():
     report = RiskEngine(RiskLimits()).check(ctx())
     assert report.passed
-    assert len(report.checks) == 13 and len(report.passed_names) == 13
+    assert len(report.checks) == 14 and len(report.passed_names) == 14
 
 
 def test_kill_switch_from_config_or_halt_file():
@@ -242,3 +242,62 @@ def test_asset_classes_that_do_not_overlap_are_an_error_not_a_silent_block():
         RiskLimits().tightened({"asset_classes": ["crypto"]})
     empty = RiskLimits(asset_classes=frozenset())
     assert empty.describe()["asset_classes"] == "none"
+
+
+def bracketed(stop=None, target=None, qty="10", limit=None):
+    i = intent(qty=qty, limit=limit)
+    return dataclasses.replace(
+        i,
+        stop_loss=D(stop) if stop else None,
+        take_profit=D(target) if target else None,
+    )
+
+
+def test_risk_at_the_stop_is_measured_against_equity():
+    # 100 shares, entry 100, stop 97: $300 at risk on $100,000 is 0.3%
+    report = RiskEngine(RiskLimits()).check(ctx(bracketed("97", qty="100")))
+    detail = next(c.detail for c in report.checks if c.name == "risk_at_stop")
+    assert report.passed and detail == "risks $300.00 (0.30% of equity)"
+    # 100 shares with a stop at 70 risk $3,000, 3% of equity, over the 2% default
+    assert "the limit is 2%" in failures(ctx(bracketed("70", qty="100")))["risk_at_stop"]
+    assert "risk_at_stop" not in failures(ctx(bracketed("70", qty="100")), max_risk_per_trade_pct=5)
+
+
+def test_bracket_prices_must_sit_either_side_of_the_entry():
+    assert "not below the entry" in failures(ctx(bracketed("100")))["risk_at_stop"]
+    assert "not above the entry" in failures(ctx(bracketed("95", "99")))["risk_at_stop"]
+    # a limit entry is measured from the limit, not the quote
+    assert "risk_at_stop" not in failures(ctx(bracketed("95", "110", limit="98")))
+
+
+def test_a_stop_loss_can_be_required():
+    assert "risk_at_stop" not in failures(ctx())
+    assert "need a stop-loss" in failures(ctx(), require_stop_loss=True)["risk_at_stop"]
+    tight = RiskLimits().tightened({"require_stop_loss": True, "max_risk_per_trade_pct": 1})
+    assert tight.require_stop_loss and tight.max_risk_per_trade_pct == 1
+    with pytest.raises(ValueError, match="hard limit"):
+        RiskLimits(max_risk_per_trade_pct=D(30))
+
+
+def test_sell_stops_must_sit_below_the_quote():
+    stop = OrderIntent("paper:main", AAPL, Side.SELL, D(5), OrderType.STOP, stop_price=D(101))
+    assert "would trigger at once" in failures(ctx(stop))["price"]
+    ok = dataclasses.replace(stop, stop_price=D(95))
+    assert "price" not in failures(ctx(ok))
+
+
+def test_stop_orders_at_different_prices_are_not_duplicates():
+    resting = OrderIntent("paper:main", AAPL, Side.SELL, D(5), OrderType.STOP, stop_price=D(95))
+    open_order = Order("o1", resting, OrderStatus.OPEN)
+    new = dataclasses.replace(resting, stop_price=D(90))
+    assert "duplicate" not in failures(ctx(new, open_orders=[open_order]))
+    assert "duplicate" in failures(ctx(resting, open_orders=[open_order]))
+
+
+def test_bracket_intent_rules():
+    with pytest.raises(ValueError, match="only be attached to a buy"):
+        OrderIntent("p", AAPL, Side.SELL, D(1), stop_loss=D(90))
+    with pytest.raises(ValueError, match="below the take-profit"):
+        OrderIntent("p", AAPL, Side.BUY, D(1), stop_loss=D(110), take_profit=D(100))
+    with pytest.raises(ValueError, match="market or limit entry"):
+        OrderIntent("p", AAPL, Side.BUY, D(1), OrderType.STOP, stop_price=D(1), stop_loss=D(1))

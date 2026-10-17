@@ -35,13 +35,20 @@ proposal runs the risk checks first, and if they pass you get a ticket to approv
 ```text
   Order ticket t-2c0d420a2f (paper account paper:main)
     BUY 40 AAPL market, about $9,260.00 at 231.5
+    Protected by: stop-loss 226 (loses about $220.00), take-profit 245; good until canceled
     Why: Holding above 230 support
-    Risk checks: all 13 passed
+    Risk checks: all 14 passed
   Place this order? [y/N]
 ```
 
 Nothing is placed without your yes, unless a standing rule you added covers it (see below). A
 blocked proposal goes back to the agent with the reason, so it can adjust or stop.
+
+Give the agent a stop and a target ("buy 40 AAPL, stop 226, target 245") and the buy goes in
+as a bracket: once it fills, the broker holds a sell stop at 226 and a sell limit at 245, and
+when one fills the other is canceled. Both stay until canceled, so the position is protected
+after you close the chat. The agent can also put a sell stop under shares you already hold.
+The paper simulator and Alpaca both support this.
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -93,9 +100,9 @@ different paper accounts.
 
 Every proposal runs all of these checks: kill switch, account mode (paper unless live is
 enabled), instrument allow and block lists, market hours, a quote and a limit-price band,
-quote age, per-order size, buying power, position size as a share of equity, number of open
-positions, orders per day, daily loss, and duplicate orders. The model has no way to change
-them. Edit `~/.opentrader/risk.toml` to set your own; anything left out keeps its default:
+quote age, the loss at the stop-loss, per-order size, buying power, position size as a share
+of equity, number of open positions, orders per day, daily loss, and duplicate orders. The
+model has no way to change them. Edit `~/.opentrader/risk.toml` to set your own; anything left out keeps its default:
 
 ```toml
 max_order_notional = 10000      # dollars per order
@@ -106,6 +113,8 @@ max_daily_loss_pct = 3          # of start-of-day equity; blocks new buys, sells
 price_band_pct = 5              # how far a limit price may sit from the latest quote
 check_quote_age = true          # while the market is open, refuse quotes older than the next line
 max_quote_age_minutes = 15
+max_risk_per_trade_pct = 2      # of equity, lost if a buy's stop-loss is hit
+require_stop_loss = false       # true refuses buys without a stop-loss (the swing playbook sets it)
 market_hours_only = false       # NYSE regular session, with its holidays and 1 p.m. early closes
 market_closed_dates = []        # one-off closures the calendar can't predict, like 2027-01-09
 symbols = []                    # allow list; empty allows any symbol
@@ -118,8 +127,9 @@ quotes, use Alpaca's data (`--data alpaca`) rather than turning the check off.
 
 Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,
 `max_position_pct` 100, `max_open_positions` 100, `max_orders_per_day` 500,
-`max_daily_loss_pct` 50, `price_band_pct` 20 and `max_quote_age_minutes` 240. `opentrader risk` shows the limits in force,
-the hard caps and the next market holidays.
+`max_daily_loss_pct` 50, `price_band_pct` 20, `max_quote_age_minutes` 240 and
+`max_risk_per_trade_pct` 25. `opentrader risk` shows the limits in force, the hard caps and
+the next market holidays.
 
 ## Standing approval rules
 

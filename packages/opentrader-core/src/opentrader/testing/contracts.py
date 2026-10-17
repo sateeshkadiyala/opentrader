@@ -37,6 +37,7 @@ from ..core.models import (
     Quote,
     Side,
     Timeframe,
+    TimeInForce,
 )
 from ..core.ports import BrokerPort, MarketDataPort
 
@@ -59,6 +60,11 @@ class BrokerContract:
 
     def resting_limit_price(self, broker: BrokerPort, symbol: str) -> Decimal:
         """A buy limit price low enough that the order stays open."""
+        raise NotImplementedError
+
+    def bracket_prices(self, broker: BrokerPort, symbol: str) -> tuple[Decimal, Decimal]:
+        """A stop-loss and a take-profit far from the market, so neither leg fills. Leave it
+        unimplemented if the broker has no bracket orders, and the bracket test is skipped."""
         raise NotImplementedError
 
     def settle(self, broker: BrokerPort, order: Order) -> Order:
@@ -134,6 +140,25 @@ class BrokerContract:
         assert canceled.order_id == order.order_id
         assert canceled.status is OrderStatus.CANCELED
         assert order.order_id not in {o.order_id for o in broker.orders(OrderStatus.OPEN)}
+
+    def test_bracket_buy_places_its_legs_once_filled(self, broker):
+        try:
+            stop, target = self.bracket_prices(broker, self.symbol)
+        except NotImplementedError:
+            pytest.skip("this broker has no bracket orders")
+        intent = self.intent(
+            broker, stop_loss=stop, take_profit=target, time_in_force=TimeInForce.GTC
+        )
+        order = self.settle(broker, broker.submit(contract_approval(intent)))
+        assert order.status is not OrderStatus.REJECTED, order.broker_payload
+        if order.status is not OrderStatus.FILLED:
+            pytest.skip("the market order did not fill (market closed?)")
+        legs = [o for o in broker.orders() if o.parent_id == order.order_id]
+        found = {(o.intent.order_type, o.intent.stop_price or o.intent.limit_price) for o in legs}
+        assert found == {(OrderType.STOP, stop), (OrderType.LIMIT, target)}
+        for leg in legs:
+            assert leg.intent.side is Side.SELL and leg.intent.quantity == order.filled_quantity
+            assert leg.status is OrderStatus.OPEN
 
     def test_cancel_of_an_unknown_order_raises_lookup_error(self, broker):
         with pytest.raises(LookupError):
