@@ -2,9 +2,16 @@
 name = "opentrader-workspace"
 version = "0.0.0"
 requires-python = ">=3.11"
+# Every package in the repo, so a plain `uv sync` installs all the connectors.
+dependencies = ["opentrader", "opentrader-alpaca", "opentrader-yfinance"]
 
 [tool.uv]
 package = false
+
+[tool.uv.sources]
+opentrader = { workspace = true }
+opentrader-alpaca = { workspace = true }
+opentrader-yfinance = { workspace = true }
 
 [tool.uv.workspace]
 members = ["packages/*"]

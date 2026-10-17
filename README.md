@@ -10,7 +10,7 @@ Status: early development (phase 1). Paper trading only: the built-in simulator 
 ## Try it
 
 ```shell
-uv sync --all-packages
+uv sync                             # installs opentrader and every connector
 export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY with --model openai:<model>
 uv run opentrader chat              # default model: anthropic:claude-sonnet-5-5
 ```
