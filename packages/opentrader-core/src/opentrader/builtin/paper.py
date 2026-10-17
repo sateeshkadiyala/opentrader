@@ -3,7 +3,11 @@
 Rules, kept deliberately simple for phase 0:
 - Market orders fill in full at the ask (buys) or bid (sells), falling back to the last price.
 - Limit orders fill at the limit when marketable; otherwise they rest and are re-checked
-  whenever the account is read. Stop orders are rejected for now.
+  whenever the account is read. Sell stops rest until the price falls to the stop, then fill
+  at the bid like a market order. Buy stops and stop-limits are rejected.
+- Brackets: when a buy with a stop-loss or take-profit fills, a sell stop and a sell limit
+  are placed for the same shares. When either fills the other is canceled, and the pair
+  reserves the shares once.
 - Cash only: no margin, no short selling. Orders that would need either are rejected, and
   resting orders count: open buys reserve cash (buying power is cash minus that reserve) and
   open sells reserve shares. Both are checked again when a resting order fills.
@@ -103,6 +107,7 @@ class PaperBroker:
         else:
             new = self._try_fill(new)
         self._orders[new.order_id] = new
+        self._after(new)
         self._save()
         return new
 
@@ -120,7 +125,9 @@ class PaperBroker:
     def _reject_reason(self, intent: Any) -> str | None:
         if intent.instrument.asset_class is not AssetClass.EQUITY:
             return "paper broker trades US equities only in phase 0"
-        if intent.order_type not in (OrderType.MARKET, OrderType.LIMIT):
+        if intent.order_type is OrderType.STOP and intent.side is Side.BUY:
+            return "buy stop orders are not simulated yet"
+        if intent.order_type not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
             return f"{intent.order_type.value} orders are not simulated yet"
         if intent.side is Side.SELL:
             free = self._held(intent.instrument.symbol) - self._reserved_shares(
@@ -129,7 +136,7 @@ class PaperBroker:
             if intent.quantity > free:
                 return (
                     f"cannot sell {intent.quantity}; {free} shares are free after open sell "
-                    "orders (no short selling)"
+                    "orders, protective stops included (no short selling)"
                 )
         elif intent.order_type is OrderType.LIMIT:
             cost = intent.limit_price * intent.quantity
@@ -158,15 +165,18 @@ class PaperBroker:
             Decimal(0),
         )
 
-    def _reserved_shares(self, symbol: str, exclude: str | None = None) -> Decimal:
-        return sum(
-            (
-                o.intent.quantity
-                for o in self._open(Side.SELL, exclude)
-                if o.intent.instrument.symbol == symbol
-            ),
-            Decimal(0),
-        )
+    def _reserved_shares(self, symbol: str, exclude: Order | None = None) -> Decimal:
+        """Shares held back by open sells. The two legs of a bracket can't both fill, so
+        they count once; `exclude` leaves out an order and its other leg."""
+        groups: dict[str, Decimal] = {}
+        for o in self._open(Side.SELL):
+            if o.intent.instrument.symbol != symbol:
+                continue
+            key = _group(o)
+            if exclude is not None and key == _group(exclude):
+                continue
+            groups[key] = max(groups.get(key, Decimal(0)), o.intent.quantity)
+        return sum(groups.values(), Decimal(0))
 
     def _try_fill(self, order: Order) -> Order:
         intent = order.intent
@@ -183,6 +193,10 @@ class PaperBroker:
             if not marketable:
                 return order
             price = limit
+        elif intent.order_type is OrderType.STOP:
+            if touch > intent.stop_price:
+                return order  # not triggered yet
+            price = touch
         else:
             price = touch
         reason = None
@@ -192,7 +206,7 @@ class PaperBroker:
                 reason = f"insufficient cash: need {price * intent.quantity}, have {available}"
         else:
             free = self._held(intent.instrument.symbol) - self._reserved_shares(
-                intent.instrument.symbol, exclude=order.order_id
+                intent.instrument.symbol, exclude=order
             )
             if intent.quantity > free:
                 reason = f"cannot sell {intent.quantity}; holding {free} (no short selling)"
@@ -223,13 +237,50 @@ class PaperBroker:
             else:
                 del self._positions[symbol]
 
+    def _after(self, order: Order) -> None:
+        """Bracket bookkeeping once an order fills: place the legs, or cancel the other leg."""
+        if order.status is not OrderStatus.FILLED:
+            return
+        if order.parent_id is not None:
+            for oid, other in list(self._orders.items()):
+                if other.parent_id == order.parent_id and other.status is OrderStatus.OPEN:
+                    self._orders[oid] = dataclasses.replace(other, status=OrderStatus.CANCELED)
+            return
+        i = order.intent
+        legs = []
+        if i.stop_loss is not None:
+            legs.append(dict(order_type=OrderType.STOP, stop_price=i.stop_loss))
+        if i.take_profit is not None:
+            legs.append(dict(order_type=OrderType.LIMIT, limit_price=i.take_profit))
+        for leg in legs:
+            intent = OrderIntent(
+                i.account_ref,
+                i.instrument,
+                Side.SELL,
+                order.filled_quantity,
+                time_in_force=TimeInForce.GTC,
+                rationale=f"bracket leg of {order.order_id}",
+                source="bracket",
+                **leg,
+            )
+            child = Order(
+                f"paper-{uuid.uuid4().hex[:12]}",
+                intent,
+                OrderStatus.OPEN,
+                submitted_at=self._clock(),
+                parent_id=order.order_id,
+            )
+            self._orders[child.order_id] = child
+
     def _work_resting_orders(self) -> None:
         changed = False
-        for oid, order in list(self._orders.items()):
+        for oid in list(self._orders):
+            order = self._orders[oid]  # re-read: a filled leg cancels its sibling
             if order.status is OrderStatus.OPEN:
                 updated = self._try_fill(order)
                 if updated is not order:
                     self._orders[oid] = updated
+                    self._after(updated)
                     changed = True
         if changed:
             self._save()
@@ -271,6 +322,10 @@ class PaperBroker:
         orders = [_order_from_json(o) for o in state.get("orders", [])]
         self._orders = {o.order_id: o for o in orders}
         self.fills = [_fill_from_json(f) for f in state.get("fills", [])]
+
+
+def _group(order: Order) -> str:
+    return order.parent_id or order.order_id
 
 
 def _usable(price: Decimal | None) -> bool:
@@ -327,6 +382,8 @@ def _order_from_json(d: dict[str, Any]) -> Order:
         time_in_force=TimeInForce(i.get("time_in_force", "day")),
         rationale=i.get("rationale", ""),
         source=i.get("source", "agent"),
+        stop_loss=_dec(i.get("stop_loss")),
+        take_profit=_dec(i.get("take_profit")),
     )
     return Order(
         d["order_id"],
@@ -336,6 +393,7 @@ def _order_from_json(d: dict[str, Any]) -> Order:
         _dec(d.get("avg_fill_price")),
         _when(d.get("submitted_at")),
         d.get("broker_payload") or {},
+        d.get("parent_id"),
     )
 
 

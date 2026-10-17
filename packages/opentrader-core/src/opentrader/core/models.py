@@ -141,6 +141,10 @@ class OrderIntent:
     time_in_force: TimeInForce = TimeInForce.DAY
     rationale: str = ""
     source: str = "agent"  # agent | user | playbook:<name> | signal:<id>
+    # A bracket: once the buy fills, the broker places a sell stop at `stop_loss` and a sell
+    # limit at `take_profit`, and when one of them fills it cancels the other.
+    stop_loss: Decimal | None = None
+    take_profit: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.quantity <= 0:
@@ -151,6 +155,20 @@ class OrderIntent:
             raise ValueError(f"{self.order_type.value} orders need a limit price, others must not")
         if needs_stop != (self.stop_price is not None):
             raise ValueError(f"{self.order_type.value} orders need a stop price, others must not")
+        if self.bracketed:
+            if self.side is not Side.BUY:
+                raise ValueError("a stop-loss or take-profit can only be attached to a buy")
+            if self.order_type not in (OrderType.MARKET, OrderType.LIMIT):
+                raise ValueError("a stop-loss or take-profit needs a market or limit entry")
+            if any(p is not None and p <= 0 for p in (self.stop_loss, self.take_profit)):
+                raise ValueError("stop-loss and take-profit prices must be positive")
+            if self.stop_loss is not None and self.take_profit is not None:
+                if self.stop_loss >= self.take_profit:
+                    raise ValueError("the stop-loss must be below the take-profit")
+
+    @property
+    def bracketed(self) -> bool:
+        return self.stop_loss is not None or self.take_profit is not None
 
 
 @dataclass(frozen=True)
@@ -162,6 +180,7 @@ class Order:
     avg_fill_price: Decimal | None = None
     submitted_at: datetime | None = None
     broker_payload: dict[str, Any] = field(default_factory=dict, compare=False)
+    parent_id: str | None = None  # set on the stop-loss and take-profit legs of a bracket
 
 
 @dataclass(frozen=True)

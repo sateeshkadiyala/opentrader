@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from ..connectors.tools import instrument, to_jsonable
-from ..core.models import OrderIntent, OrderType, Side
+from ..core.models import OrderIntent, OrderType, Side, TimeInForce
 from ..tools.registry import Tier, tool
 from .gate import OrderGate, ProposalResult
 
@@ -28,6 +28,10 @@ def _result(res: ProposalResult) -> dict[str, Any]:
     return out
 
 
+def _price(value: float | None) -> Decimal | None:
+    return None if value is None else Decimal(str(value))
+
+
 def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
     @tool(Tier.TRADE)
     def propose_order(
@@ -36,30 +40,49 @@ def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
         quantity: float,
         order_type: str = "market",
         limit_price: float | None = None,
+        stop_price: float | None = None,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
         rationale: str = "",
     ) -> dict:
         """Place a stock order at the user's broker. Risk checks run first, then the user
         approves or declines a ticket in the terminal; an approved order is sent right away.
 
+        Give a buy a stop_loss (and a take_profit if there is a target) whenever the user has
+        one: the broker places them as soon as the buy fills and keeps them until one fills.
+        To protect shares already held, sell with order_type stop and a stop_price.
+
         Args:
             symbol: Ticker symbol, for example AAPL.
             side: buy or sell.
             quantity: Number of shares.
-            order_type: market or limit.
-            limit_price: Required for limit orders, omitted for market orders.
+            order_type: market, limit, or stop (sells only).
+            limit_price: Required for limit orders, omitted otherwise.
+            stop_price: Required for stop orders: sell if the price falls to this level.
+            stop_loss: Buys only: sell all the shares if the price falls to this level.
+            take_profit: Buys only: sell all the shares if the price rises to this level.
             rationale: One or two sentences on why, shown on the ticket and kept in the journal.
         """
         kind = OrderType(order_type.lower())
-        if kind not in (OrderType.MARKET, OrderType.LIMIT):
-            raise ValueError("only market and limit orders can be proposed for now")
+        if kind not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
+            raise ValueError("only market, limit and stop orders can be proposed for now")
+        direction = Side(side.lower())
+        if kind is OrderType.STOP and direction is not Side.SELL:
+            raise ValueError("stop orders are for selling shares you hold")
+        protective = kind is OrderType.STOP or stop_loss is not None or take_profit is not None
         intent = OrderIntent(
             account_ref,
             instrument(symbol),
-            Side(side.lower()),
+            direction,
             Decimal(str(quantity)),
             kind,
-            limit_price=Decimal(str(limit_price)) if limit_price is not None else None,
+            limit_price=_price(limit_price),
+            stop_price=_price(stop_price),
+            # Protective orders must outlive the day, or the position is bare tomorrow.
+            time_in_force=TimeInForce.GTC if protective else TimeInForce.DAY,
             rationale=rationale,
+            stop_loss=_price(stop_loss),
+            take_profit=_price(take_profit),
         )
         return _result(gate.propose(intent))
 

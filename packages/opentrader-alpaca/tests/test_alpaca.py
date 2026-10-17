@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import time
@@ -38,6 +39,9 @@ class TestAlpacaBrokerContract(BrokerContract):
     def resting_limit_price(self, broker, symbol):
         return D("50")
 
+    def bracket_prices(self, broker, symbol):
+        return D("50"), D("150")
+
 
 class TestAlpacaMarketDataContract(MarketDataContract):
     unknown_symbol = "ZZZZ"
@@ -65,6 +69,11 @@ class TestAlpacaPaperAccountContract(BrokerContract):
         price = broker.quote(Instrument(symbol))
         ref = price.last or price.bid or price.ask
         return (ref * D("0.5")).quantize(D("0.01"))
+
+    def bracket_prices(self, broker, symbol):
+        price = broker.quote(Instrument(symbol))
+        ref = price.last or price.bid or price.ask
+        return (ref * D("0.5")).quantize(D("0.01")), (ref * D("1.5")).quantize(D("0.01"))
 
     def settle(self, broker, order):
         for _ in range(20):  # Alpaca processes orders asynchronously
@@ -417,3 +426,40 @@ def test_option_positions_are_options_not_shares(monkeypatch):
     ]
     monkeypatch.setattr(fake, "_positions", lambda: rows)
     assert [p.instrument.symbol for p in a.positions()] == ["AAPL"]
+
+
+# -- brackets ------------------------------------------------------------------------------
+
+
+def test_bracket_and_oto_payloads():
+    a, fake = adapter()
+    both = OrderIntent("alpaca:paper", AAPL, Side.BUY, D(5), stop_loss=D(90), take_profit=D(120))
+    a.submit(contract_approval(both))
+    body = json.loads(fake.requests[-1].content)
+    assert body["order_class"] == "bracket"
+    assert body["stop_loss"] == {"stop_price": "90"}
+    assert body["take_profit"] == {"limit_price": "120"}
+    a.submit(contract_approval(dataclasses.replace(both, take_profit=None)))
+    body = json.loads(fake.requests[-1].content)
+    assert body["order_class"] == "oto" and "take_profit" not in body
+    plain = OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1))
+    a.submit(contract_approval(plain))
+    assert "order_class" not in json.loads(fake.requests[-1].content)
+
+
+def test_listed_brackets_carry_their_legs_and_the_stop_cancels_the_target():
+    a, fake = adapter()
+    intent = OrderIntent("alpaca:paper", AAPL, Side.BUY, D(5), stop_loss=D(90), take_profit=D(120))
+    parent = a.submit(contract_approval(intent))
+    listed = {o.order_id: o for o in a.orders()}
+    assert listed[parent.order_id].intent.stop_loss == D(90)
+    assert listed[parent.order_id].intent.take_profit == D(120)
+    legs = {o.intent.order_type: o for o in listed.values() if o.parent_id == parent.order_id}
+    assert legs[OrderType.STOP].intent.stop_price == D(90)
+    assert legs[OrderType.LIMIT].intent.limit_price == D(120)
+    assert fake.requests[-1].url.params["nested"] == "true"
+    fake.prices["AAPL"] = D(89)
+    after = {o.order_id: o.status for o in a.orders()}
+    assert after[legs[OrderType.STOP].order_id] is OrderStatus.FILLED
+    assert after[legs[OrderType.LIMIT].order_id] is OrderStatus.CANCELED
+    assert a.positions() == []

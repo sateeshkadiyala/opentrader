@@ -277,3 +277,50 @@ def test_market_hours_follow_the_holiday_calendar():
     gate._clock = lambda: thanksgiving
     res = gate.propose(buy())
     assert res.outcome == "blocked" and "Thanksgiving" in res.message
+
+
+# -- brackets -----------------------------------------------------------------------------
+
+
+def test_agent_buys_with_a_stop_and_target_and_the_legs_are_journaled():
+    gate, broker, journal, approver = setup()
+    args = {"symbol": "AAPL", "side": "buy", "quantity": 10, "stop_loss": 95, "take_profit": 110}
+    _, tool_msg = run_agent(gate, args)
+    assert tool_msg["result"]["outcome"] == "submitted"
+    (ticket,) = approver.tickets
+    assert ticket.intent.stop_loss == D(95) and ticket.intent.time_in_force.value == "gtc"
+    gate.sync()
+    legs = journal.events(kind="order", ticket_id=ticket.ticket_id)
+    types = sorted(e.payload["order"]["intent"]["order_type"] for e in legs)
+    assert types == ["limit", "market", "stop"]  # the buy and both legs, under one ticket
+    # the stop fills: journaled as a fill on the same ticket, and the target is canceled
+    gate.data.prices["AAPL"] = D(94)
+    changed = gate.sync()
+    assert {o.status for o in changed} == {OrderStatus.FILLED, OrderStatus.CANCELED}
+    fills = journal.events(kind="fill", ticket_id=ticket.ticket_id)
+    assert [e.payload["price"] for e in fills] == ["100", "94"]
+    assert broker.positions() == []
+
+
+def test_agent_can_protect_shares_it_holds_with_a_sell_stop():
+    gate, broker, _, _ = setup()
+    gate.propose(buy("10"))
+    args = {
+        "symbol": "AAPL",
+        "side": "sell",
+        "quantity": 10,
+        "order_type": "stop",
+        "stop_price": 95,
+    }
+    _, tool_msg = run_agent(gate, args)
+    assert tool_msg["result"]["order"]["status"] == "open"
+    _, tool_msg = run_agent(gate, {**args, "side": "buy"})
+    assert "for selling shares you hold" in tool_msg["result"]
+
+
+def test_a_bracket_risking_too_much_is_blocked():
+    gate, broker, _, _ = setup(limits=RiskLimits(max_risk_per_trade_pct=D("0.5")))
+    args = {"symbol": "AAPL", "side": "buy", "quantity": 50, "stop_loss": 80}
+    _, tool_msg = run_agent(gate, args)
+    assert "risk_at_stop" in tool_msg["result"]["failed_checks"]
+    assert broker.orders() == []

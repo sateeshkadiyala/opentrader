@@ -181,7 +181,8 @@ class OrderGate:
         return order
 
     def sync(self) -> list[Order]:
-        """Journal status changes of orders that were still open, such as resting limit fills.
+        """Journal status changes of orders that were still open, such as resting limit fills,
+        and the stop-loss and take-profit legs a broker places once a bracketed buy fills.
 
         Also takes the day's opening equity snapshot, the daily-loss baseline, the first time it
         runs each market day. The CLI calls this when a session starts and after every turn.
@@ -190,12 +191,20 @@ class OrderGate:
         self._start_of_day_equity(
             account.account_ref, account.equity, self._market_day_start(self._clock())
         )
-        open_ids = self._journaled_open_orders()
-        if not open_ids:
+        known = self._journaled_orders()
+        if not known:
             return []
         changed = []
         for order in self.broker.orders():
-            if order.order_id in open_ids and self._record_order(order, open_ids[order.order_id]):
+            if order.order_id in known:
+                status, ticket_id = known[order.order_id]
+                if OrderStatus(status) in TERMINAL:
+                    continue
+            elif order.parent_id in known:  # a bracket leg, placed once its buy filled
+                ticket_id = known[order.parent_id][1]
+            else:
+                continue
+            if self._record_order(order, ticket_id):
                 changed.append(order)
         return changed
 
@@ -269,10 +278,9 @@ class OrderGate:
         rows = self.journal.events(kind="order", order_id=order_id, limit=1)
         return rows[0].ticket_id if rows else None
 
-    def _journaled_open_orders(self) -> dict[str, str | None]:
+    def _journaled_orders(self) -> dict[str, tuple[str, str | None]]:
+        """Each journaled order's latest status and its ticket."""
         latest: dict[str, tuple[str, str | None]] = {}
         for event in self.journal.events(kind="order"):
             latest[event.order_id or ""] = (event.payload["order"]["status"], event.ticket_id)
-        return {
-            oid: tid for oid, (status, tid) in latest.items() if OrderStatus(status) not in TERMINAL
-        }
+        return latest

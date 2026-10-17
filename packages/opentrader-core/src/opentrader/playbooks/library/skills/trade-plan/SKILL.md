@@ -19,6 +19,7 @@ missing rather than inventing it:
    plainly when the ratio is under 2.
 5. **Size**: load the `position-sizing` skill and follow it.
 
-Then show the plan in five short lines and call `propose_order` with the size and the thesis
-as the rationale. The user approves the ticket. Mention the stop and target again after the
-order is placed, since opentrader does not place them as orders yet.
+Then show the plan in five short lines and call `propose_order` with the size, the thesis
+as the rationale, `stop_loss` set to the stop and `take_profit` set to the target. The
+broker places both once the buy fills, and the risk checks measure what the stop would
+lose. The user approves the ticket.

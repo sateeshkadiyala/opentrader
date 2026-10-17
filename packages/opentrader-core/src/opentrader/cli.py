@@ -162,7 +162,12 @@ def ask_approval(spec: ToolSpec, call: ToolCall) -> bool:
 def format_ticket(ticket: Ticket) -> str:
     i = ticket.intent
     qty = f"{i.quantity.normalize():f}"
-    how = f"limit {i.limit_price}" if i.limit_price is not None else "market"
+    if i.stop_price is not None:
+        how = f"stop {i.stop_price}"
+    elif i.limit_price is not None:
+        how = f"limit {i.limit_price}"
+    else:
+        how = "market"
     est = ""
     if ticket.est_notional is not None:
         est = f", about ${ticket.est_notional:,.2f} at {ticket.est_price}"
@@ -173,6 +178,16 @@ def format_ticket(ticket: Ticket) -> str:
         f"  Order ticket {ticket.ticket_id} ({where})",
         f"    {i.side.value.upper()} {qty} {i.instrument.symbol} {how}{est}",
     ]
+    if i.bracketed:
+        legs = []
+        if i.stop_loss is not None:
+            leg = f"stop-loss {i.stop_loss}"
+            if ticket.est_price is not None:
+                leg += f" (loses about ${(ticket.est_price - i.stop_loss) * i.quantity:,.2f})"
+            legs.append(leg)
+        if i.take_profit is not None:
+            legs.append(f"take-profit {i.take_profit}")
+        lines.append(f"    Protected by: {', '.join(legs)}; good until canceled")
     if i.rationale:
         lines.append(f"    Why: {i.rationale}")
     lines.append(f"    Risk checks: all {len(ticket.report.checks)} passed")

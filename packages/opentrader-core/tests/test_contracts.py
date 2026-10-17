@@ -28,6 +28,9 @@ class TestPaperBroker(BrokerContract):
     def resting_limit_price(self, broker, symbol):
         return Decimal("50")
 
+    def bracket_prices(self, broker, symbol):
+        return Decimal("50"), Decimal("150")
+
 
 class TestPaperBrokerWithStateFile(TestPaperBroker):
     @pytest.fixture

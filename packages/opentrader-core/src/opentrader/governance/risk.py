@@ -41,6 +41,7 @@ HARD_LIMITS: dict[str, Decimal] = {
     "max_daily_loss_pct": Decimal("50"),
     "price_band_pct": Decimal("20"),
     "max_quote_age_minutes": Decimal("240"),
+    "max_risk_per_trade_pct": Decimal("25"),
 }
 
 
@@ -61,6 +62,8 @@ class RiskLimits:
     price_band_pct: Decimal = Decimal("5")  # limit price distance from the latest quote
     check_quote_age: bool = True  # while the market is open, refuse to price off an old quote
     max_quote_age_minutes: int = 15
+    max_risk_per_trade_pct: Decimal = Decimal("2")  # of equity, lost if the stop-loss is hit
+    require_stop_loss: bool = False  # refuse buys that come without a stop-loss
 
     def __post_init__(self) -> None:
         for name, cap in HARD_LIMITS.items():
@@ -284,6 +287,18 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     if ref is None:
         return CheckResult("price", False, f"no quote for {ctx.intent.instrument.symbol}")
     limit = ctx.intent.limit_price
+    i = ctx.intent
+    if i.order_type is OrderType.STOP and i.stop_price is not None:
+        wrong_side = i.stop_price >= ref if i.side is Side.SELL else i.stop_price <= ref
+        if wrong_side:
+            where = "at or above" if i.side is Side.SELL else "at or below"
+            return CheckResult(
+                "price",
+                False,
+                f"a {i.side.value} stop at {i.stop_price} is {where} the quote {ref} and would "
+                "trigger at once",
+            )
+        return CheckResult("price", True, f"stop {i.stop_price}, quote {ref}")
     if limit is None or ctx.intent.order_type is not OrderType.LIMIT:
         return CheckResult("price", True, f"quote {ref}")
     off = abs(limit - ref) / ref * 100
@@ -317,6 +332,42 @@ def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
             f"{limits.max_quote_age_minutes} while the market is open",
         )
     return CheckResult("quote_age", True, f"{max(minutes, 0):.0f} minutes old")
+
+
+def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """What the trade loses if the stop-loss is hit, as a share of equity. This is how
+    traders size positions, and it only exists once a buy carries a stop-loss."""
+    i = ctx.intent
+    if i.side is not Side.BUY:
+        return CheckResult("risk_at_stop", True, "not a buy")
+    entry = ctx.order_price
+    if entry is None:
+        return CheckResult("risk_at_stop", False, "cannot value the order without a price")
+    if i.take_profit is not None and i.take_profit <= entry:
+        return CheckResult(
+            "risk_at_stop", False, f"take-profit {i.take_profit} is not above the entry {entry}"
+        )
+    if i.stop_loss is None:
+        if limits.require_stop_loss:
+            return CheckResult("risk_at_stop", False, "buys need a stop-loss on this account")
+        return CheckResult("risk_at_stop", True, "no stop-loss; not measured")
+    if i.stop_loss >= entry:
+        return CheckResult(
+            "risk_at_stop", False, f"stop-loss {i.stop_loss} is not below the entry {entry}"
+        )
+    equity = ctx.account.equity
+    if equity <= 0:
+        return CheckResult("risk_at_stop", False, "cannot size against zero equity")
+    risk = (entry - i.stop_loss) * i.quantity
+    pct = risk / equity * 100
+    if pct > limits.max_risk_per_trade_pct:
+        return CheckResult(
+            "risk_at_stop",
+            False,
+            f"risks {_money(risk)} ({pct:.2f}% of equity) if the stop is hit; the limit is "
+            f"{limits.max_risk_per_trade_pct}%",
+        )
+    return CheckResult("risk_at_stop", True, f"risks {_money(risk)} ({pct:.2f}% of equity)")
 
 
 def check_order_notional(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
@@ -415,12 +466,13 @@ def check_duplicate(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     i = ctx.intent
     for order in ctx.open_orders:
         o = order.intent
-        same = (o.instrument, o.side, o.quantity, o.order_type, o.limit_price) == (
+        same = (o.instrument, o.side, o.quantity, o.order_type, o.limit_price, o.stop_price) == (
             i.instrument,
             i.side,
             i.quantity,
             i.order_type,
             i.limit_price,
+            i.stop_price,
         )
         if same:
             return CheckResult("duplicate", False, f"same as open order {order.order_id}")
@@ -434,6 +486,7 @@ BUILTIN_RULES: tuple[RiskRule, ...] = (
     check_market_hours,
     check_price,
     check_quote_age,
+    check_risk_at_stop,
     check_order_notional,
     check_buying_power,
     check_position_size,
