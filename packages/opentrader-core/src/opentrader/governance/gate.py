@@ -153,8 +153,7 @@ class OrderGate:
             return []
         changed = []
         for order in self.broker.orders():
-            if order.order_id in open_ids and order.status is not OrderStatus.OPEN:
-                self._record_order(order, open_ids[order.order_id])
+            if order.order_id in open_ids and self._record_order(order, open_ids[order.order_id]):
                 changed.append(order)
         return changed
 
@@ -172,7 +171,7 @@ class OrderGate:
             mode=self.broker.mode,
             account=account,
             positions=self.broker.positions(),
-            open_orders=self.broker.orders(OrderStatus.OPEN),
+            open_orders=[o for o in self.broker.orders() if o.status not in TERMINAL],
             quote=quote,
             orders_today=self.journal.count(
                 "approval", account_ref=intent.account_ref, since=day_start
@@ -198,14 +197,14 @@ class OrderGate:
         local = now.astimezone(MARKET_TZ)
         return datetime.combine(local.date(), time(0), MARKET_TZ).astimezone(UTC)
 
-    def _record_order(self, order: Order, ticket_id: str | None) -> None:
+    def _record_order(self, order: Order, ticket_id: str | None) -> bool:
         """Journal an order's new state. Repeats of the last journaled state are skipped, so a
         cancel of a filled order or a second sync never records the fill again."""
         previous = self.journal.events(
             kind="order", order_id=order.order_id, limit=1, newest_first=True
         )
         if previous and previous[0].payload["order"]["status"] == order.status.value:
-            return
+            return False
         account = order.intent.account_ref
         self.journal.record(
             "order",
@@ -222,6 +221,7 @@ class OrderGate:
                 ticket_id=ticket_id,
                 order_id=order.order_id,
             )
+        return True
 
     def _ticket_for(self, order_id: str) -> str | None:
         rows = self.journal.events(kind="order", order_id=order_id, limit=1)
@@ -232,5 +232,5 @@ class OrderGate:
         for event in self.journal.events(kind="order"):
             latest[event.order_id or ""] = (event.payload["order"]["status"], event.ticket_id)
         return {
-            oid: tid for oid, (status, tid) in latest.items() if status == OrderStatus.OPEN.value
+            oid: tid for oid, (status, tid) in latest.items() if OrderStatus(status) not in TERMINAL
         }

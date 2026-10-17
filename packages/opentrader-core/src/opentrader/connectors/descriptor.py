@@ -24,6 +24,7 @@ class AuthField:
     secret: bool = False
     required: bool = True
     help: str = ""
+    env: tuple[str, ...] = ()  # vendor environment variables also read, such as APCA_API_KEY_ID
 
 
 @dataclass(frozen=True)

@@ -39,7 +39,7 @@ def test_chat_exits_cleanly(monkeypatch, capsys, tmp_path):
     argv = ["chat", "--model", "fake:model", "--data", "csv", "--data-dir", str(tmp_path)]
     assert cli.main([*argv, "--paper-state", ""]) == 0
     out = capsys.readouterr().out
-    assert "fake:model" in out and "csv" in out and "paper account" in out
+    assert "fake:model" in out and "csv" in out and "paper:main" in out
 
 
 def test_halt_resume_and_risk(capsys, isolated_home):

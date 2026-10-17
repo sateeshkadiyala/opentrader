@@ -12,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 testing = ["pytest>=8"]  # for opentrader.testing, the adapter contract tests
+keyring = ["keyring>=24"]  # read connector credentials from the OS keychain
 
 [project.scripts]
 opentrader = "opentrader.cli:main"
