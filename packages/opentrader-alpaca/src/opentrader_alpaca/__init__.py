@@ -7,6 +7,8 @@ connector refuses live mode and always uses the paper trading endpoint.
 
 from __future__ import annotations
 
+import logging
+import re
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -22,6 +24,8 @@ from opentrader.core import (
     AssetClass,
     Bar,
     Instrument,
+    OptionDetails,
+    OptionRight,
     Order,
     OrderIntent,
     OrderStatus,
@@ -34,7 +38,10 @@ from opentrader.core import (
     TimeInForce,
 )
 
+log = logging.getLogger(__name__)
+
 PAPER_URL = "https://paper-api.alpaca.markets"
+OCC_SYMBOL = re.compile(r"^([A-Z0-9.]{1,6})(\d{6})([CP])(\d{8})$")
 DATA_URL = "https://data.alpaca.markets"
 
 TIMEFRAMES = {
@@ -95,6 +102,18 @@ def _dec(value: Any) -> Decimal | None:
 def _price(value: Any) -> Decimal | None:
     d = _dec(value)
     return d if d is not None and d > 0 else None  # Alpaca sends 0 for "no quote"
+
+
+def _occ(symbol: str) -> OptionDetails:
+    """Parse an OCC option symbol such as AAPL240119C00190000."""
+    m = OCC_SYMBOL.match(symbol)
+    if not m:
+        raise ValueError(f"{symbol!r} is not an OCC option symbol")
+    root, ymd, right, strike = m.groups()
+    expiry = datetime(2000 + int(ymd[:2]), int(ymd[2:4]), int(ymd[4:]), tzinfo=UTC)
+    return OptionDetails(
+        root, expiry, Decimal(strike) / 1000, OptionRight.CALL if right == "C" else OptionRight.PUT
+    )
 
 
 def _when(value: str | None) -> datetime | None:
@@ -176,13 +195,18 @@ class AlpacaAdapter:
     def positions(self) -> list[Position]:
         out = []
         for p in self._request(self._trading, "GET", "/v2/positions"):
+            try:
+                instrument = self._instrument(p)
+            except ValueError as exc:
+                log.warning("skipping Alpaca position %s: %s", p.get("symbol"), exc)
+                continue
             qty = _dec(p.get("qty")) or Decimal(0)
             if p.get("side") == "short" and qty > 0:
                 qty = -qty
             out.append(
                 Position(
                     self.account_ref,
-                    self._instrument(p),
+                    instrument,
                     qty,
                     _dec(p.get("avg_entry_price")) or Decimal(0),
                     _dec(p.get("market_value")),
@@ -194,7 +218,14 @@ class AlpacaAdapter:
         query = "open" if status in (OrderStatus.OPEN, OrderStatus.PENDING) else "all"
         params = {"status": query, "limit": 500, "direction": "desc", "nested": "false"}
         rows = self._request(self._trading, "GET", "/v2/orders", params=params)
-        orders = [self._order(o) for o in rows]
+        orders = []
+        for row in rows:
+            # One order this connector cannot describe (placed from Alpaca's own app, say) must
+            # not break the listing, which every proposal reads.
+            try:
+                orders.append(self._order(row))
+            except (KeyError, ValueError, ArithmeticError) as exc:
+                log.warning("skipping Alpaca order %s: %s", row.get("id"), exc)
         return [o for o in orders if status is None or o.status is status]
 
     def submit(self, order: ApprovedOrder) -> Order:
@@ -305,33 +336,27 @@ class AlpacaAdapter:
     # -- mapping -----------------------------------------------------------------------
     @staticmethod
     def _instrument(row: Mapping[str, Any]) -> Instrument:
-        asset = row.get("asset_class", "us_equity")
-        cls = AssetClass.CRYPTO if asset == "crypto" else AssetClass.EQUITY
-        return Instrument(row["symbol"], cls)
+        asset, symbol = row.get("asset_class", "us_equity"), row["symbol"]
+        if asset == "us_equity":
+            return Instrument(symbol, AssetClass.EQUITY)
+        if asset == "crypto":
+            return Instrument(symbol, AssetClass.CRYPTO)
+        if asset == "us_option":
+            return Instrument(symbol, AssetClass.OPTION, option=_occ(symbol))
+        raise ValueError(f"unknown Alpaca asset class {asset!r}")
 
     def _order(self, row: Mapping[str, Any], intent: OrderIntent | None = None) -> Order:
+        alpaca_type = row.get("type") or row.get("order_type") or "market"
+        payload = {
+            "alpaca_status": row.get("status"),
+            "client_order_id": row.get("client_order_id"),
+            "alpaca_type": alpaca_type,
+            "alpaca_time_in_force": row.get("time_in_force"),
+        }
+        if row.get("notional"):
+            payload["notional"] = row["notional"]
         if intent is None:
-            kind = OrderType(row.get("type") or row.get("order_type") or "market")
-            try:
-                tif = TimeInForce(row.get("time_in_force", "day"))
-            except ValueError:
-                tif = TimeInForce.DAY
-            qty = _dec(row.get("qty")) or _dec(row.get("filled_qty")) or Decimal(1)
-            intent = OrderIntent(
-                self.account_ref,
-                self._instrument(row),
-                Side(row["side"]),
-                qty,
-                kind,
-                limit_price=_dec(row.get("limit_price"))
-                if kind in (OrderType.LIMIT, OrderType.STOP_LIMIT)
-                else None,
-                stop_price=_dec(row.get("stop_price"))
-                if kind in (OrderType.STOP, OrderType.STOP_LIMIT)
-                else None,
-                time_in_force=tif,
-                source="broker",
-            )
+            intent = self._intent_from(row, alpaca_type)
         return Order(
             row["id"],
             intent,
@@ -339,8 +364,62 @@ class AlpacaAdapter:
             _dec(row.get("filled_qty")) or Decimal(0),
             _dec(row.get("filled_avg_price")),
             _when(row.get("submitted_at")),
-            {"alpaca_status": row.get("status"), "client_order_id": row.get("client_order_id")},
+            payload,
         )
+
+    def _intent_from(self, row: Mapping[str, Any], alpaca_type: str) -> OrderIntent:
+        """Describe an Alpaca order in core terms, as closely as the core types allow."""
+        instrument = self._instrument(row)
+        limit, stop = _dec(row.get("limit_price")), _dec(row.get("stop_price"))
+        try:
+            kind = OrderType(alpaca_type)
+        except ValueError:  # trailing_stop: its current stop level is in stop_price
+            kind = OrderType.STOP if "stop" in alpaca_type else OrderType.MARKET
+        if kind is OrderType.STOP_LIMIT and (limit is None or stop is None):
+            kind = OrderType.LIMIT if limit is not None else OrderType.STOP
+        if kind is OrderType.LIMIT and limit is None:
+            kind = OrderType.MARKET
+        if kind is OrderType.STOP and stop is None:
+            kind = OrderType.MARKET
+        try:
+            tif = TimeInForce(row.get("time_in_force", "day"))
+        except ValueError:  # opg and cls; the raw value stays in the payload
+            tif = TimeInForce.DAY
+        return OrderIntent(
+            self.account_ref,
+            instrument,
+            Side(row["side"]),
+            self._quantity(row, instrument, limit),
+            kind,
+            limit_price=limit if kind in (OrderType.LIMIT, OrderType.STOP_LIMIT) else None,
+            stop_price=stop if kind in (OrderType.STOP, OrderType.STOP_LIMIT) else None,
+            time_in_force=tif,
+            source="broker",
+        )
+
+    def _quantity(
+        self, row: Mapping[str, Any], instrument: Instrument, limit: Decimal | None
+    ) -> Decimal:
+        """Shares ordered. A dollar-notional order has no qty until it fills, so estimate it."""
+        qty = _dec(row.get("qty"))
+        if qty:
+            return qty
+        filled = _dec(row.get("filled_qty"))
+        notional = _dec(row.get("notional"))
+        if not notional:
+            if filled:
+                return filled
+            raise ValueError("the order has neither a quantity nor a notional amount")
+        price = limit or _dec(row.get("filled_avg_price"))
+        if not price:
+            try:
+                q = self.quote(instrument)
+                price = q.ask or q.last or q.bid
+            except Exception:
+                price = None
+        if not price:
+            raise ValueError(f"cannot size a ${notional} order without a price")
+        return max(notional / price, filled or Decimal(0))
 
     def close(self) -> None:
         self._trading.close()
@@ -377,7 +456,7 @@ class AlpacaConnector:
         return AlpacaAdapter(
             credentials["key_id"],
             credentials["secret_key"],
-            account_label=context.get("account") or "paper",
+            account_label=context.get("account") or "default",  # the keychain uses the same
             feed=credentials.get("feed") or "iex",
             transport=self._transport,
         )

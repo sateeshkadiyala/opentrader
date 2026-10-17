@@ -204,3 +204,19 @@ def test_market_closed_dates_parse_from_toml(tmp_path):
     assert RiskLimits().describe()["blocked_symbols"] == "none"
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         RiskLimits.from_mapping({"market_closed_dates": ["soon"]})
+
+
+def test_a_single_symbol_string_is_refused_not_split_into_letters():
+    for name in ("blocked_symbols", "symbols", "asset_classes", "market_closed_dates"):
+        with pytest.raises(ValueError, match="must be a list"):
+            RiskLimits.from_mapping({name: "TSLA"})
+        with pytest.raises(ValueError, match="must be a list"):
+            RiskLimits().tightened({name: "TSLA"})
+    assert RiskLimits.from_mapping({"blocked_symbols": ["tsla"]}).blocked_symbols == {"TSLA"}
+
+
+def test_asset_classes_that_do_not_overlap_are_an_error_not_a_silent_block():
+    with pytest.raises(ValueError, match="do not overlap"):
+        RiskLimits().tightened({"asset_classes": ["crypto"]})
+    empty = RiskLimits(asset_classes=frozenset())
+    assert empty.describe()["asset_classes"] == "none"

@@ -166,8 +166,10 @@ def test_connector_registers_resolves_credentials_and_refuses_live():
     reg.register(AlpacaConnector(transport=fake.transport))
     env = {"APCA_API_KEY_ID": "PKTEST", "APCA_API_SECRET_KEY": "secret"}
     creds = resolve_credentials(AlpacaConnector.descriptor, "paper", environ=env, keyring_get=None)
-    broker = reg.open("alpaca:paper", creds, "paper")
+    broker = reg.open("alpaca:paper", creds, "paper", account="paper")
     assert broker.account().account_ref == "alpaca:paper"
+    # No account label: the default keychain entries, so the default account ref too.
+    assert reg.open("alpaca", creds, "paper").account().account_ref == "alpaca:default"
     with pytest.raises(Exception, match="live"):
         reg.open("alpaca:live", creds, "live")
     with pytest.raises(MissingCredentialsError):
@@ -318,3 +320,99 @@ def test_environment_keys_win_and_connect_says_so(
     out = capsys.readouterr().out
     assert "API key ID: from APCA_API_KEY_ID" in out
     assert "Market data feed: from the OS keychain" in out
+
+
+# -- orders and positions placed outside opentrader -----------------------------------------
+
+
+def raw_order(fake, **row):
+    base = {
+        "id": f"ext-{len(fake.orders)}",
+        "client_order_id": "from-the-app",
+        "symbol": "AAPL",
+        "asset_class": "us_equity",
+        "qty": "1",
+        "filled_qty": "0",
+        "filled_avg_price": None,
+        "side": "buy",
+        "type": "market",
+        "time_in_force": "day",
+        "limit_price": None,
+        "stop_price": None,
+        "status": "new",
+        "submitted_at": "2026-10-15T14:00:00Z",
+    }
+    base.update(row)
+    fake.orders[base["id"]] = base
+    return base
+
+
+def test_a_trailing_stop_from_the_app_does_not_break_trading():
+    from opentrader.governance import OrderGate
+    from opentrader.journal import Journal
+
+    a, fake = adapter()
+    raw_order(fake, type="trailing_stop", side="sell", stop_price="95", trail_percent="5")
+    raw_order(fake, type="trailing_stop", side="sell", stop_price=None, trail_price="2")
+    by_id = {o.order_id: o for o in a.orders()}
+    first, second = by_id["ext-0"], by_id["ext-1"]
+    assert first.intent.order_type is OrderType.STOP and first.intent.stop_price == D(95)
+    assert first.broker_payload["alpaca_type"] == "trailing_stop"
+    assert second.intent.order_type is OrderType.MARKET  # no stop level to show
+    gate = OrderGate(a, a, Journal(), approver=lambda ticket: True)
+    res = gate.propose(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1)))
+    assert res.outcome == "submitted"
+
+
+def test_an_order_that_cannot_be_described_is_skipped_not_fatal():
+    a, fake = adapter()
+    raw_order(fake, side="sideways")
+    raw_order(fake)
+    assert len(a.orders()) == 1
+
+
+def test_notional_orders_are_sized_from_a_price_not_one_share():
+    a, fake = adapter()
+    raw_order(fake, qty=None, notional="500")  # AAPL quotes at 100
+    raw_order(fake, qty=None, notional="300", type="limit", limit_price="150")
+    by_id = {o.order_id: o for o in a.orders()}
+    market, limit = by_id["ext-0"], by_id["ext-1"]
+    assert market.intent.quantity == D(5) and market.broker_payload["notional"] == "500"
+    assert limit.intent.quantity == D(2)
+
+
+def test_opg_and_cls_orders_keep_their_time_in_force():
+    a, fake = adapter()
+    raw_order(fake, time_in_force="opg")
+    [order] = a.orders()
+    assert order.broker_payload["alpaca_time_in_force"] == "opg"
+
+
+def test_option_positions_are_options_not_shares(monkeypatch):
+    from opentrader.core import AssetClass, OptionRight
+
+    inst = AlpacaAdapter._instrument({"symbol": "AAPL261218C00190000", "asset_class": "us_option"})
+    assert inst.asset_class is AssetClass.OPTION
+    assert (inst.option.underlying, inst.option.strike) == ("AAPL", D(190))
+    assert inst.option.right is OptionRight.CALL and inst.option.expiry.year == 2026
+    a, fake = adapter()
+    rows = [
+        {
+            "symbol": "AAPL",
+            "qty": "3",
+            "side": "long",
+            "avg_entry_price": "90",
+            "market_value": "300",
+            "asset_class": "us_equity",
+        },
+        {
+            "symbol": "WEIRD",
+            "qty": "1",
+            "side": "long",
+            "avg_entry_price": "1",
+            "market_value": "1",
+            "asset_class": "us_future",
+        },
+    ]
+    monkeypatch.setattr(fake, "_positions", lambda: rows)
+    assert [p.instrument.symbol for p in a.positions()] == ["AAPL"]

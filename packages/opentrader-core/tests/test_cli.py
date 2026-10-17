@@ -355,3 +355,11 @@ def test_risk_with_a_playbook(capsys):
     assert cli.main(["risk", "--playbook", "swing"]) == 0
     out = capsys.readouterr().out
     assert "tightened by the swing playbook" in out and "max_position_pct = 15" in out
+
+
+@pytest.mark.parametrize("days", ["nan", "inf", "1e12", "-1"])
+def test_rules_add_rejects_bad_days_without_a_traceback(capsys, tmp_path, days):
+    journal = str(tmp_path / "journal.db")
+    argv = ["rules", "--journal", journal, "add", "--max-notional", "5", "--days", days]
+    assert cli.main(argv) == 2
+    assert "positive number of days" in capsys.readouterr().err
