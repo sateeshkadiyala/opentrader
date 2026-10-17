@@ -35,8 +35,8 @@ proposal runs the risk checks first, and if they pass you get a ticket to approv
   Place this order? [y/N]
 ```
 
-Nothing is placed without your yes. A blocked proposal goes back to the agent with the reason,
-so it can adjust or stop.
+Nothing is placed without your yes, unless a standing rule you added covers it (see below). A
+blocked proposal goes back to the agent with the reason, so it can adjust or stop.
 
 | Option | Default | What it does |
 | --- | --- | --- |
@@ -93,10 +93,33 @@ max_open_positions = 10
 max_orders_per_day = 20
 max_daily_loss_pct = 3          # of start-of-day equity; blocks new buys, sells still allowed
 price_band_pct = 5              # how far a limit price may sit from the latest quote
-market_hours_only = false       # weekdays 9:30 to 16:00 New York; holidays are not known yet
+market_hours_only = false       # NYSE regular session, with its holidays and 1 p.m. early closes
+market_closed_dates = []        # one-off closures the calendar can't predict, like 2027-01-09
 symbols = []                    # allow list; empty allows any symbol
 blocked_symbols = []
 ```
+
+Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,
+`max_position_pct` 100, `max_open_positions` 100, `max_orders_per_day` 500,
+`max_daily_loss_pct` 50 and `price_band_pct` 20. `opentrader risk` shows the limits in force,
+the hard caps and the next market holidays.
+
+## Standing approval rules
+
+If typing `y` for every small paper order gets old, add a rule that approves them for you:
+
+```shell
+uv run opentrader rules add --max-notional 500                 # any paper order up to $500
+uv run opentrader rules add --max-notional 2000 --symbol AAPL,MSFT --side buy --per-day 3 --days 7
+uv run opentrader rules                                        # what is active
+uv run opentrader rules revoke r-1a2b3c                        # back to asking
+```
+
+A rule is asked only after every risk check has passed, in place of the prompt, so it can
+never let through an order the checks block. The ticket is still printed, with the rule that
+approved it. Rules cover paper accounts only and at most $25,000 per order, whatever they
+say. They are kept in the journal, so every rule added or revoked stays on record, and the
+agent has no way to add one.
 
 ## Other commands
 
@@ -104,7 +127,8 @@ blocked_symbols = []
 | --- | --- |
 | `opentrader halt` | Kill switch: blocks every new order until you resume |
 | `opentrader resume` | Lifts the kill switch |
-| `opentrader risk` | Shows the limits in force and whether trading is halted |
+| `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |
+| `opentrader rules` | Lists standing approval rules; `add` and `revoke` change them |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
 | `opentrader journal --ticket <id>` | Everything recorded for one ticket |
 | `opentrader journal --all` | Also shows each model turn and tool run |

@@ -1,9 +1,11 @@
 """The order gate: the only path from a proposal to a broker.
 
-propose ──> risk checks ──> ticket for the user ──> ApprovedOrder ──> broker ──> journal
+propose ──> risk checks ──> ticket ──> standing rule or the user ──> ApprovedOrder ──> broker
 
-This module is the only caller of `approval.issue`. Each step lands in the journal under one
-ticket id. Orders that rest at the broker are picked up by `sync`, which journals their fills.
+This module is the only caller of `approval.issue`. A standing rule is asked only after every
+risk check has passed, in place of the prompt, so it can never wave through a blocked order.
+Each step lands in the journal under one ticket id. Orders that rest at the broker are picked
+up by `sync`, which journals their fills.
 """
 
 from __future__ import annotations
@@ -20,7 +22,9 @@ from ..core.approval import Approval, issue
 from ..core.models import Order, OrderIntent, OrderStatus
 from ..core.ports import BrokerPort, MarketDataPort
 from ..journal import Journal
-from .risk import MARKET_TZ, RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule
+from .calendar import MARKET_TZ
+from .risk import RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule
+from .standing import StandingRule, StandingRules
 
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
 
@@ -49,6 +53,7 @@ class ProposalResult:
     report: RiskReport
     order: Order | None = None
     message: str = ""
+    approved_by: str | None = None
 
 
 class OrderGate:
@@ -61,6 +66,8 @@ class OrderGate:
         approver: TicketApprover | None = None,
         *,
         extra_rules: Sequence[RiskRule] = (),
+        standing: StandingRules | None = None,
+        on_auto_approve: Callable[[Ticket, StandingRule], None] | None = None,
         halt_path: Path | None = None,
         approved_by: str = "user:local",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -70,6 +77,8 @@ class OrderGate:
         self.journal = journal
         self.risk = RiskEngine(limits or RiskLimits(), extra_rules)
         self.approver = approver
+        self.standing = standing
+        self.on_auto_approve = on_auto_approve
         self.halt_path = halt_path
         self.approved_by = approved_by
         self._clock = clock
@@ -100,7 +109,21 @@ class OrderGate:
         ticket = Ticket(
             ticket_id, intent, ctx.mode, ctx.order_price, ctx.notional, report, self._clock()
         )
-        if self.approver is None:
+        rule = None
+        if self.standing is not None:
+            rule = self.standing.match(
+                mode=ctx.mode,
+                account_ref=account,
+                symbol=intent.instrument.symbol,
+                side=intent.side,
+                notional=ctx.notional,
+                day_start=self._market_day_start(ctx.now),
+            )
+        if rule is not None:
+            approved_by, note = f"rule:{rule.rule_id}", rule.describe()
+            if self.on_auto_approve is not None:
+                self.on_auto_approve(ticket, rule)
+        elif self.approver is None:
             self.journal.record(
                 "decline",
                 {"by": "system", "reason": "no approver"},
@@ -110,15 +133,17 @@ class OrderGate:
             return ProposalResult(
                 ticket_id, "no_approver", report, message="nobody can approve tickets here"
             )
-        if not self.approver(ticket):
+        elif not self.approver(ticket):
             self.journal.record(
                 "decline", {"by": self.approved_by}, account_ref=account, ticket_id=ticket_id
             )
             return ProposalResult(
                 ticket_id, "declined", report, message="the user declined the ticket"
             )
+        else:
+            approved_by, note = self.approved_by, ""
 
-        approval = Approval(self.approved_by, self._clock(), report.passed_names)
+        approval = Approval(approved_by, self._clock(), report.passed_names, note)
         self.journal.record(
             "approval", {"approval": approval}, account_ref=account, ticket_id=ticket_id
         )
@@ -131,7 +156,10 @@ class OrderGate:
             )
             raise
         self._record_order(order, ticket_id)
-        return ProposalResult(ticket_id, "submitted", report, order, f"order {order.status.value}")
+        message = f"order {order.status.value}"
+        if rule is not None:
+            message += f" (auto-approved by standing rule {rule.rule_id})"
+        return ProposalResult(ticket_id, "submitted", report, order, message, approved_by)
 
     def cancel(self, order_id: str) -> Order:
         order = self.broker.cancel(order_id)

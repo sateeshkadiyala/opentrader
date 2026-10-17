@@ -220,3 +220,60 @@ def test_sync_takes_the_opening_equity_snapshot():
     assert journal.count("equity_snapshot") == 1
     gate.propose(buy("1"))
     assert journal.count("equity_snapshot") == 1
+
+
+# -- standing approval rules -----------------------------------------------------------------
+
+
+def with_rules(limits=None, **prices):
+    from opentrader.governance import StandingRules
+
+    gate, broker, journal, approver = setup(limits=limits, **prices)
+    gate.standing = StandingRules(journal, clock=lambda: NOW)
+    shown = []
+    gate.on_auto_approve = lambda ticket, rule: shown.append((ticket, rule))
+    return gate, broker, journal, approver, shown
+
+
+def test_a_standing_rule_approves_without_asking():
+    gate, broker, journal, approver, shown = with_rules()
+    rule = gate.standing.add(D(1000))
+    res = gate.propose(buy())  # $1,000 at 100
+    assert res.outcome == "submitted" and res.approved_by == f"rule:{rule.rule_id}"
+    assert "auto-approved" in res.message and approver.tickets == []
+    assert [r for _, r in shown] == [rule]
+    approval = journal.events(kind="approval")[0].payload["approval"]
+    assert approval["approved_by"] == f"rule:{rule.rule_id}" and "$1,000.00" in approval["note"]
+    assert gate.propose(buy(qty="11")).approved_by == "user:local"  # over the rule's limit
+    assert len(approver.tickets) == 1
+
+
+def test_a_rule_never_waves_through_a_blocked_order(tmp_path):
+    gate, broker, _, approver, shown = with_rules()
+    gate.standing.add(D(25_000))
+    res = gate.propose(buy(qty="150"))  # $15,000 against the $10,000 per-order limit
+    assert res.outcome == "blocked" and shown == [] and broker.orders() == []
+    halt = tmp_path / "HALT"
+    halt.touch()
+    gate.halt_path = halt
+    assert gate.propose(buy(qty="1")).outcome == "blocked" and shown == []
+
+
+def test_per_day_limit_and_revoke_send_orders_back_to_the_user():
+    gate, _, _, approver, shown = with_rules(limits=RiskLimits(max_position_pct=D(100)))
+    rule = gate.standing.add(D(1000), max_per_day=1)
+    assert gate.propose(buy(qty="1")).approved_by == f"rule:{rule.rule_id}"
+    assert gate.propose(buy(qty="2")).approved_by == "user:local"
+    other = gate.standing.add(D(1000))
+    assert gate.propose(buy(qty="3")).approved_by == f"rule:{other.rule_id}"
+    gate.standing.revoke(other.rule_id)
+    assert gate.propose(buy(qty="4")).approved_by == "user:local"
+    assert len(shown) == 2 and len(approver.tickets) == 2
+
+
+def test_market_hours_follow_the_holiday_calendar():
+    thanksgiving = datetime(2026, 11, 26, 17, 0, tzinfo=UTC)  # noon in New York
+    gate, broker, _, _ = setup(limits=RiskLimits(market_hours_only=True))
+    gate._clock = lambda: thanksgiving
+    res = gate.propose(buy())
+    assert res.outcome == "blocked" and "Thanksgiving" in res.message
