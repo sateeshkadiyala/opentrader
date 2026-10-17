@@ -135,3 +135,88 @@ def test_ctrl_c_at_a_prompt_means_no(monkeypatch):
 def test_journal_command_with_the_journal_off(capsys):
     assert cli.main(["journal", "--journal", ""]) == 0
     assert "in-memory" in capsys.readouterr().out
+
+
+# -- connect, disconnect and connectors ------------------------------------------------------
+
+
+def answers(monkeypatch, *values):
+    it = iter(values)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(it))
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(it))
+
+
+def test_connect_checks_then_saves_and_chat_finds_it(
+    monkeypatch, capsys, tmp_path, memory_keychain
+):
+    (tmp_path / "ABC.csv").write_text(CSV)
+    answers(monkeypatch, str(tmp_path))
+    assert cli.main(["connect", "csv:mine"]) == 0
+    out = capsys.readouterr().out
+    assert f"Checked: {tmp_path}" in out and "chat --data csv:mine" in out
+    assert memory_keychain.saved == {("opentrader", "csv:mine:directory"): str(tmp_path)}
+    data, _ = cli.open_connectors("csv:mine", None, None)
+    assert isinstance(data, CsvMarketData)
+    assert cli.main(["connectors", "--check", "csv:mine"]) == 0
+    assert "from the OS keychain" in capsys.readouterr().out
+
+
+def test_connect_saves_nothing_when_the_check_fails(monkeypatch, capsys, tmp_path, memory_keychain):
+    answers(monkeypatch, str(tmp_path / "missing"))
+    assert cli.main(["connect", "csv:mine"]) == 1
+    assert "nothing was saved" in capsys.readouterr().err
+    assert memory_keychain.saved == {}
+    answers(monkeypatch, str(tmp_path / "missing"))
+    assert cli.main(["connect", "csv:mine", "--no-check"]) == 0
+    assert memory_keychain.saved
+
+
+def test_connect_requires_values_and_survives_ctrl_c(monkeypatch, capsys, memory_keychain):
+    answers(monkeypatch, "")
+    assert cli.main(["connect", "csv"]) == 2
+    assert "is required" in capsys.readouterr().err
+
+    def interrupt(prompt=""):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupt)
+    assert cli.main(["connect", "csv"]) == 1
+    assert "cancelled" in capsys.readouterr().out
+    assert memory_keychain.saved == {}
+
+
+def test_connect_without_a_keychain_names_the_env_vars(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr("opentrader.connectors.credentials._keyring", lambda: None)
+    answers(monkeypatch, str(tmp_path))
+    assert cli.main(["connect", "csv"]) == 1
+    err = capsys.readouterr().err
+    assert "keyring package" in err and "OPENTRADER_CSV_DIRECTORY" in err
+
+
+def test_connect_handles_unknown_and_keyless_connectors(capsys, memory_keychain):
+    assert cli.main(["connect", "nope:x"]) == 2
+    assert "unknown connector" in capsys.readouterr().err
+    assert cli.main(["connect", "paper"]) == 0
+    assert "needs no keys" in capsys.readouterr().out
+    assert memory_keychain.saved == {}
+
+
+def test_disconnect_removes_saved_values(monkeypatch, capsys, tmp_path, memory_keychain):
+    answers(monkeypatch, str(tmp_path))
+    cli.main(["connect", "csv:mine"])
+    capsys.readouterr()
+    assert cli.main(["disconnect", "csv:mine"]) == 0
+    assert "Removed 1" in capsys.readouterr().out and memory_keychain.saved == {}
+    assert cli.main(["disconnect", "csv:mine"]) == 0
+    assert "Nothing was saved" in capsys.readouterr().out
+
+
+def test_connectors_lists_installed_and_checks(monkeypatch, capsys, memory_keychain):
+    assert cli.main(["connectors"]) == 0
+    out = capsys.readouterr().out
+    assert "paper" in out and "csv" in out and "yfinance" in out
+    monkeypatch.delenv("OPENTRADER_CSV_DIRECTORY", raising=False)
+    assert cli.main(["connectors", "--check", "paper", "--check", "csv"]) == 1
+    out = capsys.readouterr().out
+    assert "check: ok, paper account" in out
+    assert "missing Folder" in out and "opentrader connect csv" in out

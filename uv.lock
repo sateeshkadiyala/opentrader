@@ -1163,13 +1163,11 @@ version = "0.0.1"
 source = { editable = "packages/opentrader-core" }
 dependencies = [
     { name = "aisuite", extra = ["anthropic", "mcp", "openai"] },
+    { name = "keyring" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
-keyring = [
-    { name = "keyring" },
-]
 testing = [
     { name = "pytest" },
 ]
@@ -1177,7 +1175,7 @@ testing = [
 [package.metadata]
 requires-dist = [
     { name = "aisuite", extras = ["anthropic", "openai", "mcp"], specifier = ">=0.2.0" },
-    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=24" },
+    { name = "keyring", specifier = ">=24" },
     { name = "pytest", marker = "extra == 'testing'", specifier = ">=8" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]

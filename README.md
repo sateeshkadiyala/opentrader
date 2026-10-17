@@ -53,18 +53,30 @@ so it can adjust or stop.
 ## Alpaca paper trading
 
 Create a paper account at [alpaca.markets](https://alpaca.markets), generate paper API keys,
-and either export them or keep them in your OS keychain:
+and save them to your OS keychain (macOS Keychain, Windows Credential Manager or the Linux
+Secret Service):
 
 ```shell
-export APCA_API_KEY_ID=...
-export APCA_API_SECRET_KEY=...
+uv run opentrader connect alpaca:paper           # asks for the keys, checks them, saves them
 uv run opentrader chat --broker alpaca:paper     # quotes and bars come from Alpaca too
 ```
 
-For the keychain, install the extra (`uv pip install "opentrader[keyring]"`) and store each
-value under the service `opentrader` with the user names `alpaca:paper:key_id` and
-`alpaca:paper:secret_key`. Credentials are passed to the connector only; the model never sees
-them. Live accounts are refused for now.
+`connect` makes one call to Alpaca first and saves nothing if the keys are refused. The secret
+is typed without echo. Instead of the keychain you can export `APCA_API_KEY_ID` and
+`APCA_API_SECRET_KEY`; environment variables win over the keychain. Credentials are passed to
+the connector only; the model never sees them. Live accounts are refused for now.
+
+## Connectors
+
+| Command | What it does |
+| --- | --- |
+| `opentrader connectors` | Lists the installed connectors, what they serve and which keys they need |
+| `opentrader connectors --check alpaca:paper` | Shows where each key comes from (never the key) and makes one real call |
+| `opentrader connect <connector>:<account>` | Asks for a connector's keys, checks them and saves them to the OS keychain |
+| `opentrader disconnect <connector>:<account>` | Removes the saved keys |
+
+The account part is your own label, so `alpaca:paper` and `alpaca:swing` can hold two
+different paper accounts.
 
 ## Risk limits
 
@@ -120,7 +132,8 @@ class TestMyBroker(BrokerContract):
         return Decimal("1.00")  # a buy limit low enough to stay open
 ```
 
-`MarketDataContract` does the same for data feeds. Run `uv run pytest` to check everything,
+`MarketDataContract` does the same for data feeds, and the `memory_keychain` fixture stands in
+for the OS keychain in tests. Run `uv run pytest` to check everything,
 including an end-to-end test that takes a paper order from a chat message to a fill.
 
 Licensed under [Apache-2.0](LICENSE).

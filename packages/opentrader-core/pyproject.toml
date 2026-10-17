@@ -7,12 +7,13 @@ license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "aisuite[anthropic,openai,mcp]>=0.2.0",  # mcp extra: aisuite 0.2.0 needs it to accept schema-dict tools
+    "keyring>=24",  # `opentrader connect` saves connector keys to the OS keychain
     "tzdata; sys_platform == 'win32'",  # market hours use zoneinfo, which has no tz database on Windows
 ]
 
 [project.optional-dependencies]
 testing = ["pytest>=8"]  # for opentrader.testing, the adapter contract tests
-keyring = ["keyring>=24"]  # read connector credentials from the OS keychain
+keyring = []  # kept so older install commands still work; keyring is now a core dependency
 
 [project.scripts]
 opentrader = "opentrader.cli:main"
