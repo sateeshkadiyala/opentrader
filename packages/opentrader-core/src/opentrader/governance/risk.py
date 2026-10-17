@@ -4,6 +4,10 @@ Limits come from a TOML file the user edits; the model has no tool to change the
 check runs on every proposal and the full report goes to the journal and back to the agent,
 so it can adjust (smaller size, a limit price) instead of guessing. Plugins can add rules
 through `extra_rules`; the built-in checks always run and cannot be removed.
+
+`HARD_LIMITS` caps how far risk.toml can loosen each limit. Standing approval rules (see
+`standing.py`) only decide who approves an order that already passed every check here, so no
+rule can loosen a limit either.
 """
 
 from __future__ import annotations
@@ -11,11 +15,10 @@ from __future__ import annotations
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from datetime import datetime, time
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from ..core.models import (
     Account,
@@ -27,9 +30,17 @@ from ..core.models import (
     Quote,
     Side,
 )
+from .calendar import MarketCalendar
 
-MARKET_TZ = ZoneInfo("America/New_York")
-MARKET_OPEN, MARKET_CLOSE = time(9, 30), time(16, 0)
+# The loosest each limit may be set, whatever risk.toml says.
+HARD_LIMITS: dict[str, Decimal] = {
+    "max_order_notional": Decimal("1000000"),
+    "max_position_pct": Decimal("100"),
+    "max_open_positions": Decimal("100"),
+    "max_orders_per_day": Decimal("500"),
+    "max_daily_loss_pct": Decimal("50"),
+    "price_band_pct": Decimal("20"),
+}
 
 
 @dataclass(frozen=True)
@@ -39,13 +50,19 @@ class RiskLimits:
     asset_classes: frozenset[AssetClass] = frozenset({AssetClass.EQUITY})
     symbols: frozenset[str] = frozenset()  # allowlist; empty allows any symbol
     blocked_symbols: frozenset[str] = frozenset()
-    market_hours_only: bool = False  # regular session, weekdays; exchange holidays not known yet
+    market_hours_only: bool = False  # the regular session, with NYSE holidays and early closes
+    market_closed_dates: frozenset[date] = frozenset()  # one-off closures the calendar can't know
     max_order_notional: Decimal = Decimal("10000")
     max_position_pct: Decimal = Decimal("25")  # of equity, after the order
     max_open_positions: int = 10
     max_orders_per_day: int = 20
     max_daily_loss_pct: Decimal = Decimal("3")  # of start-of-day equity; blocks new buys
     price_band_pct: Decimal = Decimal("5")  # limit price distance from the latest quote
+
+    def __post_init__(self) -> None:
+        for name, cap in HARD_LIMITS.items():
+            if getattr(self, name) > cap:
+                raise ValueError(f"{name} can be at most {cap} (a hard limit)")
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> RiskLimits:
@@ -77,6 +94,8 @@ class RiskLimits:
                     values[name] = number
             elif name == "asset_classes":
                 values[name] = frozenset(AssetClass(v) for v in value)
+            elif name == "market_closed_dates":
+                values[name] = frozenset(_date(v) for v in value)
             else:
                 values[name] = frozenset(str(v).upper() for v in value)
         return cls(**values)
@@ -94,11 +113,21 @@ class RiskLimits:
         for f in fields(self):
             value = getattr(self, f.name)
             if isinstance(value, frozenset):
-                value = ", ".join(sorted(str(v) for v in value)) or "any"
+                empty = "any" if f.name in {"symbols", "asset_classes"} else "none"
+                value = ", ".join(sorted(str(v) for v in value)) or empty
             elif isinstance(value, bool):
                 value = "true" if value else "false"
             out[f.name] = str(value)
         return out
+
+
+def _date(value: Any) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        raise ValueError(f"market_closed_dates: {value!r} is not a YYYY-MM-DD date") from None
 
 
 @dataclass(frozen=True)
@@ -205,10 +234,8 @@ def check_instrument(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 def check_market_hours(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     if not limits.market_hours_only:
         return CheckResult("market_hours", True, "not enforced")
-    local = ctx.now.astimezone(MARKET_TZ)
-    if local.weekday() < 5 and MARKET_OPEN <= local.time() < MARKET_CLOSE:
-        return CheckResult("market_hours", True)
-    return CheckResult("market_hours", False, "the regular session is closed")
+    session = MarketCalendar(limits.market_closed_dates).session(ctx.now)
+    return CheckResult("market_hours", session.open, session.reason)
 
 
 def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:

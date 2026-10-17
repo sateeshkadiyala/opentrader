@@ -1,5 +1,5 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
-`halt`, `resume`, `risk` and `journal` commands."""
+`rules`, `halt`, `resume`, `risk` and `journal` commands."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import getpass
 import json
 import os
 import sys
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +30,21 @@ from .connectors import (
 )
 from .connectors.credentials import env_names
 from .connectors.tools import broker_tools, market_data_tools
+from .core.models import Side
 from .core.ports import BrokerPort, MarketDataPort, Port
-from .governance import GATE_APPROVED, OrderGate, RiskLimits, Ticket, trade_tools
+from .governance import (
+    GATE_APPROVED,
+    HARD_LIMITS,
+    HARD_MAX_AUTO_NOTIONAL,
+    MarketCalendar,
+    OrderGate,
+    RiskLimits,
+    StandingRule,
+    StandingRules,
+    Ticket,
+    trade_tools,
+)
+from .governance.calendar import MARKET_TZ
 from .journal import Journal, JournalEvent
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .runtime.engine import Engine, EventHandler, Session, TierPolicy, ToolRun
@@ -156,6 +171,12 @@ def ask_ticket(ticket: Ticket) -> bool:
     return _confirm("  Place this order? [y/N] ")
 
 
+def show_auto_approval(ticket: Ticket, rule: StandingRule) -> None:
+    print("\n" + format_ticket(ticket))
+    print(f"  Approved by standing rule {rule.rule_id} ({rule.describe()})")
+    print(f"  Revoke it with: opentrader rules revoke {rule.rule_id}")
+
+
 def render(kind: str, data: Any) -> None:
     if kind == "tool_start":
         print(f"  · {data.name}({json.dumps(data.arguments)})", file=sys.stderr)
@@ -219,8 +240,18 @@ def chat(
     journal.record("session_start", {"model": model, "data": data_ref, "limits": limits.describe()})
     data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
     gate = None
+    standing = StandingRules(journal) if journal_path else None
     if data is not None and broker is not None:
-        gate = OrderGate(broker, data, journal, limits, ask_ticket, halt_path=halt_path())
+        gate = OrderGate(
+            broker,
+            data,
+            journal,
+            limits,
+            ask_ticket,
+            standing=standing,
+            on_auto_approve=show_auto_approval,
+            halt_path=halt_path(),
+        )
         gate.sync()  # snapshot opening equity and pick up orders that filled while away
     engine = Engine(
         AisuiteGateway(),
@@ -234,6 +265,12 @@ def chat(
     print(f"opentrader {__version__} · {model} · {feed} · {account} · type 'exit' to quit")
     if halt_path().exists():
         print("trading is halted; run `opentrader resume` to allow orders again")
+    rules = standing.active() if standing is not None else []
+    if rules and gate is not None:
+        noun = "rule approves" if len(rules) == 1 else "rules approve"
+        print(
+            f"{len(rules)} standing {noun} some paper orders without asking; see `opentrader rules`"
+        )
     while True:
         try:
             text = input("\nyou> ").strip()
@@ -447,6 +484,99 @@ def show_risk(risk_config: str | None) -> int:
     for name, value in limits.describe().items():
         print(f"  {name} = {value}")
     print(f"  halted = {'yes' if halt_path().exists() else 'no'}")
+    print("hard limits (no setting or rule can go past these)")
+    for name, cap in HARD_LIMITS.items():
+        print(f"  {name} <= {cap}")
+    print(f"  standing rules approve paper orders only, up to ${HARD_MAX_AUTO_NOTIONAL:,} each")
+    calendar = MarketCalendar(limits.market_closed_dates)
+    today = datetime.now(UTC).astimezone(MARKET_TZ).date()
+    upcoming = []
+    for offset in range(0, 120):
+        day = today + timedelta(days=offset)
+        why = calendar.closure(day)
+        if why and day.weekday() < 5:
+            upcoming.append(f"{day.isoformat()}  {why}")
+        if len(upcoming) == 3:
+            break
+    if upcoming:
+        print("next market holidays")
+        for line in upcoming:
+            print(f"  {line}")
+    return 0
+
+
+def _rules_store(journal_path: str) -> StandingRules | None:
+    if not journal_path:
+        print(
+            "error: standing rules live in the journal, which is off; set --journal or "
+            "OPENTRADER_JOURNAL",
+            file=sys.stderr,
+        )
+        return None
+    return StandingRules(Journal(journal_path))
+
+
+def list_rules(journal_path: str, everything: bool = False) -> int:
+    store = _rules_store(journal_path)
+    if store is None:
+        return 2
+    records = [r for r in store.records() if everything or r.status == "active"]
+    if not records:
+        print("no standing rules; every order asks you first")
+        print("add one with: opentrader rules add --max-notional 500")
+        return 0
+    for r in records:
+        status = "" if r.status == "active" else f"  [{r.status}]"
+        note = f"  ({r.rule.note})" if r.rule.note else ""
+        print(f"  {r.rule.rule_id}  {r.rule.describe()}{note}{status}")
+    print("revoke one with: opentrader rules revoke <id>")
+    return 0
+
+
+def add_rule(journal_path: str, args: argparse.Namespace) -> int:
+    store = _rules_store(journal_path)
+    if store is None:
+        return 2
+    try:
+        limit = Decimal(str(args.max_notional))
+    except InvalidOperation:
+        print(f"error: --max-notional {args.max_notional!r} is not a number", file=sys.stderr)
+        return 2
+    sides = [Side(args.side)] if args.side else [Side.BUY, Side.SELL]
+    expires = datetime.now(UTC) + timedelta(days=args.days) if args.days else None
+    if args.days is not None and args.days <= 0:
+        print("error: --days must be more than zero", file=sys.stderr)
+        return 2
+    symbols = [s for group in args.symbol or [] for s in group.split(",")]
+    try:
+        rule = store.add(
+            limit,
+            symbols=symbols,
+            sides=sides,
+            account_ref=args.account,
+            max_per_day=args.per_day,
+            expires_at=expires,
+            note=args.note or "",
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"added standing rule {rule.rule_id}: {rule.describe()}")
+    print("orders it covers are placed without asking, once every risk check passes")
+    print(f"revoke it with: opentrader rules revoke {rule.rule_id}")
+    return 0
+
+
+def revoke_rule(journal_path: str, rule_id: str) -> int:
+    store = _rules_store(journal_path)
+    if store is None:
+        return 2
+    try:
+        rule = store.revoke(rule_id)
+    except KeyError as exc:
+        print(f"error: {exc.args[0]}", file=sys.stderr)
+        return 1
+    print(f"revoked {rule.rule_id}: {rule.describe()}; those orders ask you again")
     return 0
 
 
@@ -466,6 +596,10 @@ def summarize(event: JournalEvent) -> str:
         return f"{event.order_id} {o['status']}{fill}"
     if event.kind == "approval":
         return f"approved by {p['approval']['approved_by']}"
+    if event.kind == "rule_added":
+        return f"{p['rule']['rule_id']} {StandingRule.from_payload(p['rule']).describe()}"
+    if event.kind == "rule_revoked":
+        return f"{p['rule_id']} revoked by {p['by']}"
     if event.kind == "decline":
         return f"declined by {p['by']}" + (f" ({p['reason']})" if p.get("reason") else "")
     if event.kind == "fill":
@@ -551,6 +685,27 @@ def main(argv: list[str] | None = None) -> int:
         help="check a connector account's credentials with one real call; can repeat",
     )
 
+    rules_cmd = sub.add_parser("rules", help="list, add or revoke standing approval rules")
+    rules_cmd.add_argument("--journal", default=journal_default)
+    rules_cmd.add_argument("--all", action="store_true", help="include revoked and expired rules")
+    rules_sub = rules_cmd.add_subparsers(dest="rules_command")
+    add_cmd = rules_sub.add_parser("add", help="approve some paper orders without asking")
+    add_cmd.add_argument(
+        "--max-notional",
+        required=True,
+        help=f"largest order it approves, in dollars (at most {HARD_MAX_AUTO_NOTIONAL})",
+    )
+    add_cmd.add_argument(
+        "--symbol", action="append", help="only these symbols; repeat or use commas"
+    )
+    add_cmd.add_argument("--side", choices=["buy", "sell"], help="only buys or only sells")
+    add_cmd.add_argument("--account", help="only this account, such as alpaca:paper")
+    add_cmd.add_argument("--per-day", type=int, help="at most this many approvals a day")
+    add_cmd.add_argument("--days", type=float, help="expire after this many days")
+    add_cmd.add_argument("--note", help="a reminder of why you added it")
+    revoke_cmd = rules_sub.add_parser("revoke", help="remove a standing rule")
+    revoke_cmd.add_argument("rule_id")
+
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
@@ -573,6 +728,13 @@ def main(argv: list[str] | None = None) -> int:
         return disconnect(args.ref)
     if args.command == "connectors":
         return check_connectors(args.check) if args.check else list_connectors()
+    if args.command == "rules":
+        path = str(Path(args.journal).expanduser()) if args.journal else ""
+        if args.rules_command == "add":
+            return add_rule(path, args)
+        if args.rules_command == "revoke":
+            return revoke_rule(path, args.rule_id)
+        return list_rules(path, args.all)
     if args.command == "halt":
         return halt()
     if args.command == "resume":

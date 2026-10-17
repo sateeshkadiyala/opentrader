@@ -220,3 +220,74 @@ def test_connectors_lists_installed_and_checks(monkeypatch, capsys, memory_keych
     out = capsys.readouterr().out
     assert "check: ok, paper account" in out
     assert "missing Folder" in out and "opentrader connect csv" in out
+
+
+# -- standing rules --------------------------------------------------------------------------
+
+
+def test_rules_add_list_revoke(capsys, tmp_path):
+    journal = str(tmp_path / "journal.db")
+    assert cli.main(["rules", "--journal", journal]) == 0
+    assert "no standing rules" in capsys.readouterr().out
+    add = ["rules", "--journal", journal, "add", "--max-notional", "500", "--symbol", "aapl,msft"]
+    assert cli.main([*add, "--side", "buy", "--per-day", "3", "--days", "7"]) == 0
+    out = capsys.readouterr().out
+    rule_id = out.split()[3].rstrip(":")
+    assert rule_id.startswith("r-") and "in AAPL, MSFT, buys only, at most 3 a day" in out
+    assert cli.main(["rules", "--journal", journal]) == 0
+    assert rule_id in capsys.readouterr().out
+    assert cli.main(["rules", "--journal", journal, "revoke", rule_id]) == 0
+    assert cli.main(["rules", "--journal", journal]) == 0
+    assert "no standing rules" in capsys.readouterr().out
+    assert cli.main(["rules", "--journal", journal, "--all"]) == 0
+    assert "[revoked]" in capsys.readouterr().out
+    assert cli.main(["rules", "--journal", journal, "revoke", rule_id]) == 1
+    assert "already revoked" in capsys.readouterr().err
+
+
+def test_rules_refuse_bad_values_and_need_the_journal(capsys, tmp_path):
+    journal = str(tmp_path / "journal.db")
+    assert cli.main(["rules", "--journal", journal, "add", "--max-notional", "30000"]) == 2
+    assert "hard limit" in capsys.readouterr().err
+    assert cli.main(["rules", "--journal", journal, "add", "--max-notional", "lots"]) == 2
+    assert "not a number" in capsys.readouterr().err
+    assert (
+        cli.main(["rules", "--journal", journal, "add", "--max-notional", "5", "--days", "0"]) == 2
+    )
+    assert cli.main(["rules", "--journal", "", "add", "--max-notional", "5"]) == 2
+    assert "journal" in capsys.readouterr().err
+
+
+def test_chat_places_a_rule_covered_order_without_asking(monkeypatch, capsys, tmp_path):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    journal = str(tmp_path / "journal.db")
+    assert cli.main(["rules", "--journal", journal, "add", "--max-notional", "100"]) == 0
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4}
+    turns = [
+        AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)),
+        AssistantTurn("Done."),
+    ]
+
+    class Gateway:
+        def complete(self, **kwargs):
+            return turns.pop(0)
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    inputs = iter(["buy 4 abc", "exit"])  # no "y": the rule approves
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    (tmp_path / "ABC.csv").write_text(CSV)
+    argv = ["chat", "--model", "m", "--data", "csv", "--data-dir", str(tmp_path)]
+    assert cli.main([*argv, "--paper-state", "", "--journal", journal]) == 0
+    out = capsys.readouterr().out
+    assert "1 standing rule approves some paper orders" in out
+    assert "Approved by standing rule r-" in out and "Done." in out
+    cli.main(["journal", "--journal", journal])
+    assert "approved by rule:r-" in capsys.readouterr().out
+
+
+def test_risk_shows_hard_limits_and_holidays(capsys):
+    assert cli.main(["risk"]) == 0
+    out = capsys.readouterr().out
+    assert "hard limits" in out and "max_position_pct <= 100" in out
+    assert "next market holidays" in out

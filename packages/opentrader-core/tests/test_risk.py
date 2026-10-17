@@ -184,3 +184,23 @@ def test_nan_quote_counts_as_no_quote():
 def test_limits_reject_bad_numbers(settings, message):
     with pytest.raises(ValueError, match=message):
         RiskLimits.from_mapping(settings)
+
+
+def test_hard_limits_cap_what_settings_can_loosen():
+    with pytest.raises(ValueError, match="max_position_pct can be at most 100"):
+        RiskLimits.from_mapping({"max_position_pct": 150})
+    with pytest.raises(ValueError, match="hard limit"):
+        RiskLimits(price_band_pct=D(21))
+    assert RiskLimits.from_mapping({"max_daily_loss_pct": 50}).max_daily_loss_pct == 50
+
+
+def test_market_closed_dates_parse_from_toml(tmp_path):
+    path = tmp_path / "risk.toml"
+    path.write_text('market_hours_only = true\nmarket_closed_dates = [2026-10-15, "2026-12-31"]\n')
+    limits = RiskLimits.load(path)
+    assert {d.isoformat() for d in limits.market_closed_dates} == {"2026-10-15", "2026-12-31"}
+    assert "market_hours" in failures(ctx(), limits)
+    assert limits.describe()["market_closed_dates"] == "2026-10-15, 2026-12-31"
+    assert RiskLimits().describe()["blocked_symbols"] == "none"
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        RiskLimits.from_mapping({"market_closed_dates": ["soon"]})
