@@ -120,3 +120,17 @@ def test_nan_history_rows_are_skipped():
     start, end = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 15, tzinfo=UTC)
     bars = data.bars(AAPL, Timeframe.D1, start, end)
     assert [b.close for b in bars] == [Decimal("232.75")] and bars[0].volume == 0
+
+
+def test_quote_time_is_the_last_trade_not_now():
+    data, tickers = make()
+    quote = data.quote(AAPL)
+    assert quote.ts == datetime(2026, 10, 14, tzinfo=UTC)
+    assert tickers["AAPL"].calls[-1] == {"period": "5d", "interval": "1m"}
+
+    class NoTrades(FakeTicker):
+        def history(self, **kwargs):
+            return pd.DataFrame({"Close": []})
+
+    with pytest.raises(LookupError, match="no recent trades"):
+        YFinanceMarketData(NoTrades).quote(AAPL)

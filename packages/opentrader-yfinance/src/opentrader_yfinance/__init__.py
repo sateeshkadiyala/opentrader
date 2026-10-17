@@ -47,7 +47,19 @@ class YFinanceMarketData:
         last = info.last_price
         if not _finite(last) or float(last) <= 0:
             raise LookupError(f"no price for {instrument.symbol} from Yahoo Finance")
-        return Quote(instrument, bid=None, ask=None, last=_dec(last), ts=datetime.now(UTC))
+        return Quote(
+            instrument, bid=None, ask=None, last=_dec(last), ts=self._last_trade_time(instrument)
+        )
+
+    def _last_trade_time(self, instrument: Instrument) -> datetime:
+        """When the latest price was set, from the newest one-minute bar. Yahoo's quotes can
+        be delayed, so stamping them with the current time would hide how old they are."""
+        frame = self._ticker(instrument.symbol).history(period="5d", interval="1m")
+        for ts, row in reversed(list(frame.iterrows())):
+            if _finite(row["Close"]):
+                stamp = ts.to_pydatetime()
+                return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+        raise LookupError(f"no recent trades for {instrument.symbol} from Yahoo Finance")
 
     def bars(
         self, instrument: Instrument, timeframe: Timeframe, start: datetime, end: datetime
