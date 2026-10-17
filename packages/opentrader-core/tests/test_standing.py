@@ -103,3 +103,35 @@ def test_rules_round_trip_through_the_payload():
     )
     assert StandingRule.from_payload(rule.to_payload()) == rule
     assert "sells only" in rule.describe() and "at most 2 a day" in rule.describe()
+
+
+def test_a_rule_can_be_limited_to_one_playbook():
+    rules, _ = store()
+    rule = rules.add(D(500), playbook="swing")
+    assert "from the swing playbook" in rule.describe()
+    assert StandingRule.from_payload(rule.to_payload()).playbook == "swing"
+    assert (
+        rules.match(
+            mode="paper",
+            account_ref="a",
+            symbol="X",
+            side=Side.BUY,
+            notional=D(1),
+            day_start=DAY,
+            playbook="swing",
+        )
+        == rule
+    )
+    for other in (None, "scalp"):
+        assert (
+            rules.match(
+                mode="paper",
+                account_ref="a",
+                symbol="X",
+                side=Side.BUY,
+                notional=D(1),
+                day_start=DAY,
+                playbook=other,
+            )
+            is None
+        )

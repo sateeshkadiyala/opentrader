@@ -291,3 +291,67 @@ def test_risk_shows_hard_limits_and_holidays(capsys):
     out = capsys.readouterr().out
     assert "hard limits" in out and "max_position_pct <= 100" in out
     assert "next market holidays" in out
+
+
+# -- playbooks and skills --------------------------------------------------------------------
+
+
+def test_playbooks_and_skills_commands(capsys):
+    assert cli.main(["playbooks"]) == 0
+    out = capsys.readouterr().out
+    assert "swing" in out and "max_position_pct = 15" in out
+    assert cli.main(["skills"]) == 0
+    out = capsys.readouterr().out
+    assert "position-sizing" in out and "trade-plan" in out
+
+
+def test_chat_with_a_playbook(monkeypatch, capsys, tmp_path, isolated_home):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    folder = isolated_home / "playbooks" / "tiny"
+    folder.mkdir(parents=True)
+    (folder / "PLAYBOOK.md").write_text(
+        "---\ndescription: tiny desk\nmodel: fake:desk-model\nskills: [trade-plan]\n"
+        "tools: [get_quote, propose_order, made_up]\nrisk:\n  max_order_notional: 30\n---\n"
+        "Only tiny trades.\n"
+    )
+    seen = {}
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4}
+    turns = [
+        AssistantTurn(None, (ToolCall("c0", "load_skill", {"name": "trade-plan"}, ""),)),
+        AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)),
+        AssistantTurn("Too big for this desk."),
+    ]
+
+    class Gateway:
+        def complete(self, model, messages, tools):
+            seen.setdefault("model", model)
+            seen.setdefault("system", messages[0]["content"])
+            seen.setdefault("tools", sorted(t["function"]["name"] for t in tools))
+            seen["last"] = messages[-1]
+            return turns.pop(0)
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    inputs = iter(["buy 4 abc", "exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    (tmp_path / "ABC.csv").write_text(CSV)
+    argv = ["chat", "--playbook", "tiny", "--data", "csv", "--data-dir", str(tmp_path)]
+    assert cli.main([*argv, "--paper-state", "", "--journal", ""]) == 0
+    captured = capsys.readouterr()
+    assert seen["model"] == "fake:desk-model" and "tiny playbook" in captured.out
+    assert "Only tiny trades." in seen["system"] and "- trade-plan:" in seen["system"]
+    assert "position-sizing" not in seen["system"]
+    assert seen["tools"] == ["get_quote", "load_skill", "propose_order", "read_skill_file"]
+    assert "made_up" in captured.err
+    assert "order_notional" in seen["last"]["content"]  # $42 is over the playbook's $30 cap
+
+
+def test_chat_with_an_unknown_playbook_stops(capsys):
+    assert cli.main(["chat", "--playbook", "nope", "--model", "m"]) == 2
+    assert "unknown playbook 'nope'" in capsys.readouterr().err
+
+
+def test_risk_with_a_playbook(capsys):
+    assert cli.main(["risk", "--playbook", "swing"]) == 0
+    out = capsys.readouterr().out
+    assert "tightened by the swing playbook" in out and "max_position_pct = 15" in out

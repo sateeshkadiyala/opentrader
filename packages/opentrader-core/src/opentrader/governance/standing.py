@@ -35,6 +35,7 @@ class StandingRule:
     symbols: frozenset[str] = frozenset()  # empty covers any symbol
     sides: frozenset[Side] = frozenset({Side.BUY, Side.SELL})
     account_ref: str | None = None  # None covers every paper account
+    playbook: str | None = None  # None covers sessions with any playbook or none
     max_per_day: int | None = None
     expires_at: datetime | None = None
     note: str = ""
@@ -47,6 +48,8 @@ class StandingRule:
             parts.append(f"{next(iter(self.sides)).value}s only")
         if self.account_ref:
             parts.append(f"on {self.account_ref}")
+        if self.playbook:
+            parts.append(f"from the {self.playbook} playbook")
         if self.max_per_day is not None:
             parts.append(f"at most {self.max_per_day} a day")
         if self.expires_at is not None:
@@ -62,6 +65,7 @@ class StandingRule:
             "symbols": sorted(self.symbols),
             "sides": sorted(s.value for s in self.sides),
             "account_ref": self.account_ref,
+            "playbook": self.playbook,
             "max_per_day": self.max_per_day,
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "note": self.note,
@@ -78,6 +82,7 @@ class StandingRule:
             symbols=frozenset(data.get("symbols", ())),
             sides=frozenset(Side(s) for s in data.get("sides", ("buy", "sell"))),
             account_ref=data.get("account_ref"),
+            playbook=data.get("playbook"),
             max_per_day=data.get("max_per_day"),
             expires_at=datetime.fromisoformat(expires) if expires else None,
             note=data.get("note", ""),
@@ -109,6 +114,7 @@ class StandingRules:
         symbols: Iterable[str] = (),
         sides: Iterable[Side] = (Side.BUY, Side.SELL),
         account_ref: str | None = None,
+        playbook: str | None = None,
         max_per_day: int | None = None,
         expires_at: datetime | None = None,
         note: str = "",
@@ -137,6 +143,7 @@ class StandingRules:
             symbols=frozenset(s.strip().upper() for s in symbols if s.strip()),
             sides=side_set,
             account_ref=account_ref,
+            playbook=playbook,
             max_per_day=max_per_day,
             expires_at=expires_at,
             note=note,
@@ -194,6 +201,7 @@ class StandingRules:
         side: Side,
         notional: Decimal | None,
         day_start: datetime,
+        playbook: str | None = None,
     ) -> StandingRule | None:
         """The first active rule that covers this order, or None to ask the user."""
         if mode != "paper" or notional is None:  # hard limit: paper accounts only
@@ -206,6 +214,8 @@ class StandingRules:
             if side not in rule.sides:
                 continue
             if rule.account_ref is not None and rule.account_ref != account_ref:
+                continue
+            if rule.playbook is not None and rule.playbook != playbook:
                 continue
             if rule.max_per_day is not None:
                 if self.uses_since(rule.rule_id, day_start) >= rule.max_per_day:
