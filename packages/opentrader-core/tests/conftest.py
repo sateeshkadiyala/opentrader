@@ -11,3 +11,13 @@ def isolated_home(tmp_path, monkeypatch):
     for var in ("OPENTRADER_RISK", "OPENTRADER_JOURNAL", "OPENTRADER_PAPER_STATE"):
         monkeypatch.delenv(var, raising=False)
     return home
+
+
+@pytest.fixture
+def old_quotes_ok(tmp_path, monkeypatch):
+    """CSV prices are dated by their last bar, so during market hours the quote-age check
+    would refuse them. Chat tests that trade off CSV data turn the check off."""
+    risk = tmp_path / "old-quotes-ok.toml"
+    risk.write_text("check_quote_age = false\n")
+    monkeypatch.setenv("OPENTRADER_RISK", str(risk))
+    return risk

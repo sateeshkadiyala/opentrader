@@ -56,7 +56,7 @@ def failures(context, limits=None, **overrides):
 def test_ordinary_order_passes_every_check():
     report = RiskEngine(RiskLimits()).check(ctx())
     assert report.passed
-    assert len(report.checks) == 12 and len(report.passed_names) == 12
+    assert len(report.checks) == 13 and len(report.passed_names) == 13
 
 
 def test_kill_switch_from_config_or_halt_file():
@@ -204,6 +204,28 @@ def test_market_closed_dates_parse_from_toml(tmp_path):
     assert RiskLimits().describe()["blocked_symbols"] == "none"
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         RiskLimits.from_mapping({"market_closed_dates": ["soon"]})
+
+
+def test_old_quotes_block_while_the_market_is_open():
+    old = Quote(AAPL, D(100), D(100), D(100), datetime(2026, 10, 15, 15, 30, tzinfo=UTC))
+    assert "30 minutes old" in failures(ctx(quote=old))["quote_age"]
+    assert "quote_age" not in failures(ctx(quote=old), max_quote_age_minutes=45)
+    assert "quote_age" not in failures(ctx(quote=old), check_quote_age=False)
+    saturday = datetime(2026, 10, 17, 16, 0, tzinfo=UTC)
+    report = RiskEngine(RiskLimits()).check(ctx(quote=old, now=saturday))
+    assert next(c for c in report.checks if c.name == "quote_age").detail.startswith(
+        "market closed"
+    )
+
+
+def test_quote_age_tightens_and_has_a_hard_cap():
+    with pytest.raises(ValueError, match="hard limit"):
+        RiskLimits(max_quote_age_minutes=600)
+    loose = RiskLimits(check_quote_age=False, max_quote_age_minutes=60)
+    tight = loose.tightened({"check_quote_age": True, "max_quote_age_minutes": 5})
+    assert tight.check_quote_age and tight.max_quote_age_minutes == 5
+    assert not loose.tightened({"check_quote_age": False}).check_quote_age
+    assert RiskLimits().tightened({"check_quote_age": False}).check_quote_age
 
 
 def test_a_single_symbol_string_is_refused_not_split_into_letters():

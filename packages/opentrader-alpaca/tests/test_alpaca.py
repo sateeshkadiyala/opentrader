@@ -200,6 +200,7 @@ def test_chat_trades_on_alpaca_paper_end_to_end(monkeypatch, capsys, tmp_path):
     from opentrader.models import AssistantTurn, ToolCall
 
     fake = FakeAlpaca(AAPL=100)
+    fake.now = datetime.now(UTC)  # the chat runs on the real clock, so the quote must be fresh
     original = opentrader_alpaca.AlpacaConnector.__init__
     monkeypatch.setattr(
         opentrader_alpaca.AlpacaConnector,

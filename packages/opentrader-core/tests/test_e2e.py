@@ -95,7 +95,7 @@ def model(monkeypatch):
 
 
 @pytest.fixture
-def workspace(tmp_path):
+def workspace(tmp_path, old_quotes_ok):
     data = tmp_path / "data"
     data.mkdir()
     (data / "AAPL.csv").write_text(CSV)

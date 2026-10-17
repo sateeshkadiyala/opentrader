@@ -15,6 +15,11 @@ export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY with --model openai:<mod
 uv run opentrader chat              # default model: anthropic:claude-sonnet-5-5
 ```
 
+Before trading, `uv run opentrader doctor` checks each piece with one real call: the risk
+file, the keychain, the journal, the broker account, a quote (and how old it is) and the
+model, including whether it calls tools. It exits 1 if anything fails. Add `--skip-model` to
+save the model call, or the same `--model`, `--broker` and `--data` you give `chat`.
+
 To run a local model with [Ollama](https://ollama.com) instead, with no API key, pick one that
 supports tool calling:
 
@@ -31,7 +36,7 @@ proposal runs the risk checks first, and if they pass you get a ticket to approv
   Order ticket t-2c0d420a2f (paper account paper:main)
     BUY 40 AAPL market, about $9,260.00 at 231.5
     Why: Holding above 230 support
-    Risk checks: all 12 passed
+    Risk checks: all 13 passed
   Place this order? [y/N]
 ```
 
@@ -48,8 +53,13 @@ blocked proposal goes back to the agent with the reason, so it can adjust or sto
 | `--paper-state` | `~/.opentrader/paper.json` | Where the paper account is kept; `""` keeps it in memory |
 | `--risk` / `OPENTRADER_RISK` | `~/.opentrader/risk.toml` | Risk limits; defaults apply when the file is missing |
 | `--journal` / `OPENTRADER_JOURNAL` | `~/.opentrader/journal.db` | The SQLite journal; `""` keeps it in memory |
+| `--token-budget` / `OPENTRADER_TOKEN_BUDGET` | 2,000,000 | Ends the chat once the model has used this many tokens; `0` for no limit |
 
 `OPENTRADER_HOME` moves the whole `~/.opentrader` folder.
+
+Long chats stay in bounds: once the conversation passes about 50,000 tokens, the oldest
+exchanges are dropped (the journal keeps everything). Providers that do not report token use,
+such as some local models, are not counted against the budget.
 
 ## Alpaca paper trading
 
@@ -83,9 +93,9 @@ different paper accounts.
 
 Every proposal runs all of these checks: kill switch, account mode (paper unless live is
 enabled), instrument allow and block lists, market hours, a quote and a limit-price band,
-per-order size, buying power, position size as a share of equity, number of open positions,
-orders per day, daily loss, and duplicate orders. The model has no way to change them. Edit
-`~/.opentrader/risk.toml` to set your own; anything left out keeps its default:
+quote age, per-order size, buying power, position size as a share of equity, number of open
+positions, orders per day, daily loss, and duplicate orders. The model has no way to change
+them. Edit `~/.opentrader/risk.toml` to set your own; anything left out keeps its default:
 
 ```toml
 max_order_notional = 10000      # dollars per order
@@ -94,15 +104,21 @@ max_open_positions = 10
 max_orders_per_day = 20
 max_daily_loss_pct = 3          # of start-of-day equity; blocks new buys, sells still allowed
 price_band_pct = 5              # how far a limit price may sit from the latest quote
+check_quote_age = true          # while the market is open, refuse quotes older than the next line
+max_quote_age_minutes = 15
 market_hours_only = false       # NYSE regular session, with its holidays and 1 p.m. early closes
 market_closed_dates = []        # one-off closures the calendar can't predict, like 2027-01-09
 symbols = []                    # allow list; empty allows any symbol
 blocked_symbols = []
 ```
 
+The quote-age check only applies during the regular session, since quotes are old by nature
+when the market is closed. Yahoo Finance quotes can lag, so if orders get blocked for old
+quotes, use Alpaca's data (`--data alpaca`) rather than turning the check off.
+
 Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,
 `max_position_pct` 100, `max_open_positions` 100, `max_orders_per_day` 500,
-`max_daily_loss_pct` 50 and `price_band_pct` 20. `opentrader risk` shows the limits in force,
+`max_daily_loss_pct` 50, `price_band_pct` 20 and `max_quote_age_minutes` 240. `opentrader risk` shows the limits in force,
 the hard caps and the next market holidays.
 
 ## Standing approval rules
@@ -173,6 +189,7 @@ A standing rule can be limited to one playbook with `opentrader rules add --play
 
 | Command | What it does |
 | --- | --- |
+| `opentrader doctor` | Checks the model, broker, data, keychain, journal and risk file with real calls |
 | `opentrader halt` | Kill switch: blocks every new order until you resume |
 | `opentrader resume` | Lifts the kill switch |
 | `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |

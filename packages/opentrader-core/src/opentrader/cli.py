@@ -31,7 +31,7 @@ from .connectors import (
 )
 from .connectors.credentials import env_names
 from .connectors.tools import broker_tools, market_data_tools
-from .core.models import Side
+from .core.models import Instrument, Side
 from .core.ports import BrokerPort, MarketDataPort, Port
 from .governance import (
     GATE_APPROVED,
@@ -51,13 +51,14 @@ from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
 from .runtime.engine import (
     DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_TOKEN_BUDGET,
     Engine,
     EventHandler,
     Session,
     TierPolicy,
     ToolRun,
 )
-from .tools import BUILTIN_TOOLS, ToolRegistry, ToolSpec
+from .tools import BUILTIN_TOOLS, Tier, ToolRegistry, ToolSpec, tool
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_DATA = "yfinance"
@@ -200,6 +201,8 @@ def render(kind: str, data: Any) -> None:
             print(f"  · ticket {res.get('ticket_id')} {res.get('message')}", file=sys.stderr)
     elif kind == "thinking":
         print(data, file=sys.stderr)
+    elif kind == "trimmed":
+        print(f"  · dropped the {data} oldest messages to keep the chat short", file=sys.stderr)
 
 
 def journaling(journal: Journal, model: str, then: EventHandler) -> EventHandler:
@@ -250,6 +253,7 @@ def chat(
     journal_path: str | None = None,
     broker_ref: str = DEFAULT_BROKER,
     playbook_name: str | None = None,
+    token_budget: int = DEFAULT_TOKEN_BUDGET,
 ) -> int:
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
@@ -316,6 +320,7 @@ def chat(
         AisuiteGateway(),
         registry,
         TierPolicy(approver=ask_approval, gate_approved=GATE_APPROVED),
+        token_budget=token_budget,
         on_event=journaling(journal, model, render),
     )
     session = Session(
@@ -353,6 +358,18 @@ def chat(
             for order in gate.sync():
                 print(f"  · order {order.order_id} is now {order.status.value}", file=sys.stderr)
         print(f"\nopentrader> {result.text}")
+        if result.stop_reason == "token_budget":
+            return 0
+
+
+def _whole_number(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be zero or more")
+    return value
 
 
 def _find_connector(connectors: ConnectorRegistry, ref: str) -> tuple[ConnectorRef, Any] | None:
@@ -515,6 +532,152 @@ def check_connectors(refs: list[str]) -> int:
     connectors = connector_registry()
     results = [check_connector(connectors, ref) for ref in refs]
     return 0 if all(results) else 1
+
+
+PROVIDER_KEYS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+
+
+class Checkup:
+    """Collects doctor results: ok, warn (works, but worth knowing) or fail."""
+
+    def __init__(self) -> None:
+        self.failed = 0
+
+    def ok(self, what: str) -> None:
+        print(f"  ok    {what}")
+
+    def warn(self, what: str) -> None:
+        print(f"  warn  {what}")
+
+    def fail(self, what: str) -> None:
+        self.failed += 1
+        print(f"  FAIL  {what}")
+
+
+def _doctor_model(model: str, check: Checkup, gateway: Any = None) -> None:
+    """One real model call with one tool: proves the key works and that the model calls
+    tools, which it must do to propose an order."""
+
+    @tool(Tier.READ)
+    def ping(reply: str) -> str:
+        """Answer a health check.
+
+        Args:
+            reply: Any short word.
+        """
+        return reply
+
+    tools = ToolRegistry()
+    tools.register(ping)
+    messages = [
+        {"role": "system", "content": "You are being health-checked. Use the tool you are given."},
+        {"role": "user", "content": "Call the ping tool with reply set to ok."},
+    ]
+    try:
+        turn = (gateway or AisuiteGateway()).complete(
+            model=model, messages=messages, tools=tools.schemas()
+        )
+    except Exception as exc:
+        check.fail(f"model {model}: {type(exc).__name__}: {exc}")
+        key = PROVIDER_KEYS.get(model.split(":", 1)[0])
+        if key and not os.environ.get(key):
+            print(f"        {key} is not set")
+        return
+    used = f" ({turn.usage.input_tokens + turn.usage.output_tokens} tokens)" if turn.usage else ""
+    if any(c.name == "ping" for c in turn.tool_calls):
+        check.ok(f"model {model} answered and called a tool{used}")
+    else:
+        check.warn(
+            f"model {model} answered without calling the tool{used}; it may describe trades "
+            "instead of proposing them, so try a larger model"
+        )
+
+
+def doctor(
+    model: str | None,
+    data_ref: str | None,
+    data_dir: str | None,
+    broker_ref: str,
+    risk_config: str | None,
+    journal_path: str | None,
+    symbol: str = "SPY",
+    skip_model: bool = False,
+    paper_state: str | None = None,
+) -> int:
+    """Check every piece a chat needs, with real calls, before money depends on it."""
+    check = Checkup()
+    print("opentrader doctor")
+    limits = RiskLimits()
+    try:
+        limits = RiskLimits.load(Path(risk_config) if risk_config else None)
+        exists = risk_config and Path(risk_config).exists()
+        check.ok(f"risk limits from {risk_config if exists else 'defaults (no risk file)'}")
+    except (ValueError, OSError) as exc:
+        check.fail(f"risk settings in {risk_config}: {exc}")
+    if halt_path().exists():
+        check.warn("trading is halted; run `opentrader resume` to allow orders")
+    try:
+        require_keychain()
+        check.ok("OS keychain available for saved keys")
+    except KeychainUnavailableError as exc:
+        check.warn(f"{exc}; connector keys must come from environment variables")
+    try:
+        if journal_path:
+            Journal(journal_path)
+        check.ok(f"journal at {journal_path or 'memory (not kept)'}")
+    except Exception as exc:
+        check.fail(f"journal at {journal_path}: {type(exc).__name__}: {exc}")
+
+    print(f"broker {broker_ref}")
+    if not check_connector(connector_registry(), broker_ref):
+        check.fail(f"broker {broker_ref} did not pass its check")
+    data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
+    if broker is not None:
+        try:
+            account = broker.account()
+            check.ok(
+                f"account {account.account_ref}: equity {_money(account.equity)}, "
+                f"buying power {_money(account.buying_power)}"
+            )
+        except Exception as exc:
+            check.fail(f"broker account: {type(exc).__name__}: {exc}")
+    else:
+        check.fail("no broker; chat would run with trading off")
+    if data is not None:
+        try:
+            quote = data.quote(Instrument(symbol.upper()))
+            price = quote.last or quote.ask or quote.bid
+            ts = quote.ts if quote.ts.tzinfo else quote.ts.replace(tzinfo=UTC)
+            age = (datetime.now(UTC) - ts).total_seconds() / 60
+            text = f"quote {symbol.upper()} {price}, {age:,.0f} minutes old"
+            session = MarketCalendar(limits.market_closed_dates).session(datetime.now(UTC))
+            if session.open and limits.check_quote_age and age > limits.max_quote_age_minutes:
+                check.warn(
+                    f"{text}; orders will be blocked while quotes are over "
+                    f"{limits.max_quote_age_minutes} minutes old"
+                )
+            else:
+                check.ok(text + ("" if session.open else f" (market closed: {session.reason})"))
+        except Exception as exc:
+            check.fail(f"quote for {symbol.upper()}: {type(exc).__name__}: {exc}")
+    else:
+        check.fail("no market data; quotes and trading would be off")
+
+    model = model or os.environ.get("OPENTRADER_MODEL") or DEFAULT_MODEL
+    if skip_model:
+        print(f"model {model}: skipped")
+    else:
+        print(f"model {model}")
+        _doctor_model(model, check)
+    if check.failed:
+        print(f"{check.failed} problem{'s' if check.failed > 1 else ''} found")
+        return 1
+    print("all good")
+    return 0
+
+
+def _money(value: Decimal) -> str:
+    return f"${value:,.2f}"
 
 
 def halt() -> int:
@@ -776,6 +939,13 @@ def main(argv: list[str] | None = None) -> int:
         "--risk", default=risk_default, help="risk limits TOML (env OPENTRADER_RISK)"
     )
     chat_cmd.add_argument(
+        "--token-budget",
+        type=_whole_number,
+        default=os.environ.get("OPENTRADER_TOKEN_BUDGET") or DEFAULT_TOKEN_BUDGET,
+        help="stop the chat after the model has used this many tokens; 0 for no limit "
+        f"(env OPENTRADER_TOKEN_BUDGET, default {DEFAULT_TOKEN_BUDGET:,})",
+    )
+    chat_cmd.add_argument(
         "--journal",
         default=journal_default,
         help="SQLite journal file; empty string for in-memory (env OPENTRADER_JOURNAL)",
@@ -821,6 +991,25 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("playbooks", help="list installed playbooks (desk personas)")
     sub.add_parser("skills", help="list installed skills")
 
+    doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
+    doctor_cmd.add_argument(
+        "--model", help=f"model to test (default: env OPENTRADER_MODEL, else {DEFAULT_MODEL})"
+    )
+    doctor_cmd.add_argument(
+        "--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER
+    )
+    doctor_cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
+    doctor_cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
+    doctor_cmd.add_argument("--symbol", default="SPY", help="symbol to fetch a quote for")
+    doctor_cmd.add_argument("--risk", default=risk_default)
+    doctor_cmd.add_argument("--journal", default=journal_default)
+    doctor_cmd.add_argument(
+        "--paper-state",
+        default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
+    )
+    doctor_cmd.add_argument(
+        "--skip-model", action="store_true", help="skip the model call (it costs a few tokens)"
+    )
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
@@ -838,7 +1027,15 @@ def main(argv: list[str] | None = None) -> int:
         journal = str(Path(args.journal).expanduser()) if args.journal else None
         risk = str(Path(args.risk).expanduser()) if args.risk else None
         return chat(
-            args.model, args.data, args.data_dir, paper, risk, journal, args.broker, args.playbook
+            args.model,
+            args.data,
+            args.data_dir,
+            paper,
+            risk,
+            journal,
+            args.broker,
+            args.playbook,
+            args.token_budget,
         )
     if args.command == "connect":
         return connect(args.ref, check=not args.no_check)
@@ -857,6 +1054,18 @@ def main(argv: list[str] | None = None) -> int:
         return list_playbooks()
     if args.command == "skills":
         return list_skills()
+    if args.command == "doctor":
+        return doctor(
+            args.model,
+            args.data,
+            args.data_dir,
+            args.broker,
+            str(Path(args.risk).expanduser()) if args.risk else None,
+            str(Path(args.journal).expanduser()) if args.journal else None,
+            args.symbol,
+            args.skip_model,
+            str(Path(args.paper_state).expanduser()) if args.paper_state else None,
+        )
     if args.command == "halt":
         return halt()
     if args.command == "resume":

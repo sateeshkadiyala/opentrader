@@ -3,6 +3,10 @@
 Each step: send the conversation and tool schemas to the model, then run every tool call it
 asks for through the policy before executing it. The loop ends when the model answers
 without tool calls or the step budget runs out. Providers never run tools themselves.
+
+Long chats are kept in bounds two ways: the oldest whole exchanges are dropped once the
+history passes `max_history_chars`, and a session stops calling the model once it has used
+`token_budget` tokens.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ say so when the user asks what to buy or sell."""
 
 
 EMPTY_ANSWER = "(no answer)"
+DEFAULT_MAX_HISTORY_CHARS = 200_000  # roughly 50,000 tokens of conversation
+DEFAULT_TOKEN_BUDGET = 2_000_000
 
 
 @dataclass(frozen=True)
@@ -74,6 +80,7 @@ class Session:
     model: str
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     messages: list[dict[str, Any]] = field(default_factory=list)
+    tokens_used: int = 0
 
     def __post_init__(self) -> None:
         if not self.messages:
@@ -93,7 +100,7 @@ class TurnResult:
     text: str
     tool_runs: tuple[ToolRun, ...]
     steps: int
-    stop_reason: Literal["answered", "step_limit"]
+    stop_reason: Literal["answered", "step_limit", "token_budget"]
 
 
 EventHandler = Callable[[str, Any], None]
@@ -107,21 +114,47 @@ class Engine:
         policy: Policy | None = None,
         *,
         max_steps: int = 8,
+        max_history_chars: int = DEFAULT_MAX_HISTORY_CHARS,
+        token_budget: int = DEFAULT_TOKEN_BUDGET,  # 0 means no budget
         on_event: EventHandler | None = None,
     ) -> None:
         self.gateway = gateway
         self.tools = tools
         self.policy = policy or TierPolicy()
         self.max_steps = max_steps
+        self.max_history_chars = max_history_chars
+        self.token_budget = token_budget
         self._emit = on_event or (lambda kind, data: None)
 
+    def over_budget(self, session: Session) -> bool:
+        return bool(self.token_budget) and session.tokens_used >= self.token_budget
+
+    def _budget_stop(self, session: Session, runs: list[ToolRun], step: int) -> TurnResult:
+        text = (
+            f"This chat has used {session.tokens_used:,} tokens; its budget is "
+            f"{self.token_budget:,}. Start a new chat, or raise --token-budget."
+        )
+        self._emit("answer", text)
+        return TurnResult(text, tuple(runs), step, "token_budget")
+
     def run(self, session: Session, user_text: str) -> TurnResult:
+        if self.over_budget(session):  # leave the history as it was; nothing was asked
+            return self._budget_stop(session, [], 0)
         session.messages.append({"role": "user", "content": user_text})
         runs: list[ToolRun] = []
         for step in range(1, self.max_steps + 1):
+            if self.over_budget(session):
+                result = self._budget_stop(session, runs, step - 1)
+                session.messages.append({"role": "assistant", "content": result.text})
+                return result
+            dropped = trim_history(session.messages, self.max_history_chars)
+            if dropped:
+                self._emit("trimmed", dropped)
             turn = self.gateway.complete(
                 model=session.model, messages=session.messages, tools=self.tools.schemas() or None
             )
+            if turn.usage:
+                session.tokens_used += turn.usage.input_tokens + turn.usage.output_tokens
             self._emit("model_turn", turn)
             if not turn.tool_calls:
                 text = turn.text or ""
@@ -173,6 +206,33 @@ class Engine:
                     run = ToolRun(call, decision, False, f"{type(exc).__name__}: {exc}")
         self._emit("tool_end", run)
         return run
+
+
+def trim_history(messages: list[dict[str, Any]], max_chars: int) -> int:
+    """Drop the oldest exchanges until the history fits in `max_chars`; return how many
+    messages went. The system prompt and the latest user message always stay, and an
+    exchange goes whole (from one user message to the next), so no tool result is left
+    without the call that asked for it."""
+    if max_chars <= 0:
+        return 0
+    starts = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    first = 1 if messages and messages[0].get("role") == "system" else 0
+    dropped = 0
+    while len(starts) > 1 and _chars(messages) > max_chars:
+        cut = starts[1] - first
+        del messages[first : first + cut]
+        dropped += cut
+        starts = [s - cut for s in starts[1:]]
+    return dropped
+
+
+def _chars(messages: list[dict[str, Any]]) -> int:
+    total = 0
+    for m in messages:
+        total += len(str(m.get("content") or ""))
+        for call in m.get("tool_calls") or ():
+            total += len(call["function"]["arguments"])
+    return total
 
 
 def _assistant_message(turn: AssistantTurn) -> dict[str, Any]:

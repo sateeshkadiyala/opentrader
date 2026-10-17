@@ -31,6 +31,7 @@ def test_unknown_data_connector_degrades_gracefully(capsys):
     assert "no market data" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("old_quotes_ok")
 def test_chat_exits_cleanly(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(cli, "AisuiteGateway", lambda: object())
     inputs = iter(["", "exit"])
@@ -80,6 +81,7 @@ def test_ticket_text():
     assert "Why: breakout" in text and "all 2 passed" in text
 
 
+@pytest.mark.usefixtures("old_quotes_ok")
 def test_chat_places_an_approved_order_and_journals_it(monkeypatch, capsys, tmp_path):
     from opentrader.models import AssistantTurn, ToolCall
 
@@ -258,6 +260,7 @@ def test_rules_refuse_bad_values_and_need_the_journal(capsys, tmp_path):
     assert "journal" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("old_quotes_ok")
 def test_chat_places_a_rule_covered_order_without_asking(monkeypatch, capsys, tmp_path):
     from opentrader.models import AssistantTurn, ToolCall
 
@@ -305,6 +308,7 @@ def test_playbooks_and_skills_commands(capsys):
     assert "position-sizing" in out and "trade-plan" in out
 
 
+@pytest.mark.usefixtures("old_quotes_ok")
 def test_chat_with_a_playbook(monkeypatch, capsys, tmp_path, isolated_home):
     from opentrader.models import AssistantTurn, ToolCall
 
@@ -355,6 +359,76 @@ def test_risk_with_a_playbook(capsys):
     assert cli.main(["risk", "--playbook", "swing"]) == 0
     out = capsys.readouterr().out
     assert "tightened by the swing playbook" in out and "max_position_pct = 15" in out
+
+
+def _doctor_argv(tmp_path, *extra):
+    (tmp_path / "AAPL.csv").write_text(CSV)
+    return ["doctor", "--data", "csv", "--data-dir", str(tmp_path), "--symbol", "AAPL", *extra]
+
+
+def test_doctor_checks_everything_but_the_model(capsys, tmp_path):
+    assert cli.main(_doctor_argv(tmp_path, "--skip-model")) == 0
+    out = capsys.readouterr().out
+    assert "ok    risk limits from defaults" in out
+    assert "ok    account paper:main: equity $100,000.00" in out
+    assert "quote AAPL 10.5" in out and "model anthropic:claude-sonnet-5-5: skipped" in out
+    assert out.rstrip().endswith("all good")
+
+
+def test_doctor_model_call(monkeypatch, capsys, tmp_path):
+    from opentrader.models import AssistantTurn, ToolCall, Usage
+
+    answers = {
+        "tools": AssistantTurn(None, (ToolCall("c1", "ping", {"reply": "ok"}),), usage=Usage(9, 3)),
+        "talks": AssistantTurn("ok!"),
+    }
+
+    class Gateway:
+        def complete(self, *, model, messages, tools=None, **settings):
+            assert [t["function"]["name"] for t in tools] == ["ping"]
+            if model == "x:broken":
+                raise RuntimeError("bad key")
+            return answers[model.split(":")[1]]
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    assert cli.main(_doctor_argv(tmp_path, "--model", "x:tools")) == 0
+    assert "ok    model x:tools answered and called a tool (12 tokens)" in capsys.readouterr().out
+    assert cli.main(_doctor_argv(tmp_path, "--model", "x:talks")) == 0
+    assert "warn  model x:talks answered without calling the tool" in capsys.readouterr().out
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setitem(cli.PROVIDER_KEYS, "x", "ANTHROPIC_API_KEY")
+    assert cli.main(_doctor_argv(tmp_path, "--model", "x:broken")) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  model x:broken: RuntimeError: bad key" in out
+    assert "ANTHROPIC_API_KEY is not set" in out and "1 problem found" in out
+
+
+def test_doctor_reports_bad_settings_and_missing_data(capsys, tmp_path):
+    bad = tmp_path / "risk.toml"
+    bad.write_text("nope = 1\n")
+    argv = _doctor_argv(tmp_path, "--skip-model", "--risk", str(bad), "--symbol", "ZZZZ")
+    assert cli.main(argv) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  risk settings" in out and "FAIL  quote for ZZZZ" in out
+    assert "2 problems found" in out
+
+
+def test_chat_ends_when_the_token_budget_is_spent(monkeypatch, capsys, tmp_path):
+    from opentrader.models import AssistantTurn, Usage
+
+    class Gateway:
+        def complete(self, **kwargs):
+            return AssistantTurn("hi", usage=Usage(400, 200))
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    inputs = iter(["one", "two", "never asked"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    (tmp_path / "ABC.csv").write_text(CSV)
+    argv = ["chat", "--model", "m", "--data", "csv", "--data-dir", str(tmp_path)]
+    assert cli.main([*argv, "--paper-state", "", "--token-budget", "500"]) == 0
+    assert "used 600 tokens; its budget is 500" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        cli.main([*argv, "--token-budget", "-1"])
 
 
 @pytest.mark.parametrize("days", ["nan", "inf", "1e12", "-1"])

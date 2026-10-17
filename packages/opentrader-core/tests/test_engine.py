@@ -196,3 +196,57 @@ def test_non_finite_tool_results_never_reach_the_provider():
     assert tool_messages(session) == [
         {"ok": False, "result": "the tool returned a non-finite number"}
     ]
+
+
+def test_long_history_drops_the_oldest_whole_exchanges():
+    from opentrader.runtime.engine import trim_history
+
+    args = dict(account_equity=10000, risk_percent=1, entry=100, stop=95)
+    turns = []
+    for n in range(4):
+        turns += [AssistantTurn(None, (call("position_size", **args),)), AssistantTurn(f"a{n}")]
+    gw = ScriptedGateway(turns)
+    events = []
+    engine = Engine(gw, registry(), max_history_chars=600, on_event=lambda k, d: events.append(k))
+    session = Session(model="m", system_prompt="sys")
+    for n in range(4):
+        engine.run(session, f"question {n} " + "x" * 100)
+    assert "trimmed" in events
+    sent = gw.calls[-1]["messages"]
+    assert sent[0] == {"role": "system", "content": "sys"} and sent[1]["role"] == "user"
+    assert sent[1]["content"].startswith("question 3")
+    # every tool result still follows the call that asked for it
+    ids = {c["id"] for m in sent for c in m.get("tool_calls") or ()}
+    assert all(m["tool_call_id"] in ids for m in sent if m["role"] == "tool")
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "x" * 50}]
+    assert trim_history(messages, 10) == 0 and len(messages) == 2  # the latest ask stays
+    assert trim_history(messages, 0) == 0
+
+
+def test_token_budget_stops_the_chat():
+    from opentrader.models import Usage
+
+    used = Usage(input_tokens=600, output_tokens=50)
+    gw = ScriptedGateway([AssistantTurn("one", usage=used), AssistantTurn("two", usage=used)])
+    engine = Engine(gw, registry(), token_budget=1000)
+    session = Session(model="m")
+    assert engine.run(session, "a").stop_reason == "answered"
+    assert engine.run(session, "b").stop_reason == "answered"
+    assert session.tokens_used == 1300
+    before = list(session.messages)
+    result = engine.run(session, "c")
+    assert result.stop_reason == "token_budget" and "1,300 tokens" in result.text
+    assert session.messages == before and len(gw.calls) == 2
+    assert Engine(gw, registry(), token_budget=0).over_budget(session) is False
+
+
+def test_token_budget_can_stop_between_tool_steps():
+    from opentrader.models import Usage
+
+    args = dict(account_equity=10000, risk_percent=1, entry=100, stop=95)
+    big = Usage(input_tokens=5000, output_tokens=0)
+    gw = ScriptedGateway([AssistantTurn(None, (call("position_size", **args),), usage=big)])
+    session = Session(model="m")
+    result = Engine(gw, registry(), token_budget=1000).run(session, "size it")
+    assert result.stop_reason == "token_budget" and len(result.tool_runs) == 1
+    assert session.messages[-1]["role"] == "assistant"

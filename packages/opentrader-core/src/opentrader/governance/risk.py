@@ -15,7 +15,7 @@ from __future__ import annotations
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -40,6 +40,7 @@ HARD_LIMITS: dict[str, Decimal] = {
     "max_orders_per_day": Decimal("500"),
     "max_daily_loss_pct": Decimal("50"),
     "price_band_pct": Decimal("20"),
+    "max_quote_age_minutes": Decimal("240"),
 }
 
 
@@ -58,6 +59,8 @@ class RiskLimits:
     max_orders_per_day: int = 20
     max_daily_loss_pct: Decimal = Decimal("3")  # of start-of-day equity; blocks new buys
     price_band_pct: Decimal = Decimal("5")  # limit price distance from the latest quote
+    check_quote_age: bool = True  # while the market is open, refuse to price off an old quote
+    max_quote_age_minutes: int = 15
 
     def __post_init__(self) -> None:
         for name, cap in HARD_LIMITS.items():
@@ -293,6 +296,29 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     return CheckResult("price", True, f"limit {limit} within {off:.1f}% of {ref}")
 
 
+def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """An old quote makes every price-based check wrong (a gap since then, a halt), and
+    delayed feeds are common. Outside the regular session quotes are old by nature, so the
+    check only applies while the market is open."""
+    if not limits.check_quote_age:
+        return CheckResult("quote_age", True, "not enforced")
+    if ctx.quote is None:
+        return CheckResult("quote_age", False, f"no quote for {ctx.intent.instrument.symbol}")
+    session = MarketCalendar(limits.market_closed_dates).session(ctx.now)
+    if not session.open:
+        return CheckResult("quote_age", True, "market closed; not checked")
+    ts = ctx.quote.ts if ctx.quote.ts.tzinfo else ctx.quote.ts.replace(tzinfo=UTC)
+    minutes = (ctx.now - ts).total_seconds() / 60
+    if minutes > limits.max_quote_age_minutes:
+        return CheckResult(
+            "quote_age",
+            False,
+            f"the quote is {minutes:.0f} minutes old; the limit is "
+            f"{limits.max_quote_age_minutes} while the market is open",
+        )
+    return CheckResult("quote_age", True, f"{max(minutes, 0):.0f} minutes old")
+
+
 def check_order_notional(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     notional = ctx.notional
     if notional is None:
@@ -407,6 +433,7 @@ BUILTIN_RULES: tuple[RiskRule, ...] = (
     check_instrument,
     check_market_hours,
     check_price,
+    check_quote_age,
     check_order_notional,
     check_buying_power,
     check_position_size,
