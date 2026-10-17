@@ -205,12 +205,27 @@ A standing rule can be limited to one playbook with `opentrader rules add --play
 | `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |
 | `opentrader rules` | Lists standing approval rules; `add` and `revoke` change them |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
+| `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
 | `opentrader journal --ticket <id>` | Everything recorded for one ticket |
 | `opentrader journal --all` | Also shows each model turn and tool run |
 
 The journal is append-only: every model turn, tool run, proposal, check, approval, order and
 fill, tied together by ticket id.
+
+`opentrader report` turns the journal's fills into results. Buys and sells are matched first
+in, first out per account and symbol; each closed trade counts toward the playbook that
+opened it, and when the buy had a stop-loss its result is also shown in R (the P&L divided by
+what the stop risked). The agent can read the same numbers with its `get_trade_results` tool,
+so "how did my swing trades do this month?" works in chat. Shares bought outside opentrader
+have no buy in the journal, so their sells are left out and counted separately.
+
+```text
+results for the last 30 days
+  2 closed trades, 1 won, 1 lost (50% won)
+  P&L +$0.00 · average win +$100.00 · average loss -$100.00 · profit factor 1.00
+  average +2.00R over 1 trade with a stop-loss
+```
 
 ## Writing a connector
 
