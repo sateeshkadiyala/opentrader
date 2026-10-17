@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -107,6 +107,37 @@ class RiskLimits:
             return cls()
         with path.open("rb") as fh:
             return cls.from_mapping(tomllib.load(fh))
+
+    def tightened(self, data: Mapping[str, Any]) -> RiskLimits:
+        """These limits with `data` applied only where it is stricter, as a playbook's are.
+
+        Numbers take the lower value, switches can only turn on (kill switch, market hours) or
+        off (live trading), allow lists narrow and block lists grow.
+        """
+        other = RiskLimits.from_mapping(data)
+        values: dict[str, Any] = {}
+        for f in fields(self):
+            if f.name not in data:
+                continue
+            mine, theirs = getattr(self, f.name), getattr(other, f.name)
+            if f.name == "allow_live":
+                values[f.name] = mine and theirs
+            elif isinstance(mine, bool):
+                values[f.name] = mine or theirs
+            elif isinstance(mine, Decimal | int):
+                values[f.name] = min(mine, theirs)
+            elif f.name == "asset_classes":
+                values[f.name] = mine & theirs
+            elif f.name == "symbols":  # empty allows any symbol
+                if not mine or not theirs:
+                    values[f.name] = mine or theirs
+                elif mine & theirs:
+                    values[f.name] = mine & theirs
+                else:
+                    raise ValueError(f"{f.name} in the playbook and in risk.toml do not overlap")
+            else:
+                values[f.name] = mine | theirs
+        return replace(self, **values)
 
     def describe(self) -> dict[str, str]:
         out = {}

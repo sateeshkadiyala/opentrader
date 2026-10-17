@@ -40,7 +40,8 @@ blocked proposal goes back to the agent with the reason, so it can adjust or sto
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--model` / `OPENTRADER_MODEL` | `anthropic:claude-sonnet-5-5` | Any [aisuite](https://github.com/andrewyng/aisuite) `provider:model` string |
+| `--model` / `OPENTRADER_MODEL` | the playbook's model, else `anthropic:claude-sonnet-5-5` | Any [aisuite](https://github.com/andrewyng/aisuite) `provider:model` string |
+| `--playbook` / `OPENTRADER_PLAYBOOK` | none | A desk persona with its own skills and tighter limits, such as `swing` |
 | `--broker` / `OPENTRADER_BROKER` | `paper` | `paper` (the built-in simulator) or `alpaca:paper` |
 | `--data` / `OPENTRADER_DATA` | the broker's data, else `yfinance` | Market data connector: `yfinance` (delayed, personal use), `csv` or `alpaca` |
 | `--data-dir` | | Folder of `<SYMBOL>.csv` files (`date,open,high,low,close,volume`) for `--data csv` |
@@ -121,6 +122,53 @@ approved it. Rules cover paper accounts only and at most $25,000 per order, what
 say. They are kept in the journal, so every rule added or revoked stays on record, and the
 agent has no way to add one.
 
+## Playbooks and skills
+
+A **playbook** is a desk persona: instructions for one style of trading, the skills it uses,
+and risk limits that can only be tighter than yours. A **skill** is a `SKILL.md` file of
+instructions for one task. Only each skill's name and description go into the prompt; the
+agent loads the full text when a task calls for it.
+
+```shell
+uv run opentrader playbooks                       # swing is built in
+uv run opentrader skills                          # position-sizing and trade-plan are built in
+uv run opentrader chat --playbook swing
+uv run opentrader risk --playbook swing           # the limits as the playbook tightens them
+```
+
+Write your own in `~/.opentrader/skills/<name>/SKILL.md` and
+`~/.opentrader/playbooks/<name>/PLAYBOOK.md`; yours replace built-in ones with the same name.
+A skill is Markdown with front matter; other files in its folder can be read by the agent
+with `read_skill_file`:
+
+```markdown
+---
+name: earnings-check
+description: Check the earnings date before opening a position
+---
+
+Before proposing an entry, ...
+```
+
+A playbook adds optional keys; leave out `skills` or `tools` to allow them all:
+
+```markdown
+---
+name: dividends
+description: Long-term dividend stocks, bought slowly
+model: anthropic:claude-sonnet-5-5
+skills: [position-sizing]
+tools: [get_quote, get_bars, get_account, get_positions, position_size, propose_order]
+risk:
+  max_order_notional: 2000
+  symbols: [KO, PEP, JNJ, PG]
+---
+
+You help a dividend investor. Buy in small pieces, never chase a price ...
+```
+
+A standing rule can be limited to one playbook with `opentrader rules add --playbook swing`.
+
 ## Other commands
 
 | Command | What it does |
@@ -129,6 +177,7 @@ agent has no way to add one.
 | `opentrader resume` | Lifts the kill switch |
 | `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |
 | `opentrader rules` | Lists standing approval rules; `add` and `revoke` change them |
+| `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
 | `opentrader journal --ticket <id>` | Everything recorded for one ticket |
 | `opentrader journal --all` | Also shows each model turn and tool run |
@@ -159,5 +208,8 @@ class TestMyBroker(BrokerContract):
 `MarketDataContract` does the same for data feeds, and the `memory_keychain` fixture stands in
 for the OS keychain in tests. Run `uv run pytest` to check everything,
 including an end-to-end test that takes a paper order from a chat message to a fill.
+
+A package can also ship playbooks and skills: point an `opentrader.playbooks` entry point at
+a function that returns a folder holding `skills/` and `playbooks/`.
 
 Licensed under [Apache-2.0](LICENSE).

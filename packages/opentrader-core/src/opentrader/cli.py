@@ -1,5 +1,5 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
-`rules`, `halt`, `resume`, `risk` and `journal` commands."""
+`rules`, `playbooks`, `skills`, `halt`, `resume`, `risk` and `journal` commands."""
 
 from __future__ import annotations
 
@@ -47,7 +47,15 @@ from .governance import (
 from .governance.calendar import MARKET_TZ
 from .journal import Journal, JournalEvent
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
-from .runtime.engine import Engine, EventHandler, Session, TierPolicy, ToolRun
+from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
+from .runtime.engine import (
+    DEFAULT_SYSTEM_PROMPT,
+    Engine,
+    EventHandler,
+    Session,
+    TierPolicy,
+    ToolRun,
+)
 from .tools import BUILTIN_TOOLS, ToolRegistry, ToolSpec
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
@@ -156,8 +164,11 @@ def format_ticket(ticket: Ticket) -> str:
     est = ""
     if ticket.est_notional is not None:
         est = f", about ${ticket.est_notional:,.2f} at {ticket.est_price}"
+    where = f"{ticket.mode} account {i.account_ref}"
+    if ticket.playbook:
+        where += f", {ticket.playbook} playbook"
     lines = [
-        f"  Order ticket {ticket.ticket_id} ({ticket.mode} account {i.account_ref})",
+        f"  Order ticket {ticket.ticket_id} ({where})",
         f"    {i.side.value.upper()} {qty} {i.instrument.symbol} {how}{est}",
     ]
     if i.rationale:
@@ -222,22 +233,55 @@ def journaling(journal: Journal, model: str, then: EventHandler) -> EventHandler
     return handle
 
 
+def library() -> Library:
+    lib = load_library(home())
+    for err in lib.errors:
+        print(f"warning: {err}", file=sys.stderr)
+    return lib
+
+
 def chat(
-    model: str,
+    model: str | None,
     data_ref: str | None,
     data_dir: str | None,
     paper_state: str | None,
     risk_config: str | None = None,
     journal_path: str | None = None,
     broker_ref: str = DEFAULT_BROKER,
+    playbook_name: str | None = None,
 ) -> int:
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
     except (ValueError, OSError) as exc:
         print(f"error: risk settings in {risk_config}: {exc}", file=sys.stderr)
         return 2
+    lib = library()
+    playbook: Playbook | None = None
+    try:
+        if playbook_name:
+            playbook = lib.get_playbook(playbook_name)
+            limits = limits.tightened(playbook.risk)
+        skills = lib.skills_for(playbook)
+    except (PlaybookError, ValueError) as exc:
+        where = f"playbook {playbook_name}: " if playbook_name else ""
+        print(f"error: {where}{exc}", file=sys.stderr)
+        return 2
+    model = (
+        model
+        or (playbook.model if playbook else None)
+        or os.environ.get("OPENTRADER_MODEL")
+        or DEFAULT_MODEL
+    )
     journal = Journal(journal_path or ":memory:")
-    journal.record("session_start", {"model": model, "data": data_ref, "limits": limits.describe()})
+    journal.record(
+        "session_start",
+        {
+            "model": model,
+            "data": data_ref,
+            "playbook": playbook_name,
+            "limits": limits.describe(),
+        },
+    )
     data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
     gate = None
     standing = StandingRules(journal) if journal_path else None
@@ -251,17 +295,35 @@ def chat(
             standing=standing,
             on_auto_approve=show_auto_approval,
             halt_path=halt_path(),
+            playbook=playbook_name,
         )
         gate.sync()  # snapshot opening equity and pick up orders that filled while away
+    registry = build_registry(data, broker, gate)
+    if skills:
+        registry.register_all(skill_tools(skills))
+    if playbook is not None and playbook.tools is not None:
+        wanted = set(playbook.tools) | ({"load_skill", "read_skill_file"} if skills else set())
+        missing = sorted(set(playbook.tools) - set(registry.names()))
+        if missing:
+            print(
+                f"warning: playbook {playbook.name} lists tools this session does not have: "
+                + ", ".join(missing),
+                file=sys.stderr,
+            )
+        registry = registry.only(wanted)
     engine = Engine(
         AisuiteGateway(),
-        build_registry(data, broker, gate),
+        registry,
         TierPolicy(approver=ask_approval, gate_approved=GATE_APPROVED),
         on_event=journaling(journal, model, render),
     )
-    session = Session(model=model)
+    session = Session(
+        model=model, system_prompt=system_prompt(DEFAULT_SYSTEM_PROMPT, playbook, skills)
+    )
     feed = (data_ref or "data") if data is not None else "no data"
     account = broker.account().account_ref if broker is not None else "no broker"
+    if playbook is not None:
+        account += f" · {playbook.name} playbook"
     print(f"opentrader {__version__} · {model} · {feed} · {account} · type 'exit' to quit")
     if halt_path().exists():
         print("trading is halted; run `opentrader resume` to allow orders again")
@@ -472,7 +534,7 @@ def resume() -> int:
     return 0
 
 
-def show_risk(risk_config: str | None) -> int:
+def show_risk(risk_config: str | None, playbook_name: str | None = None) -> int:
     path = Path(risk_config) if risk_config else None
     try:
         limits = RiskLimits.load(path)
@@ -480,6 +542,13 @@ def show_risk(risk_config: str | None) -> int:
         print(f"error: risk settings in {risk_config}: {exc}", file=sys.stderr)
         return 2
     source = str(path) if path and path.exists() else "defaults (no risk file found)"
+    if playbook_name:
+        try:
+            limits = limits.tightened(library().get_playbook(playbook_name).risk)
+        except (PlaybookError, ValueError) as exc:
+            print(f"error: playbook {playbook_name}: {exc}", file=sys.stderr)
+            return 2
+        source += f", tightened by the {playbook_name} playbook"
     print(f"risk limits from {source}")
     for name, value in limits.describe().items():
         print(f"  {name} = {value}")
@@ -554,6 +623,7 @@ def add_rule(journal_path: str, args: argparse.Namespace) -> int:
             symbols=symbols,
             sides=sides,
             account_ref=args.account,
+            playbook=args.playbook,
             max_per_day=args.per_day,
             expires_at=expires,
             note=args.note or "",
@@ -577,6 +647,34 @@ def revoke_rule(journal_path: str, rule_id: str) -> int:
         print(f"error: {exc.args[0]}", file=sys.stderr)
         return 1
     print(f"revoked {rule.rule_id}: {rule.describe()}; those orders ask you again")
+    return 0
+
+
+def list_playbooks() -> int:
+    lib = library()
+    if not lib.playbooks:
+        print("no playbooks installed")
+        return 0
+    width = max(len(n) for n in lib.playbooks)
+    for pb in sorted(lib.playbooks.values(), key=lambda p: p.name):
+        print(f"  {pb.name:<{width}}  {pb.description}  [{pb.source}]")
+        if pb.risk:
+            limits = ", ".join(f"{k} = {json.dumps(v)}" for k, v in pb.risk.items())
+            print(f"  {'':<{width}}  tighter limits: {limits}")
+    print("use one with: opentrader chat --playbook <name>")
+    print(f"add your own in {home() / 'playbooks'}/<name>/PLAYBOOK.md")
+    return 0
+
+
+def list_skills() -> int:
+    lib = library()
+    if not lib.skills:
+        print("no skills installed")
+        return 0
+    width = max(len(n) for n in lib.skills)
+    for skill in sorted(lib.skills.values(), key=lambda s: s.name):
+        print(f"  {skill.name:<{width}}  {skill.description}  [{skill.source}]")
+    print(f"add your own in {home() / 'skills'}/<name>/SKILL.md")
     return 0
 
 
@@ -641,8 +739,13 @@ def main(argv: list[str] | None = None) -> int:
     chat_cmd = sub.add_parser("chat", help="talk to the agent in this terminal")
     chat_cmd.add_argument(
         "--model",
-        default=os.environ.get("OPENTRADER_MODEL", DEFAULT_MODEL),
-        help="aisuite model string, provider:model (env OPENTRADER_MODEL)",
+        help="aisuite model string, provider:model (default: the playbook's model, else env "
+        f"OPENTRADER_MODEL, else {DEFAULT_MODEL})",
+    )
+    chat_cmd.add_argument(
+        "--playbook",
+        default=os.environ.get("OPENTRADER_PLAYBOOK") or None,
+        help="a desk persona with its own skills and tighter limits (env OPENTRADER_PLAYBOOK)",
     )
     chat_cmd.add_argument(
         "--data",
@@ -700,16 +803,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     add_cmd.add_argument("--side", choices=["buy", "sell"], help="only buys or only sells")
     add_cmd.add_argument("--account", help="only this account, such as alpaca:paper")
+    add_cmd.add_argument("--playbook", help="only sessions running this playbook")
     add_cmd.add_argument("--per-day", type=int, help="at most this many approvals a day")
     add_cmd.add_argument("--days", type=float, help="expire after this many days")
     add_cmd.add_argument("--note", help="a reminder of why you added it")
     revoke_cmd = rules_sub.add_parser("revoke", help="remove a standing rule")
     revoke_cmd.add_argument("rule_id")
 
+    sub.add_parser("playbooks", help="list installed playbooks (desk personas)")
+    sub.add_parser("skills", help="list installed skills")
+
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
     risk_cmd.add_argument("--risk", default=risk_default)
+    risk_cmd.add_argument("--playbook", help="show the limits as this playbook tightens them")
     journal_cmd = sub.add_parser("journal", help="show recent proposals, checks and orders")
     journal_cmd.add_argument("--journal", default=journal_default)
     journal_cmd.add_argument("-n", "--limit", type=int, default=30)
@@ -721,7 +829,9 @@ def main(argv: list[str] | None = None) -> int:
         paper = str(Path(args.paper_state).expanduser()) if args.paper_state else None
         journal = str(Path(args.journal).expanduser()) if args.journal else None
         risk = str(Path(args.risk).expanduser()) if args.risk else None
-        return chat(args.model, args.data, args.data_dir, paper, risk, journal, args.broker)
+        return chat(
+            args.model, args.data, args.data_dir, paper, risk, journal, args.broker, args.playbook
+        )
     if args.command == "connect":
         return connect(args.ref, check=not args.no_check)
     if args.command == "disconnect":
@@ -735,12 +845,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.rules_command == "revoke":
             return revoke_rule(path, args.rule_id)
         return list_rules(path, args.all)
+    if args.command == "playbooks":
+        return list_playbooks()
+    if args.command == "skills":
+        return list_skills()
     if args.command == "halt":
         return halt()
     if args.command == "resume":
         return resume()
     if args.command == "risk":
-        return show_risk(str(Path(args.risk).expanduser()) if args.risk else None)
+        return show_risk(str(Path(args.risk).expanduser()) if args.risk else None, args.playbook)
     if args.command == "journal":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         return show_journal(path, args.limit, args.ticket, args.all)

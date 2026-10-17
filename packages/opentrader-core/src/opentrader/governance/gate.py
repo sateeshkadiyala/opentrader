@@ -40,6 +40,7 @@ class Ticket:
     est_notional: Decimal | None
     report: RiskReport
     created_at: datetime
+    playbook: str | None = None
 
 
 TicketApprover = Callable[[Ticket], bool]
@@ -69,6 +70,7 @@ class OrderGate:
         standing: StandingRules | None = None,
         on_auto_approve: Callable[[Ticket, StandingRule], None] | None = None,
         halt_path: Path | None = None,
+        playbook: str | None = None,
         approved_by: str = "user:local",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -80,6 +82,7 @@ class OrderGate:
         self.standing = standing
         self.on_auto_approve = on_auto_approve
         self.halt_path = halt_path
+        self.playbook = playbook
         self.approved_by = approved_by
         self._clock = clock
 
@@ -89,7 +92,10 @@ class OrderGate:
         ticket_id = f"t-{uuid.uuid4().hex[:10]}"
         account = intent.account_ref
         self.journal.record(
-            "proposal", {"intent": intent}, account_ref=account, ticket_id=ticket_id
+            "proposal",
+            {"intent": intent, "playbook": self.playbook},
+            account_ref=account,
+            ticket_id=ticket_id,
         )
 
         ctx = self._context(intent)
@@ -107,7 +113,14 @@ class OrderGate:
             )
 
         ticket = Ticket(
-            ticket_id, intent, ctx.mode, ctx.order_price, ctx.notional, report, self._clock()
+            ticket_id,
+            intent,
+            ctx.mode,
+            ctx.order_price,
+            ctx.notional,
+            report,
+            self._clock(),
+            self.playbook,
         )
         rule = None
         if self.standing is not None:
@@ -118,6 +131,7 @@ class OrderGate:
                 side=intent.side,
                 notional=ctx.notional,
                 day_start=self._market_day_start(ctx.now),
+                playbook=self.playbook,
             )
         if rule is not None:
             approved_by, note = f"rule:{rule.rule_id}", rule.describe()

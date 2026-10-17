@@ -70,5 +70,11 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools)
 
+    def only(self, names: set[str] | frozenset[str]) -> ToolRegistry:
+        """A copy holding only the named tools that are registered here."""
+        out = ToolRegistry()
+        out._tools = {n: spec for n, spec in self._tools.items() if n in names}
+        return out
+
     def schemas(self) -> list[dict[str, Any]]:
         return [spec.schema for spec in self._tools.values()]

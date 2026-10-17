@@ -8,6 +8,7 @@ requires-python = ">=3.11"
 dependencies = [
     "aisuite[anthropic,openai,mcp]>=0.2.0",  # mcp extra: aisuite 0.2.0 needs it to accept schema-dict tools
     "keyring>=24",  # `opentrader connect` saves connector keys to the OS keychain
+    "pyyaml>=6",  # front matter in SKILL.md and PLAYBOOK.md files
     "tzdata; sys_platform == 'win32'",  # market hours use zoneinfo, which has no tz database on Windows
 ]
 
