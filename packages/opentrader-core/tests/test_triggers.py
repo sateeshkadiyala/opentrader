@@ -296,6 +296,8 @@ def test_signal_run_inbox_approve_from_the_command_line(monkeypatch, capsys, tmp
     out = capsys.readouterr().out
     [item] = Inbox(Journal(journal)).pending(datetime.now(UTC))
     assert f"{item.ticket_id} waiting in `opentrader inbox`" in out
+    assert "1 new signal to look at" in out and "asking ollama:qwen3.5:latest" in out
+    assert "· propose_order(" in out
 
     assert cli.main(["inbox", "--journal", journal]) == 0
     out = capsys.readouterr().out

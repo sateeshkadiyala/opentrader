@@ -1257,8 +1257,13 @@ def _path(value: str | None) -> str | None:
     return str(Path(value).expanduser()) if value else None
 
 
-def quiet(kind: str, data: Any) -> None:
-    """Unattended runs print only what reaches the inbox; the journal keeps the rest."""
+def progress(kind: str, data: Any) -> None:
+    """Unattended runs show each tool the agent calls, so a slow model still shows signs of
+    life; the journal keeps the rest."""
+    if kind == "tool_start":
+        print(f"          · {data.name}({json.dumps(data.arguments)})", flush=True)
+    elif kind == "tool_end" and isinstance(data, ToolRun) and not data.ok:
+        print(f"          · {data.call.name} failed: {data.result}", flush=True)
 
 
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
@@ -1285,15 +1290,20 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
             token_budget=budget,
             queue=inbox.add,
             source=origin,
-            on_event=quiet,
+            on_event=progress,
         )
         if desk.gate is None:
             raise SetupError("no broker or market data; orders can't be proposed")
+        stamp = datetime.now().strftime("%H:%M:%S")
+        print(f"{stamp}  {origin}: asking {desk.model}", flush=True)
         return Agent(desk.engine, desk.session)
 
     automation = Automation(journal, config, make_agent)
     jobs = ", ".join(j.name for j in config.jobs) or "none"
     print(f"opentrader run · signals and jobs ({jobs}) · tickets go to the inbox · Ctrl-C stops")
+    waiting = len(automation.signals.unhandled())
+    if waiting:
+        print(f"{waiting} new signal{'s' if waiting > 1 else ''} to look at", flush=True)
     try:
         while True:
             for outcome in automation.run_once():
@@ -1309,7 +1319,7 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
                 return 0
             clock.sleep(max(args.every, 1))
     except KeyboardInterrupt:
-        print()
+        print("\nstopped; a signal cut off midway is looked at again on the next run")
         return 0
 
 
