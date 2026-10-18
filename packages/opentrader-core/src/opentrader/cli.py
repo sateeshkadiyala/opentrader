@@ -1273,7 +1273,7 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
 
     def make_agent(playbook: str | None, model: str | None, origin: str, budget: int) -> Agent:
         desk = build_desk(
-            model=model,
+            model=args.model or model,
             playbook_name=playbook,
             data_ref=args.data,
             data_dir=args.data_dir,
@@ -1488,6 +1488,11 @@ def main(argv: list[str] | None = None) -> int:
         "run", help="handle signals and scheduled jobs unattended; orders wait in the inbox"
     )
     desk_flags(run_cmd)
+    run_cmd.add_argument(
+        "--model",
+        help="model for every signal and job in this run, overriding automation.toml "
+        f"(default: the file's model, then the playbook's, env OPENTRADER_MODEL, {DEFAULT_MODEL})",
+    )
     run_cmd.add_argument("--journal", default=journal_default)
     run_cmd.add_argument("--config", default=str(automation_path()), help="automation TOML")
     run_cmd.add_argument("--once", action="store_true", help="one pass, then exit")

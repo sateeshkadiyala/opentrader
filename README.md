@@ -226,6 +226,7 @@ Signals, jobs and the inbox live in the journal, so `run` and `inbox` need the j
 ```toml
 [signals]
 playbook = "swing"          # the playbook that looks at each signal (optional)
+model = "ollama:qwen3.5"    # the model for signals (optional); jobs can set one too
 
 [inbox]
 ttl_minutes = 120           # an unapproved ticket expires after this long
@@ -240,6 +241,9 @@ days = "market"             # market (trading days), weekdays or daily
 playbook = "swing"
 prompt = "Review my open positions against their plans. Propose exits where a plan broke."
 ```
+
+`opentrader run --model` picks the model for every signal and job in that run. Without it,
+each uses the `model` set for it in this file, then its playbook's, then `OPENTRADER_MODEL`.
 
 A job runs once a day at its time while `opentrader run` is running. If it was not running
 then, the job is skipped for that day rather than run more than 30 minutes late.

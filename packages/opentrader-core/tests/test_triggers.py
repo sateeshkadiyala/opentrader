@@ -278,6 +278,7 @@ def test_signal_run_inbox_approve_from_the_command_line(monkeypatch, capsys, tmp
 
     class Gateway:
         def complete(self, **kwargs):
+            assert kwargs["model"] == "ollama:qwen3.5:latest"
             prompt = kwargs["messages"][-1]["content"]
             assert len(turns) < 2 or "<signal>" in prompt
             return turns.pop(0)
@@ -290,7 +291,8 @@ def test_signal_run_inbox_approve_from_the_command_line(monkeypatch, capsys, tmp
     assert cli.main(["signal", "buy", "abc", "--stop", "9", "--journal", journal]) == 0
     assert "signal m-" in capsys.readouterr().out
     config = str(tmp_path / "none.toml")
-    assert cli.main(["run", "--once", "--config", config, "--journal", journal, *desk]) == 0
+    run = ["run", "--once", "--model", "ollama:qwen3.5:latest", "--config", config]
+    assert cli.main([*run, "--journal", journal, *desk]) == 0
     out = capsys.readouterr().out
     [item] = Inbox(Journal(journal)).pending(datetime.now(UTC))
     assert f"{item.ticket_id} waiting in `opentrader inbox`" in out
