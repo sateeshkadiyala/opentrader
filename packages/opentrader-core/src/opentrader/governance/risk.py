@@ -383,6 +383,41 @@ def check_order_notional(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     return CheckResult("order_notional", True, _money(notional))
 
 
+def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
+    """The most whole shares a buy can be and still pass the sizing checks, priced exactly as
+    the checks will price it. `ctx.intent` supplies the symbol, the limit price and the
+    stop-loss; its quantity is ignored."""
+    price = ctx.order_price
+    if price is None or price <= 0:
+        return {"error": "no price for this symbol, so a buy can't be sized"}
+    equity = ctx.account.equity
+    symbol = ctx.intent.instrument.symbol
+    held = ctx.held(symbol)
+    current = (held.market_value or held.avg_price * held.quantity) if held else Decimal(0)
+    pending = sum(
+        (o.intent.limit_price or price) * (o.intent.quantity - o.filled_quantity)
+        for o in ctx.open_buys(symbol)
+    )
+    caps = {
+        "max_order_value": limits.max_order_notional / price,
+        "max_position_value": (equity * limits.max_position_pct / 100 - current - pending) / price,
+        "buying_power": ctx.account.buying_power / price,
+    }
+    stop = ctx.intent.stop_loss
+    if stop is not None:
+        if stop >= price:
+            return {"error": f"stop-loss {stop} is not below the price {price}"}
+        caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / (price - stop)
+    shares = {name: max(int(cap), 0) for name, cap in caps.items()}
+    binding = min(shares, key=lambda name: shares[name])
+    return {
+        "max_shares": shares[binding],
+        "limited_by": binding,
+        "priced_at": price,
+        "priced_from": "your limit price" if ctx.intent.limit_price else "the live quote",
+    }
+
+
 def check_buying_power(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     notional = ctx.notional
     if ctx.intent.side is Side.SELL:

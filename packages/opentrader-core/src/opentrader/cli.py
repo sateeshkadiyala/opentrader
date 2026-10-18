@@ -1,6 +1,6 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
 `rules`, `playbooks`, `skills`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
-commands."""
+commands, plus `signal`, `run`, `jobs` and `inbox` for work done while nobody is watching."""
 
 from __future__ import annotations
 
@@ -10,6 +10,10 @@ import json
 import math
 import os
 import sys
+import time as clock
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -61,6 +65,15 @@ from .runtime.engine import (
     ToolRun,
 )
 from .tools import BUILTIN_TOOLS, Tier, ToolRegistry, ToolSpec, tool
+from .triggers import (
+    Agent,
+    Automation,
+    AutomationConfig,
+    Inbox,
+    InboxItem,
+    SignalQueue,
+    manual_signal,
+)
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_DATA = "yfinance"
@@ -81,6 +94,7 @@ def build_registry(
     data: MarketDataPort | None = None,
     broker: BrokerPort | None = None,
     gate: OrderGate | None = None,
+    source: str = "agent",
 ) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register_all(BUILTIN_TOOLS)
@@ -89,7 +103,7 @@ def build_registry(
     if broker is not None:
         registry.register_all(broker_tools(broker))
     if gate is not None:
-        registry.register_all(trade_tools(gate, gate.broker.account().account_ref))
+        registry.register_all(trade_tools(gate, gate.broker.account().account_ref, source))
     return registry
 
 
@@ -261,22 +275,45 @@ def library() -> Library:
     return lib
 
 
-def chat(
+class SetupError(Exception):
+    """A setting that stops a session from starting, such as a bad risk file."""
+
+
+@dataclass
+class Desk:
+    """Everything one agent session works with."""
+
+    engine: Engine
+    session: Session
+    gate: OrderGate | None
+    model: str
+    playbook: Playbook | None
+    data: MarketDataPort | None
+    broker: BrokerPort | None
+    standing: StandingRules | None
+
+
+def build_desk(
+    *,
     model: str | None,
+    playbook_name: str | None,
     data_ref: str | None,
     data_dir: str | None,
     paper_state: str | None,
-    risk_config: str | None = None,
-    journal_path: str | None = None,
-    broker_ref: str = DEFAULT_BROKER,
-    playbook_name: str | None = None,
-    token_budget: int = DEFAULT_TOKEN_BUDGET,
-) -> int:
+    risk_config: str | None,
+    journal: Journal,
+    keeps_journal: bool,
+    broker_ref: str,
+    token_budget: int,
+    queue: Callable[[Ticket], None] | None = None,
+    source: str = "agent",
+    on_event: EventHandler = render,
+) -> Desk:
+    """A chat session, or with `queue` an unattended one whose tickets go to the inbox."""
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
     except (ValueError, OSError) as exc:
-        print(f"error: risk settings in {risk_config}: {exc}", file=sys.stderr)
-        return 2
+        raise SetupError(f"risk settings in {risk_config}: {exc}") from None
     lib = library()
     playbook: Playbook | None = None
     try:
@@ -286,15 +323,13 @@ def chat(
         skills = lib.skills_for(playbook)
     except (PlaybookError, ValueError) as exc:
         where = f"playbook {playbook_name}: " if playbook_name else ""
-        print(f"error: {where}{exc}", file=sys.stderr)
-        return 2
+        raise SetupError(f"{where}{exc}") from None
     model = (
         model
         or (playbook.model if playbook else None)
         or os.environ.get("OPENTRADER_MODEL")
         or DEFAULT_MODEL
     )
-    journal = Journal(journal_path or ":memory:")
     journal.record(
         "session_start",
         {
@@ -302,26 +337,29 @@ def chat(
             "data": data_ref,
             "playbook": playbook_name,
             "limits": limits.describe(),
+            "source": source,
         },
     )
     data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
     gate = None
-    standing = StandingRules(journal) if journal_path else None
+    # Unattended runs never use standing rules: every ticket waits for the user.
+    standing = StandingRules(journal) if keeps_journal and queue is None else None
     if data is not None and broker is not None:
         gate = OrderGate(
             broker,
             data,
             journal,
             limits,
-            ask_ticket,
+            ask_ticket if queue is None else None,
             standing=standing,
             on_auto_approve=show_auto_approval,
             halt_path=halt_path(),
             playbook=playbook_name,
+            queue=queue,
         )
         gate.sync()  # snapshot opening equity and pick up orders that filled while away
-    registry = build_registry(data, broker, gate)
-    if journal_path:
+    registry = build_registry(data, broker, gate, source)
+    if keeps_journal:
         registry.register_all(results_tools(journal))
     if skills:
         registry.register_all(skill_tools(skills))
@@ -338,13 +376,47 @@ def chat(
     engine = Engine(
         AisuiteGateway(),
         registry,
-        TierPolicy(approver=ask_approval, gate_approved=GATE_APPROVED),
+        # Unattended, nobody can answer a prompt, so other trade tools (cancel) are refused.
+        TierPolicy(approver=ask_approval if queue is None else None, gate_approved=GATE_APPROVED),
         token_budget=token_budget,
-        on_event=journaling(journal, model, render),
+        on_event=journaling(journal, model, on_event),
     )
     session = Session(
         model=model, system_prompt=system_prompt(DEFAULT_SYSTEM_PROMPT, playbook, skills)
     )
+    return Desk(engine, session, gate, model, playbook, data, broker, standing)
+
+
+def chat(
+    model: str | None,
+    data_ref: str | None,
+    data_dir: str | None,
+    paper_state: str | None,
+    risk_config: str | None = None,
+    journal_path: str | None = None,
+    broker_ref: str = DEFAULT_BROKER,
+    playbook_name: str | None = None,
+    token_budget: int = DEFAULT_TOKEN_BUDGET,
+) -> int:
+    journal = Journal(journal_path or ":memory:")
+    try:
+        desk = build_desk(
+            model=model,
+            playbook_name=playbook_name,
+            data_ref=data_ref,
+            data_dir=data_dir,
+            paper_state=paper_state,
+            risk_config=risk_config,
+            journal=journal,
+            keeps_journal=bool(journal_path),
+            broker_ref=broker_ref,
+            token_budget=token_budget,
+        )
+    except SetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    engine, session, gate, model = desk.engine, desk.session, desk.gate, desk.model
+    data, broker, playbook, standing = desk.data, desk.broker, desk.playbook, desk.standing
     feed = (data_ref or "data") if data is not None else "no data"
     account = broker.account().account_ref if broker is not None else "no broker"
     if playbook is not None:
@@ -358,6 +430,10 @@ def chat(
         print(
             f"{len(rules)} standing {noun} some paper orders without asking; see `opentrader rules`"
         )
+    waiting = Inbox(journal).pending(datetime.now(UTC)) if journal_path else []
+    if waiting:
+        noun = "ticket waits" if len(waiting) == 1 else "tickets wait"
+        print(f"{len(waiting)} {noun} for your approval; see `opentrader inbox`")
     while True:
         try:
             text = input("\nyou> ").strip()
@@ -993,6 +1069,290 @@ def show_report(
     return 0
 
 
+# -- unattended runs: signals, jobs and the inbox -------------------------------------------
+
+
+def automation_path() -> Path:
+    return Path(os.environ.get("OPENTRADER_AUTOMATION") or home() / "automation.toml")
+
+
+def _load_automation(path: Path) -> AutomationConfig | None:
+    try:
+        return AutomationConfig.load(path)
+    except (ValueError, OSError) as exc:
+        print(f"error: {path}: {exc}", file=sys.stderr)
+        return None
+
+
+def _need_journal(journal_path: str | None) -> Journal | None:
+    if not journal_path:
+        print(
+            "error: signals, jobs and the inbox live in the journal; set --journal or "
+            "OPENTRADER_JOURNAL to a file",
+            file=sys.stderr,
+        )
+        return None
+    return Journal(journal_path)
+
+
+def _describe(item: InboxItem, now: datetime) -> str:
+    i = item.intent
+    qty = f"{i.quantity.normalize():f}"
+    how = f"limit {i.limit_price}" if i.limit_price is not None else i.order_type.value
+    est = f", about ${item.est_notional:,.2f}" if item.est_notional is not None else ""
+    stops = []
+    if i.stop_loss is not None:
+        stops.append(f"stop-loss {i.stop_loss}")
+    if i.take_profit is not None:
+        stops.append(f"take-profit {i.take_profit}")
+    line = f"{item.ticket_id}  {i.side.value.upper()} {qty} {i.instrument.symbol} {how}{est}"
+    if stops:
+        line += f" ({', '.join(stops)})"
+    where = f"from {item.origin}" + (f", {item.playbook} playbook" if item.playbook else "")
+    if item.status == "pending":
+        left = int((item.expires_at - now).total_seconds() // 60)
+        when = f"expires in {left // 60}h {left % 60:02d}m" if left >= 60 else f"expires in {left}m"
+    else:
+        when = item.status + (f": {item.note}" if item.note else "")
+    out = f"  {line}\n      {where} · {when}"
+    if i.rationale:
+        out += f"\n      Why: {i.rationale}"
+    return out
+
+
+def show_inbox(journal_path: str | None, everything: bool) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    now = datetime.now(UTC)
+    items = Inbox(journal).items(now)
+    shown = items if everything else [i for i in items if i.status == "pending"]
+    if not shown:
+        print("the inbox is empty" if not everything else "nothing has come through the inbox")
+        return 0
+    print("tickets waiting for your approval" if not everything else "inbox history")
+    for item in shown:
+        print(_describe(item, now))
+    if not everything:
+        print("approve with `opentrader inbox approve <ticket>`, or decline it")
+    return 0
+
+
+def _pending(inbox: Inbox, ticket_id: str) -> InboxItem | None:
+    item = inbox.get(ticket_id, datetime.now(UTC))
+    if item is None:
+        print(f"error: no ticket {ticket_id} in the inbox", file=sys.stderr)
+    elif item.status != "pending":
+        print(f"error: ticket {ticket_id} is {item.status}", file=sys.stderr)
+        return None
+    return item
+
+
+def decline_inbox(journal_path: str | None, ticket_id: str) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    inbox = Inbox(journal)
+    if _pending(inbox, ticket_id) is None:
+        return 1
+    inbox.resolve(ticket_id, "declined", "user:local")
+    print(f"declined {ticket_id}")
+    return 0
+
+
+def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
+    """Re-run the risk checks on fresh prices, show the new ticket, and place it on a yes."""
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    inbox = Inbox(journal)
+    item = _pending(inbox, args.ticket)
+    if item is None:
+        return 1
+    try:
+        desk = build_desk(
+            model=None,
+            playbook_name=item.playbook,
+            data_ref=args.data,
+            data_dir=args.data_dir,
+            paper_state=_path(args.paper_state),
+            risk_config=_path(args.risk),
+            journal=journal,
+            keeps_journal=True,
+            broker_ref=args.broker,
+            token_budget=0,
+            source="inbox",
+        )
+    except SetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    gate = desk.gate
+    if gate is None:
+        print("error: no broker or market data, so the ticket can't be placed", file=sys.stderr)
+        return 2
+    account = gate.broker.account().account_ref
+    if account != item.intent.account_ref:
+        print(
+            f"error: ticket {item.ticket_id} is for {item.intent.account_ref}, but --broker "
+            f"{args.broker} opened {account}",
+            file=sys.stderr,
+        )
+        return 2
+    gate.standing = None  # this is the user's own decision, not a rule's
+    if args.yes:
+        gate.approver = lambda ticket: print("\n" + format_ticket(ticket)) or True
+    print(f"checking {item.ticket_id} again with current prices")
+    result = gate.propose(item.intent)
+    if result.outcome == "submitted":
+        status = result.order.status.value if result.order else "sent"
+        inbox.resolve(item.ticket_id, "approved", "user:local", f"placed as {result.ticket_id}")
+        print(f"placed: order {result.order.order_id if result.order else ''} is {status}")
+        return 0
+    if result.outcome == "blocked":
+        print(f"still in the inbox: {result.message}")
+        return 1
+    print("still in the inbox (not placed)")
+    return 1
+
+
+def add_signal(args: argparse.Namespace, journal_path: str | None) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    try:
+        values = [_positive(v, n) for v, n in ((args.entry, "--entry"), (args.stop, "--stop"))]
+        targets = tuple(_positive(t, "--target") for t in args.target or ())
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    signal = manual_signal(
+        f"m-{uuid.uuid4().hex[:10]}",
+        args.symbol,
+        Side(args.side),
+        datetime.now(UTC),
+        entry=values[0],
+        stop=values[1],
+        targets=targets,
+        note=args.note or "",
+    )
+    SignalQueue(journal).submit(signal)
+    print(f"signal {signal.signal_id} queued: {args.side} {signal.instrument.symbol}")
+    print("`opentrader run` hands it to the agent; any order it proposes waits in the inbox")
+    return 0
+
+
+def _positive(value: str | None, name: str) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        number = Decimal(value)
+    except InvalidOperation:
+        raise ValueError(f"{name} must be a number") from None
+    if not number.is_finite() or number <= 0:
+        raise ValueError(f"{name} must be above zero")
+    return number
+
+
+def _path(value: str | None) -> str | None:
+    return str(Path(value).expanduser()) if value else None
+
+
+def progress(kind: str, data: Any) -> None:
+    """Unattended runs show each tool the agent calls, so a slow model still shows signs of
+    life; the journal keeps the rest."""
+    if kind == "tool_start":
+        print(f"          · {data.name}({json.dumps(data.arguments)})", flush=True)
+    elif kind == "tool_end" and isinstance(data, ToolRun) and not data.ok:
+        print(f"          · {data.call.name} failed: {data.result}", flush=True)
+
+
+def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    path = Path(args.config).expanduser()
+    config = _load_automation(path)
+    if config is None:
+        return 2
+    inbox = Inbox(journal, ttl=config.inbox_ttl)
+
+    def make_agent(playbook: str | None, model: str | None, origin: str, budget: int) -> Agent:
+        desk = build_desk(
+            model=args.model or model,
+            playbook_name=playbook,
+            data_ref=args.data,
+            data_dir=args.data_dir,
+            paper_state=_path(args.paper_state),
+            risk_config=_path(args.risk),
+            journal=journal,
+            keeps_journal=True,
+            broker_ref=args.broker,
+            token_budget=budget,
+            queue=inbox.add,
+            source=origin,
+            on_event=progress,
+        )
+        if desk.gate is None:
+            raise SetupError("no broker or market data; orders can't be proposed")
+        stamp = datetime.now().strftime("%H:%M:%S")
+        print(f"{stamp}  {origin}: asking {desk.model}", flush=True)
+        return Agent(desk.engine, desk.session)
+
+    automation = Automation(journal, config, make_agent)
+    jobs = ", ".join(j.name for j in config.jobs) or "none"
+    print(f"opentrader run · signals and jobs ({jobs}) · tickets go to the inbox · Ctrl-C stops")
+    waiting = len(automation.signals.unhandled())
+    if waiting:
+        print(f"{waiting} new signal{'s' if waiting > 1 else ''} to look at", flush=True)
+    try:
+        while True:
+            for outcome in automation.run_once():
+                stamp = datetime.now().strftime("%H:%M:%S")
+                if outcome.error:
+                    print(f"{stamp}  {outcome.origin}: failed, {outcome.error}")
+                elif outcome.tickets:
+                    tickets = ", ".join(outcome.tickets)
+                    print(f"{stamp}  {outcome.origin}: {tickets} waiting in `opentrader inbox`")
+                elif outcome.answer.strip():
+                    print(f"{stamp}  {outcome.origin}: no order. {outcome.answer.strip()[:300]}")
+                else:
+                    print(
+                        f"{stamp}  {outcome.origin}: no order, and the model gave no reason "
+                        "(`opentrader journal --all` shows what it did)"
+                    )
+            if args.once:
+                return 0
+            clock.sleep(max(args.every, 1))
+    except KeyboardInterrupt:
+        print("\nstopped; a signal cut off midway is looked at again on the next run")
+        return 0
+
+
+def list_jobs(config_path: str, journal_path: str | None) -> int:
+    path = Path(config_path).expanduser()
+    config = _load_automation(path)
+    if config is None:
+        return 2
+    if not path.exists():
+        print(f"no automation file at {path}; see the README for an example")
+        return 0
+    s = config
+    print(f"automation from {path}")
+    print(f"  signals go to the {s.signal_playbook or 'default'} playbook")
+    print(f"  unapproved tickets expire after {int(s.inbox_ttl.total_seconds() // 60)} minutes")
+    if not config.jobs:
+        print("  no jobs")
+        return 0
+    journal = Journal(journal_path) if journal_path and Path(journal_path).exists() else None
+    automation = Automation(journal, config, None) if journal else None  # type: ignore[arg-type]
+    for job in config.jobs:
+        last = automation.last_run(job) if automation else None
+        ran = f", last ran {last.astimezone():%Y-%m-%d %H:%M}" if last else ""
+        playbook = f", {job.playbook} playbook" if job.playbook else ""
+        print(f"  {job.name}: {job.at:%H:%M} New York, {job.days} days{playbook}{ran}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="opentrader")
     parser.add_argument("--version", action="version", version=f"opentrader {__version__}")
@@ -1121,6 +1481,57 @@ def main(argv: list[str] | None = None) -> int:
     journal_cmd.add_argument("--ticket", help="show every event for one ticket")
     journal_cmd.add_argument("--all", action="store_true", help="include model turns and tool runs")
 
+    def desk_flags(cmd: argparse.ArgumentParser) -> None:
+        cmd.add_argument("--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
+        cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
+        cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
+        cmd.add_argument(
+            "--paper-state",
+            default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
+        )
+        cmd.add_argument("--risk", default=risk_default)
+
+    signal_cmd = sub.add_parser("signal", help="hand the agent a trade idea to look at")
+    signal_cmd.add_argument("side", choices=["buy", "sell"])
+    signal_cmd.add_argument("symbol")
+    signal_cmd.add_argument("--entry", help="suggested entry price")
+    signal_cmd.add_argument("--stop", help="suggested stop-loss")
+    signal_cmd.add_argument("--target", action="append", help="price target; can repeat")
+    signal_cmd.add_argument("--note", help="anything else the agent should know")
+    signal_cmd.add_argument("--journal", default=journal_default)
+    run_cmd = sub.add_parser(
+        "run", help="handle signals and scheduled jobs unattended; orders wait in the inbox"
+    )
+    desk_flags(run_cmd)
+    run_cmd.add_argument(
+        "--model",
+        help="model for every signal and job in this run, overriding automation.toml "
+        f"(default: the file's model, then the playbook's, env OPENTRADER_MODEL, {DEFAULT_MODEL})",
+    )
+    run_cmd.add_argument("--journal", default=journal_default)
+    run_cmd.add_argument("--config", default=str(automation_path()), help="automation TOML")
+    run_cmd.add_argument("--once", action="store_true", help="one pass, then exit")
+    run_cmd.add_argument(
+        "--every", type=_whole_number, default=30, help="seconds between passes (default 30)"
+    )
+    jobs_cmd = sub.add_parser("jobs", help="list scheduled jobs from the automation file")
+    jobs_cmd.add_argument("--config", default=str(automation_path()))
+    jobs_cmd.add_argument("--journal", default=journal_default)
+    inbox_cmd = sub.add_parser("inbox", help="tickets from unattended runs, waiting for you")
+    inbox_cmd.add_argument("--journal", default=journal_default)
+    inbox_cmd.add_argument("--all", action="store_true", help="include approved and expired")
+    inbox_sub = inbox_cmd.add_subparsers(dest="inbox_command")
+    approve_cmd = inbox_sub.add_parser("approve", help="check a ticket again and place it")
+    approve_cmd.add_argument("ticket")
+    approve_cmd.add_argument(
+        "--yes", action="store_true", help="place it without asking again if it still passes"
+    )
+    desk_flags(approve_cmd)
+    decline_cmd = inbox_sub.add_parser("decline", help="drop a ticket")
+    decline_cmd.add_argument("ticket")
+    for cmd in (approve_cmd, decline_cmd):  # --journal also works after the action
+        cmd.add_argument("--journal", default=argparse.SUPPRESS)
+
     args = parser.parse_args(argv)
     if args.command == "chat":
         paper = str(Path(args.paper_state).expanduser()) if args.paper_state else None
@@ -1181,6 +1592,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "journal":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         return show_journal(path, args.limit, args.ticket, args.all)
+    if args.command in ("signal", "run", "jobs", "inbox"):
+        path = _path(args.journal)
+        if args.command == "signal":
+            return add_signal(args, path)
+        if args.command == "run":
+            return run_automation(args, path)
+        if args.command == "jobs":
+            return list_jobs(args.config, path)
+        if args.inbox_command == "approve":
+            return approve_inbox(args, path)
+        if args.inbox_command == "decline":
+            return decline_inbox(path, args.ticket)
+        return show_inbox(path, args.all)
     return 2
 
 

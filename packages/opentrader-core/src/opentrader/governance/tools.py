@@ -32,7 +32,12 @@ def _price(value: float | None) -> Decimal | None:
     return None if value is None else Decimal(str(value))
 
 
-def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
+def trade_tools(
+    gate: OrderGate, account_ref: str, source: str = "agent"
+) -> list[Callable[..., Any]]:
+    """`source` is recorded on every proposal: agent in a chat, or the signal or job that
+    started an unattended run."""
+
     @tool(Tier.TRADE)
     def propose_order(
         symbol: str,
@@ -83,8 +88,50 @@ def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
             rationale=rationale,
             stop_loss=_price(stop_loss),
             take_profit=_price(take_profit),
+            source=source,
         )
         return _result(gate.propose(intent))
+
+    @tool(Tier.READ)
+    def get_risk_limits(
+        symbol: str | None = None,
+        stop_loss: float | None = None,
+        limit_price: float | None = None,
+    ) -> dict:
+        """The risk limits every order must pass, in dollars for this account right now. Give
+        a symbol (and the stop-loss, and the limit price for a limit buy) to also get
+        max_shares: the largest buy that passes the sizing checks, priced exactly as they will
+        price it. Propose at most that many shares; a bigger proposal is blocked.
+
+        Args:
+            symbol: Ticker of a planned buy, for example NVDA.
+            stop_loss: The planned buy's stop-loss price.
+            limit_price: The planned buy's limit price; leave out for a market buy.
+        """
+        limits = gate.risk.limits
+        equity = gate.broker.account().equity
+        cents = Decimal("0.01")
+        out: dict[str, Any] = {
+            "account_equity": equity,
+            "max_order_value": limits.max_order_notional,
+            "max_position_value": (equity * limits.max_position_pct / 100).quantize(cents),
+            "max_loss_at_stop": (equity * limits.max_risk_per_trade_pct / 100).quantize(cents),
+            "stop_loss_required_on_buys": limits.require_stop_loss,
+            "max_open_positions": limits.max_open_positions,
+            "max_orders_per_day": limits.max_orders_per_day,
+        }
+        if symbol:
+            probe = OrderIntent(
+                account_ref,
+                instrument(symbol),
+                Side.BUY,
+                Decimal(1),
+                OrderType.LIMIT if limit_price is not None else OrderType.MARKET,
+                limit_price=_price(limit_price),
+                stop_loss=_price(stop_loss),
+            )
+            out["buy"] = gate.size_buy(probe)
+        return out
 
     @tool(Tier.TRADE)
     def cancel_order(order_id: str) -> dict:
@@ -95,4 +142,4 @@ def trade_tools(gate: OrderGate, account_ref: str) -> list[Callable[..., Any]]:
         """
         return to_jsonable(gate.cancel(order_id))
 
-    return [propose_order, cancel_order]
+    return [propose_order, get_risk_limits, cancel_order]

@@ -1,6 +1,7 @@
 """The order gate: the only path from a proposal to a broker.
 
 propose ──> risk checks ──> ticket ──> standing rule or the user ──> ApprovedOrder ──> broker
+                                    └──> inbox (unattended runs), for the user to approve later
 
 This module is the only caller of `approval.issue`. A standing rule is asked only after every
 risk check has passed, in place of the prompt, so it can never wave through a blocked order.
@@ -23,7 +24,7 @@ from ..core.models import Order, OrderIntent, OrderStatus
 from ..core.ports import BrokerPort, MarketDataPort
 from ..journal import Journal
 from .calendar import MARKET_TZ
-from .risk import RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule
+from .risk import RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule, max_buy_shares
 from .standing import StandingRule, StandingRules
 
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
@@ -44,7 +45,7 @@ class Ticket:
 
 
 TicketApprover = Callable[[Ticket], bool]
-Outcome = Literal["blocked", "declined", "no_approver", "submitted"]
+Outcome = Literal["blocked", "declined", "no_approver", "queued", "submitted"]
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class OrderGate:
         on_auto_approve: Callable[[Ticket, StandingRule], None] | None = None,
         halt_path: Path | None = None,
         playbook: str | None = None,
+        queue: Callable[[Ticket], None] | None = None,
         approved_by: str = "user:local",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -83,6 +85,7 @@ class OrderGate:
         self.on_auto_approve = on_auto_approve
         self.halt_path = halt_path
         self.playbook = playbook
+        self.queue = queue  # unattended runs: tickets wait in the inbox for the user
         self.approved_by = approved_by
         self._clock = clock
 
@@ -122,8 +125,22 @@ class OrderGate:
             self._clock(),
             self.playbook,
         )
+        if self.queue is not None:
+            # An unattended run (a signal or a scheduled job) never approves its own orders,
+            # not even through a standing rule: the ticket waits for the user.
+            self.queue(ticket)
+            self.journal.record(
+                "queued", {"origin": intent.source}, account_ref=account, ticket_id=ticket_id
+            )
+            return ProposalResult(
+                ticket_id,
+                "queued",
+                report,
+                message="waiting in the inbox for the user's approval",
+            )
         rule = None
-        if self.standing is not None:
+        # Signals are untrusted, so a standing rule never approves an order that came from one.
+        if self.standing is not None and not intent.source.startswith("signal:"):
             rule = self.standing.match(
                 mode=ctx.mode,
                 account_ref=account,
@@ -209,6 +226,10 @@ class OrderGate:
         return changed
 
     # -- helpers ---------------------------------------------------------------------
+    def size_buy(self, intent: OrderIntent) -> dict:
+        """The largest buy of `intent`'s symbol the sizing checks would pass right now."""
+        return max_buy_shares(self._context(intent), self.risk.limits)
+
     def _context(self, intent: OrderIntent) -> RiskContext:
         now = self._clock()
         try:

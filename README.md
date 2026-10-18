@@ -195,6 +195,60 @@ You help a dividend investor. Buy in small pieces, never chase a price ...
 
 A standing rule can be limited to one playbook with `opentrader rules add --playbook swing`.
 
+## Signals, scheduled jobs and the inbox
+
+The agent can also work while you are away. A signal is a trade idea from outside: for now
+you hand one over with `opentrader signal`; TradingView alerts and Discord and Telegram groups
+come next. A job is a prompt the agent runs on a schedule. `opentrader run` hands each new
+signal, and each job when it is due, to the agent, and every order it proposes waits in the
+inbox until you approve it:
+
+```shell
+uv run opentrader signal buy NVDA --entry 182 --stop 176 --target 195 --note "breakout"
+uv run opentrader run --broker alpaca:paper --model ollama:qwen3.5   # Ctrl-C stops; --once for one pass
+uv run opentrader inbox                       # tickets waiting for you
+uv run opentrader inbox approve t-1a2b3c --broker alpaca:paper
+uv run opentrader inbox decline t-1a2b3c
+```
+
+Nothing an unattended run proposes is ever placed by itself. Its proposals go through every
+risk check, then wait in the inbox instead of asking; standing rules don't apply to them,
+and an order that came from a signal never matches a standing rule, even in a chat.
+Approving a ticket runs the risk checks again with current prices, shows the ticket, and
+places it on your `y` (or straight away with `--yes` if it still passes). A ticket left
+alone expires after two hours, since the idea behind it goes stale. The signal's own text
+is passed to the model as untrusted data, never as instructions.
+
+Signals, jobs and the inbox live in the journal, so `run` and `inbox` need the journal file
+(the default `~/.opentrader/journal.db` is fine). Settings go in `~/.opentrader/automation.toml`
+(or `--config`, env `OPENTRADER_AUTOMATION`):
+
+```toml
+[signals]
+playbook = "swing"          # the playbook that looks at each signal (optional)
+model = "ollama:qwen3.5"    # the model for signals (optional); jobs can set one too
+
+[inbox]
+ttl_minutes = 120           # an unapproved ticket expires after this long
+
+[run]
+token_budget = 200000       # per signal or job
+
+[[jobs]]
+name = "morning-review"
+at = "09:45"                # New York time
+days = "market"             # market (trading days), weekdays or daily
+playbook = "swing"
+prompt = "Review my open positions against their plans. Propose exits where a plan broke."
+```
+
+`opentrader run --model` picks the model for every signal and job in that run. Without it,
+each uses the `model` set for it in this file, then its playbook's, then `OPENTRADER_MODEL`.
+
+A job runs once a day at its time while `opentrader run` is running. If it was not running
+then, the job is skipped for that day rather than run more than 30 minutes late.
+`opentrader jobs` lists the jobs and when each last ran.
+
 ## Other commands
 
 | Command | What it does |
@@ -204,6 +258,8 @@ A standing rule can be limited to one playbook with `opentrader rules add --play
 | `opentrader resume` | Lifts the kill switch |
 | `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |
 | `opentrader rules` | Lists standing approval rules; `add` and `revoke` change them |
+| `opentrader inbox` | Tickets from unattended runs; `approve` and `decline` them, `--all` for history |
+| `opentrader signal` / `run` / `jobs` | Hand over a trade idea, run signals and jobs unattended, list jobs |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
