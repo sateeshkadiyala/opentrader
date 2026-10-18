@@ -1439,6 +1439,12 @@ def start_webhook(journal_path: str, address: tuple[str, int]) -> WebhookServer 
         server = WebhookServer(journal_path, *address, on_signal=arrived, on_refused=refused)
     except OSError as exc:
         print(f"error: can't listen on {address[0]}:{address[1]}: {exc}", file=sys.stderr)
+        if "in use" in str(exc):
+            print(
+                f"another program has that port, often an earlier `opentrader run`; "
+                f"`lsof -i :{address[1]}` shows which, or pick another port",
+                file=sys.stderr,
+            )
         return None
     server.start()
     host, port = server.address

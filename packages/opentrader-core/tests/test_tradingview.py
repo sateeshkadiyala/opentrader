@@ -163,3 +163,15 @@ def test_run_listens_for_alerts(capsys, tmp_path):
     assert "listening for TradingView alerts on http://127.0.0.1:" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         cli.main(["run", "--webhook", "nope", "--journal", journal])
+
+
+def test_run_explains_a_port_in_use(capsys, tmp_path):
+    import socket
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        argv = ["run", "--once", "--webhook", str(port), "--journal", str(tmp_path / "j.db")]
+        assert cli.main([*argv, "--config", str(tmp_path / "none.toml")]) == 2
+    assert f"lsof -i :{port}" in capsys.readouterr().err
