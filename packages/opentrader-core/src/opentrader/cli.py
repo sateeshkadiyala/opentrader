@@ -1313,8 +1313,13 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
                 elif outcome.tickets:
                     tickets = ", ".join(outcome.tickets)
                     print(f"{stamp}  {outcome.origin}: {tickets} waiting in `opentrader inbox`")
+                elif outcome.answer.strip():
+                    print(f"{stamp}  {outcome.origin}: no order. {outcome.answer.strip()[:300]}")
                 else:
-                    print(f"{stamp}  {outcome.origin}: no order. {outcome.answer[:200]}")
+                    print(
+                        f"{stamp}  {outcome.origin}: no order, and the model gave no reason "
+                        "(`opentrader journal --all` shows what it did)"
+                    )
             if args.once:
                 return 0
             clock.sleep(max(args.every, 1))

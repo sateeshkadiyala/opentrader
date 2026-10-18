@@ -346,3 +346,19 @@ def test_jobs_lists_the_automation_file(capsys, tmp_path):
     assert "swing playbook" in out and "review: 09:45 New York, market days" in out
     config.write_text("[jobs]\nname = 1\n")
     assert cli.main(["jobs", "--config", str(config)]) == 2
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_run_says_when_the_model_passes_without_a_reason(monkeypatch, capsys, tmp_path):
+    class Gateway:
+        def complete(self, **kwargs):
+            return AssistantTurn("")
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    (tmp_path / "ABC.csv").write_text(CSV)
+    journal = str(tmp_path / "journal.db")
+    cli.main(["signal", "buy", "ABC", "--journal", journal])
+    desk = ["--data", "csv", "--data-dir", str(tmp_path), "--paper-state", ""]
+    config = str(tmp_path / "none.toml")
+    assert cli.main(["run", "--once", "--config", config, "--journal", journal, *desk]) == 0
+    assert "no order, and the model gave no reason" in capsys.readouterr().out
