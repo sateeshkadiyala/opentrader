@@ -92,6 +92,27 @@ def trade_tools(
         )
         return _result(gate.propose(intent))
 
+    @tool(Tier.READ)
+    def get_risk_limits() -> dict:
+        """The risk limits every order must pass, in dollars for this account right now.
+        Size an order inside all of them before proposing it; a proposal over any limit is
+        blocked."""
+        limits = gate.risk.limits
+        equity = gate.broker.account().equity
+        cents = Decimal("0.01")
+        return {
+            "account_equity": equity,
+            "max_order_value": limits.max_order_notional,
+            "max_position_value": (equity * limits.max_position_pct / 100).quantize(cents),
+            "max_loss_at_stop": (equity * limits.max_risk_per_trade_pct / 100).quantize(cents),
+            "stop_loss_required_on_buys": limits.require_stop_loss,
+            "max_open_positions": limits.max_open_positions,
+            "max_orders_per_day": limits.max_orders_per_day,
+            "note": "shares <= max_order_value / price, <= max_position_value / price "
+            "(less any shares already held), and <= max_loss_at_stop / (price - stop); "
+            "use the smallest",
+        }
+
     @tool(Tier.TRADE)
     def cancel_order(order_id: str) -> dict:
         """Cancel an open order. The user approves the cancel first.
@@ -101,4 +122,4 @@ def trade_tools(
         """
         return to_jsonable(gate.cancel(order_id))
 
-    return [propose_order, cancel_order]
+    return [propose_order, get_risk_limits, cancel_order]

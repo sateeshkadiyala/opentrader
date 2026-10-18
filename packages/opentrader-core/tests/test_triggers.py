@@ -362,3 +362,11 @@ def test_run_says_when_the_model_passes_without_a_reason(monkeypatch, capsys, tm
     config = str(tmp_path / "none.toml")
     assert cli.main(["run", "--once", "--config", config, "--journal", journal, *desk]) == 0
     assert "no order, and the model gave no reason" in capsys.readouterr().out
+
+
+def test_get_risk_limits_gives_the_agent_dollar_limits():
+    gate, _, _, _ = queued_gate()
+    tool = next(t for t in trade_tools(gate, "paper:main") if t.__name__ == "get_risk_limits")
+    limits = tool()
+    assert limits["account_equity"] == D(100_000) and limits["max_order_value"] == D(10_000)
+    assert limits["max_position_value"] == D(25_000) and limits["max_loss_at_stop"] == D(2_000)
