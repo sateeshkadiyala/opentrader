@@ -12,12 +12,11 @@ Use this when the user asks how many shares to buy, or before proposing any new 
    not a round number of dollars. If there is no stop, ask for one before sizing.
 3. Use the user's risk per trade. If they have not said, use 1% of equity and say so.
 4. Call `position_size` with the equity, risk percent, entry and stop.
-5. Call `get_risk_limits` and size down to fit every limit: the shares can be at most
-   `max_order_value / price`, at most `max_position_value / price` less shares already held,
-   and at most `max_loss_at_stop / (price - stop)`. Use the smallest of these and the
-   `position_size` result. If it is more than the buying power, size down to what the
-   account can pay for. Size from the current quote, not the signal's entry, for a market buy.
+5. Call `get_risk_limits` with the symbol and the stop (and the limit price for a limit
+   buy). Its `buy.max_shares` is the most the risk checks will pass, priced the way they
+   price it (the live ask for a market buy, which can be far from the last trade outside
+   market hours). Buy the smaller of that and the `position_size` result.
 6. Report the shares, the dollar risk if the stop is hit, and the position's share of equity.
-   If a limit cut the size, say which one.
+   If a limit cut the size, say which one (`buy.limited_by`).
 
 Round shares down, never up. Sizing is arithmetic, not advice: it says how much, not whether.

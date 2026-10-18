@@ -370,3 +370,31 @@ def test_get_risk_limits_gives_the_agent_dollar_limits():
     limits = tool()
     assert limits["account_equity"] == D(100_000) and limits["max_order_value"] == D(10_000)
     assert limits["max_position_value"] == D(25_000) and limits["max_loss_at_stop"] == D(2_000)
+
+
+def test_max_shares_uses_the_price_the_checks_use():
+    class WideAsk(Prices):  # a weekend quote: the ask far above the last trade
+        def quote(self, instrument):
+            return Quote(instrument, D("214.50"), D("227.70"), D(215), NOW)
+
+    clock = Clock()
+    data = WideAsk()
+    journal = Journal(clock=clock)
+    gate = OrderGate(
+        PaperBroker(data, clock=clock), data, journal, None, lambda t: True, clock=clock
+    )
+    tool = next(t for t in trade_tools(gate, "paper:main") if t.__name__ == "get_risk_limits")
+    buy_info = tool(symbol="NVDA", stop_loss=208)["buy"]
+    assert buy_info["max_shares"] == 43 and buy_info["limited_by"] == "max_order_value"
+    assert buy_info["priced_at"] == D("227.70") and buy_info["priced_from"] == "the live quote"
+
+    def propose(qty):
+        intent = OrderIntent(
+            "paper:main", Instrument("NVDA"), Side.BUY, D(qty), OrderType.MARKET, stop_loss=D(208)
+        )
+        return gate.propose(intent).outcome
+
+    assert propose(44) == "blocked" and propose(43) == "submitted"
+    assert tool(symbol="NVDA", stop_loss=230)["buy"]["error"].startswith("stop-loss 230")
+    tight = tool(symbol="NVDA", stop_loss=227, limit_price=228)["buy"]
+    assert tight["limited_by"] == "max_order_value" and tight["priced_from"] == "your limit price"

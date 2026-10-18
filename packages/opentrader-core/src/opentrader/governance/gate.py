@@ -24,7 +24,7 @@ from ..core.models import Order, OrderIntent, OrderStatus
 from ..core.ports import BrokerPort, MarketDataPort
 from ..journal import Journal
 from .calendar import MARKET_TZ
-from .risk import RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule
+from .risk import RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule, max_buy_shares
 from .standing import StandingRule, StandingRules
 
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
@@ -226,6 +226,10 @@ class OrderGate:
         return changed
 
     # -- helpers ---------------------------------------------------------------------
+    def size_buy(self, intent: OrderIntent) -> dict:
+        """The largest buy of `intent`'s symbol the sizing checks would pass right now."""
+        return max_buy_shares(self._context(intent), self.risk.limits)
+
     def _context(self, intent: OrderIntent) -> RiskContext:
         now = self._clock()
         try:
