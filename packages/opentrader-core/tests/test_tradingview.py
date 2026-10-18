@@ -148,6 +148,8 @@ def test_alerts_commands(capsys, tmp_path):
     template = json.loads(re.search(r"^  (\{.*\})$", out, re.M).group(1))
     assert template["alert"] == "spy-dip" and template["ticker"] == "{{ticker}}"
     assert Alerts(Journal(journal)).verify("spy-dip", template["secret"]) is not None
+    curl = json.loads(re.search(r"-d '(\{.*\})'$", out, re.M).group(1))
+    assert curl["secret"] == template["secret"] and curl["ticker"] == "QQQ"
     assert cli.main(["alerts", "--journal", journal]) == 0
     assert "spy-dip: QQQ, SPY" in capsys.readouterr().out
     assert cli.main([*add, "--journal", journal]) == 2

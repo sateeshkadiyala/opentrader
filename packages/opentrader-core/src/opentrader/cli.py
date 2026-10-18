@@ -1399,6 +1399,19 @@ def add_alert(args: argparse.Namespace, journal_path: str | None) -> int:
     print("  " + message_template(args.name, secret, args.side))
     print(f"\nand set the alert's webhook URL to your tunnel's address plus {WEBHOOK_PATH}.")
     print("Then run `opentrader run --webhook 8765`; see the README for the tunnel.")
+    symbol = min(symbols) if symbols else "SPY"
+    test = json.dumps(
+        {
+            "alert": args.name,
+            "secret": secret,
+            "ticker": symbol,
+            "action": args.side,
+            "time": "test-1",
+            "message": "a test alert from curl",
+        }
+    )
+    print("\nTo test it without TradingView, while the run is going (change time for each try):\n")
+    print(f"  curl -X POST http://127.0.0.1:8765{WEBHOOK_PATH} -d '{test}'")
     return 0
 
 
