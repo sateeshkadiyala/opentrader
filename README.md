@@ -249,6 +249,45 @@ A job runs once a day at its time while `opentrader run` is running. If it was n
 then, the job is skipped for that day rather than run more than 30 minutes late.
 `opentrader jobs` lists the jobs and when each last ran.
 
+## TradingView alerts
+
+A TradingView alert can send a signal straight to `opentrader run`. Each alert gets its own
+name and secret:
+
+```shell
+uv run opentrader alerts add nvda-breakout --symbol NVDA --note "20-day high"
+```
+
+This prints the secret once, inside the alert message to paste into TradingView:
+
+```json
+{"alert": "nvda-breakout", "secret": "...", "ticker": "{{ticker}}", "action": "buy",
+ "price": "{{close}}", "stop": "", "target": "", "time": "{{timenow}}", "message": ""}
+```
+
+Fill in `stop` and `target` (or leave them empty), and put anything else the agent should
+know in `message`. `action` can be buy, sell, long or short, or `{{strategy.order.action}}`
+for a strategy alert.
+
+Then start the run with the webhook on:
+
+```shell
+uv run opentrader run --webhook 8765 --broker alpaca:paper --model ollama:qwen3.5
+```
+
+It listens on `127.0.0.1:8765` only. TradingView can only post to a public `https://` address,
+so give it one with a tunnel, for example `cloudflared tunnel --url http://localhost:8765`, and
+set the alert's webhook URL to the tunnel's address plus `/tradingview`. TradingView's webhook
+alerts need a paid plan and two-factor sign-in on your TradingView account.
+
+The webhook accepts a body only for a live alert with the right secret, and only for the
+alert's symbols if it was given any. It queues the alert as a signal and answers right away;
+the agent looks at it on the run's next pass, and any order it proposes waits in the inbox
+like any other signal's. Repeats of the same alert (same name, time, ticker and action) are
+ignored. Only a hash of each secret is kept, and the message text reaches the model as
+untrusted data. `opentrader alerts` lists the alerts, and `opentrader alerts revoke
+nvda-breakout` turns one off; adding it again gives it a new secret.
+
 ## Other commands
 
 | Command | What it does |
@@ -260,6 +299,7 @@ then, the job is skipped for that day rather than run more than 30 minutes late.
 | `opentrader rules` | Lists standing approval rules; `add` and `revoke` change them |
 | `opentrader inbox` | Tickets from unattended runs; `approve` and `decline` them, `--all` for history |
 | `opentrader signal` / `run` / `jobs` | Hand over a trade idea, run signals and jobs unattended, list jobs |
+| `opentrader alerts` | TradingView alerts that can send signals; `add` and `revoke` change them |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |

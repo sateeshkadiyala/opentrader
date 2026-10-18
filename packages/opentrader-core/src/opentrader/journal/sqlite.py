@@ -57,10 +57,11 @@ class Journal:
         *,
         session_id: str | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        check_same_thread: bool = True,
     ) -> None:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(path))
+        self._db = sqlite3.connect(str(path), check_same_thread=check_same_thread)
         self._db.executescript(SCHEMA)
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self._clock = clock
