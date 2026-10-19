@@ -7,12 +7,12 @@ from decimal import Decimal
 from typing import Any
 
 from ..connectors.tools import instrument, to_jsonable
-from ..core.models import OrderIntent, OrderType, Side, TimeInForce
+from ..core.models import AssetClass, OrderIntent, OrderType, Side, TimeInForce
 from ..tools.registry import Tier, tool
 from .gate import OrderGate, ProposalResult
 
 # Trade tools whose approval happens inside the gate, after the risk checks.
-GATE_APPROVED = frozenset({"propose_order"})
+GATE_APPROVED = frozenset({"propose_order", "propose_option_order"})
 
 
 def _result(res: ProposalResult) -> dict[str, Any]:
@@ -68,6 +68,8 @@ def trade_tools(
             take_profit: Buys only: sell all the shares if the price rises to this level.
             rationale: One or two sentences on why, shown on the ticket and kept in the journal.
         """
+        if instrument(symbol).option is not None:
+            raise ValueError("that is an option contract; use propose_option_order")
         kind = OrderType(order_type.lower())
         if kind not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
             raise ValueError("only market, limit and stop orders can be proposed for now")
@@ -92,6 +94,48 @@ def trade_tools(
         )
         return _result(gate.propose(intent))
 
+    @tool(Tier.TRADE)
+    def propose_option_order(
+        contract: str,
+        side: str,
+        contracts: int,
+        limit_price: float,
+        rationale: str = "",
+    ) -> dict:
+        """Buy or sell an option contract at a limit price. Risk checks run first, then the
+        user approves the ticket. Prices are per share: one contract is 100 shares, so a limit
+        of 2.50 is $250 a contract.
+
+        buy opens a long call or put (the whole premium can be lost), or buys back a short.
+        sell closes a long, or writes a covered call (100 shares held per contract) or a
+        cash-secured put (strike x 100 per contract set aside). Naked options are refused.
+        Find contracts with get_option_chain; check max_contracts with get_risk_limits.
+
+        Args:
+            contract: The OCC symbol, for example AAPL250117C00190000.
+            side: buy or sell.
+            contracts: Number of contracts, a whole number.
+            limit_price: Price per share, usually near the middle of the bid and ask.
+            rationale: One or two sentences on why, shown on the ticket and kept in the journal.
+        """
+        inst = instrument(contract)
+        if inst.option is None:
+            raise ValueError(f"{contract!r} is not an option symbol like AAPL250117C00190000")
+        if isinstance(contracts, bool) or int(contracts) != contracts or contracts < 1:
+            raise ValueError("contracts must be a whole number, 1 or more")
+        intent = OrderIntent(
+            account_ref,
+            inst,
+            Side(side.lower()),
+            Decimal(int(contracts)),
+            OrderType.LIMIT,
+            limit_price=Decimal(str(limit_price)),
+            time_in_force=TimeInForce.DAY,  # brokers take options as day orders only
+            rationale=rationale,
+            source=source,
+        )
+        return _result(gate.propose(intent))
+
     @tool(Tier.READ)
     def get_risk_limits(
         symbol: str | None = None,
@@ -101,10 +145,11 @@ def trade_tools(
         """The risk limits every order must pass, in dollars for this account right now. Give
         a symbol (and the stop-loss, and the limit price for a limit buy) to also get
         max_shares: the largest buy that passes the sizing checks, priced exactly as they will
-        price it. Propose at most that many shares; a bigger proposal is blocked.
+        price it. Propose at most that many shares; a bigger proposal is blocked. For an option
+        contract (its OCC symbol and limit price) it gives max_contracts instead.
 
         Args:
-            symbol: Ticker of a planned buy, for example NVDA.
+            symbol: Ticker of a planned buy, for example NVDA, or an option contract.
             stop_loss: The planned buy's stop-loss price.
             limit_price: The planned buy's limit price; leave out for a market buy.
         """
@@ -120,6 +165,14 @@ def trade_tools(
             "max_open_positions": limits.max_open_positions,
             "max_orders_per_day": limits.max_orders_per_day,
         }
+        if AssetClass.OPTION in limits.asset_classes:
+            out["options"] = {
+                "max_long_premium": (equity * limits.max_options_pct / 100).quantize(cents),
+                "covered_calls_and_cash_secured_puts": limits.allow_covered_options,
+                "open_on_expiry_day": limits.allow_same_day_expiry,
+            }
+        else:
+            out["options"] = "not allowed on this account"
         if symbol:
             probe = OrderIntent(
                 account_ref,
@@ -142,4 +195,7 @@ def trade_tools(
         """
         return to_jsonable(gate.cancel(order_id))
 
-    return [propose_order, get_risk_limits, cancel_order]
+    tools = [propose_order, get_risk_limits, cancel_order]
+    if AssetClass.OPTION in gate.risk.limits.asset_classes:
+        tools.insert(1, propose_option_order)
+    return tools

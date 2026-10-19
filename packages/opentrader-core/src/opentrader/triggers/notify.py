@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from ..core.models import Account, Position, Quote
+from ..core.options import describe_contract, multiplier
 from ..core.ports import Action, Notification, Notifier, Reply, ReplyChannel
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..journal import Journal
@@ -35,7 +36,7 @@ def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
     qty = f"{i.quantity.normalize():f}"
     how = f"limit {i.limit_price}" if i.limit_price is not None else i.order_type.value
     est = f", about ${item.est_notional:,.2f}" if item.est_notional is not None else ""
-    lines = [f"{i.side.value.upper()} {qty} {i.instrument.symbol} {how}{est}"]
+    lines = [f"{i.side.value.upper()} {qty} {describe_contract(i.instrument)} {how}{est}"]
     stops = [
         f"{name} {value}"
         for name, value in (("stop-loss", i.stop_loss), ("take-profit", i.take_profit))
@@ -239,15 +240,16 @@ def morning_brief(
             lines.append(f"Positions ({len(positions)}):")
         for p in positions:
             qty = f"{p.quantity.normalize():f}"
-            line = f"  {p.instrument.symbol} {qty} @ {p.avg_price}"
+            line = f"  {describe_contract(p.instrument)} {qty} @ {p.avg_price}"
             quote = quotes.get(p.instrument.symbol)
             # what closing would get: the bid for a long, the ask for a short
             last = (quote.last or (quote.bid if p.quantity > 0 else quote.ask)) if quote else None
+            mult = multiplier(p.instrument)
             if last is None and p.market_value is not None and p.quantity:
-                last = p.market_value / p.quantity
+                last = p.market_value / p.quantity / mult
             if last is not None:
-                pnl = (last - p.avg_price) * p.quantity
-                cost = abs(p.quantity) * p.avg_price
+                pnl = (last - p.avg_price) * p.quantity * mult
+                cost = abs(p.quantity) * p.avg_price * mult
                 pct = pnl / cost if cost else Decimal(0)
                 line += f", now {last:.2f}, {_signed(pnl)} ({pct:+.1%})"
             lines.append(line)

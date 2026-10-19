@@ -155,6 +155,11 @@ class OrderIntent:
             raise ValueError(f"{self.order_type.value} orders need a limit price, others must not")
         if needs_stop != (self.stop_price is not None):
             raise ValueError(f"{self.order_type.value} orders need a stop price, others must not")
+        if self.instrument.asset_class is AssetClass.OPTION:
+            if self.quantity != self.quantity.to_integral_value():
+                raise ValueError("options trade in whole contracts")
+            if self.bracketed:
+                raise ValueError("a stop-loss or take-profit can't be attached to an option")
         if self.bracketed:
             if self.side is not Side.BUY:
                 raise ValueError("a stop-loss or take-profit can only be attached to a buy")

@@ -52,6 +52,7 @@ from .connectors import (
 from .connectors.credentials import env_names
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, Side, Timeframe
+from .core.options import OptionsDataPort, describe_contract
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
     GATE_APPROVED,
@@ -217,7 +218,7 @@ def format_ticket(ticket: Ticket) -> str:
         where += f", {ticket.playbook} playbook"
     lines = [
         f"  Order ticket {ticket.ticket_id} ({where})",
-        f"    {i.side.value.upper()} {qty} {i.instrument.symbol} {how}{est}",
+        f"    {i.side.value.upper()} {qty} {describe_contract(i.instrument)} {how}{est}",
     ]
     if i.bracketed:
         legs = []
@@ -1281,6 +1282,60 @@ def run_backtest_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def show_options(args: argparse.Namespace) -> int:
+    """An option chain around the stock's price, as the agent's get_option_chain sees it."""
+    from .connectors.tools import option_tools
+
+    try:
+        data = open_data(args.data, args.data_dir, args.broker)
+    except SetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(data, OptionsDataPort):
+        print(f"error: the {args.data or 'chosen'} data feed has no option chains", file=sys.stderr)
+        return 1
+    symbol = args.symbol.strip().upper()
+    get_expirations, get_chain = option_tools(data)
+    try:
+        expirations = get_expirations(symbol)
+        if not expirations:
+            print(f"no listed options for {symbol}")
+            return 0
+        expiry = args.expiry.isoformat() if args.expiry else expirations[0]
+        if expiry not in expirations:
+            print(f"error: no {symbol} options expire on {expiry}", file=sys.stderr)
+            print("expirations: " + ", ".join(expirations[:12]), file=sys.stderr)
+            return 1
+        chain = get_chain(symbol, expiry, args.right, args.strikes)
+    except Exception as exc:
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    spot = chain.get("underlying_price") or "?"
+    print(f"{symbol} at {spot}, options expiring {expiry} (prices per share; x100 a contract)")
+    later = [e for e in expirations if e != expiry][:6]
+    if later:
+        print("  other expirations: " + ", ".join(later))
+    for kind in ("calls", "puts"):
+        rows = chain.get(kind)
+        if rows is None:
+            continue
+        print(kind)
+        head = ("strike", "bid", "ask", "last")
+        print(
+            f"  {'contract':<22}"
+            + "".join(f"{h:>9}" for h in head)
+            + f"{'vol':>8}{'OI':>9}{'IV':>8}"
+        )
+        for r in rows:
+            iv = f"{float(r['implied_volatility']):.0%}" if r.get("implied_volatility") else ""
+            print(
+                f"  {r['contract']:<22}{r['strike']:>9}{r['bid'] or '-':>9}{r['ask'] or '-':>9}"
+                f"{r['last'] or '-':>9}{r.get('volume', ''):>8}{r.get('open_interest', ''):>9}"
+                f"{iv:>8}"
+            )
+    return 0
+
+
 def list_strategies() -> int:
     for name, cls in STRATEGIES.items():
         print(f"{name:<10} {cls.summary}")
@@ -1328,7 +1383,8 @@ def _describe(item: InboxItem, now: datetime) -> str:
         stops.append(f"stop-loss {i.stop_loss}")
     if i.take_profit is not None:
         stops.append(f"take-profit {i.take_profit}")
-    line = f"{item.ticket_id}  {i.side.value.upper()} {qty} {i.instrument.symbol} {how}{est}"
+    what = describe_contract(i.instrument)
+    line = f"{item.ticket_id}  {i.side.value.upper()} {qty} {what} {how}{est}"
     if stops:
         line += f" ({', '.join(stops)})"
     where = f"from {item.origin}" + (f", {item.playbook} playbook" if item.playbook else "")
@@ -2551,6 +2607,16 @@ def main(argv: list[str] | None = None) -> int:
     bt_cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
     bt_cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
     bt_cmd.add_argument("--risk", default=risk_default)
+    options_cmd = sub.add_parser("options", help="show a stock's option chain")
+    options_cmd.add_argument("symbol", help="the stock, such as AAPL")
+    options_cmd.add_argument("--expiry", type=_day, help="YYYY-MM-DD (default: the nearest)")
+    options_cmd.add_argument("--right", choices=["call", "put", "both"], default="both")
+    options_cmd.add_argument("--strikes", type=int, default=8, help="per side, near the price")
+    options_cmd.add_argument(
+        "--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER
+    )
+    options_cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
+    options_cmd.add_argument("--data-dir", help=argparse.SUPPRESS)
     brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
     desk_flags(brief_cmd)
     brief_cmd.add_argument("--journal", default=journal_default)
@@ -2636,6 +2702,8 @@ def main(argv: list[str] | None = None) -> int:
         return show_journal(path, args.limit, args.ticket, args.all)
     if args.command == "chats":
         return list_chats(args.ref)
+    if args.command == "options":
+        return show_options(args)
     if args.command == "backtest":
         if args.strategy == "list":
             return list_strategies()

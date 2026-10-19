@@ -23,6 +23,7 @@ from typing import Any
 from ..core.models import (
     Account,
     AssetClass,
+    OptionRight,
     Order,
     OrderIntent,
     OrderType,
@@ -30,7 +31,8 @@ from ..core.models import (
     Quote,
     Side,
 )
-from .calendar import MarketCalendar
+from ..core.options import expiry_date, multiplier, underlying_of
+from .calendar import MARKET_TZ, MarketCalendar
 
 # The loosest each limit may be set, whatever risk.toml says.
 HARD_LIMITS: dict[str, Decimal] = {
@@ -42,6 +44,8 @@ HARD_LIMITS: dict[str, Decimal] = {
     "price_band_pct": Decimal("20"),
     "max_quote_age_minutes": Decimal("240"),
     "max_risk_per_trade_pct": Decimal("25"),
+    "max_options_pct": Decimal("100"),
+    "option_price_band_pct": Decimal("50"),
 }
 
 
@@ -64,6 +68,11 @@ class RiskLimits:
     max_quote_age_minutes: int = 15
     max_risk_per_trade_pct: Decimal = Decimal("2")  # of equity, lost if the stop-loss is hit
     require_stop_loss: bool = False  # refuse buys that come without a stop-loss
+    # Options, once "option" is in asset_classes:
+    max_options_pct: Decimal = Decimal("10")  # long option premium held, as % of equity
+    option_price_band_pct: Decimal = Decimal("20")  # limit distance from the bid/ask midpoint
+    allow_covered_options: bool = True  # write covered calls and cash-secured puts
+    allow_same_day_expiry: bool = False  # open positions in contracts expiring today
 
     def __post_init__(self) -> None:
         for name, cap in HARD_LIMITS.items():
@@ -129,7 +138,7 @@ class RiskLimits:
             if f.name not in data:
                 continue
             mine, theirs = getattr(self, f.name), getattr(other, f.name)
-            if f.name == "allow_live":
+            if f.name.startswith("allow_"):  # permissions: a playbook can only take away
                 values[f.name] = mine and theirs
             elif isinstance(mine, bool):
                 values[f.name] = mine or theirs
@@ -204,9 +213,26 @@ class RiskContext:
         return self.reference_price
 
     @property
+    def multiplier(self) -> int:
+        return multiplier(self.intent.instrument)
+
+    @property
     def notional(self) -> Decimal | None:
         price = self.order_price
-        return None if price is None else price * self.intent.quantity
+        return None if price is None else price * self.intent.quantity * self.multiplier
+
+    @property
+    def is_option(self) -> bool:
+        return self.intent.instrument.option is not None
+
+    def held_quantity(self, symbol: str) -> Decimal:
+        held = self.held(symbol)
+        return held.quantity if held is not None else Decimal(0)
+
+    def opens(self) -> bool:
+        """Whether the order opens or adds to a position, rather than closing one."""
+        held = self.held_quantity(self.intent.instrument.symbol)
+        return held == 0 or (held > 0) == (self.intent.side is Side.BUY)
 
     def held(self, symbol: str) -> Position | None:
         return next((p for p in self.positions if p.instrument.symbol == symbol), None)
@@ -267,11 +293,13 @@ def check_account_mode(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 def check_instrument(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     inst = ctx.intent.instrument
     if inst.asset_class not in limits.asset_classes:
-        return CheckResult("instrument", False, f"{inst.asset_class.value} is not allowed")
-    if inst.symbol in limits.blocked_symbols:
-        return CheckResult("instrument", False, f"{inst.symbol} is on the block list")
-    if limits.symbols and inst.symbol not in limits.symbols:
-        return CheckResult("instrument", False, f"{inst.symbol} is not on the allow list")
+        hint = ' (add "option" to asset_classes in risk.toml)' if ctx.is_option else ""
+        return CheckResult("instrument", False, f"{inst.asset_class.value} is not allowed{hint}")
+    symbol = underlying_of(inst)  # an option is allowed or blocked with its stock
+    if symbol in limits.blocked_symbols:
+        return CheckResult("instrument", False, f"{symbol} is on the block list")
+    if limits.symbols and symbol not in limits.symbols:
+        return CheckResult("instrument", False, f"{symbol} is not on the allow list")
     return CheckResult("instrument", True)
 
 
@@ -299,14 +327,21 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
                 "trigger at once",
             )
         return CheckResult("price", True, f"stop {i.stop_price}, quote {ref}")
+    if ctx.is_option and (limit is None or i.order_type is not OrderType.LIMIT):
+        return CheckResult("price", False, "options need a limit price; their spreads are wide")
     if limit is None or ctx.intent.order_type is not OrderType.LIMIT:
         return CheckResult("price", True, f"quote {ref}")
+    band = limits.price_band_pct
+    q = ctx.quote
+    if ctx.is_option and q is not None:
+        # An option's fair price is near the middle of a wide spread, not at the ask.
+        band = limits.option_price_band_pct
+        if q.bid and q.ask and q.ask >= q.bid:
+            ref = (q.bid + q.ask) / 2
     off = abs(limit - ref) / ref * 100
-    if off > limits.price_band_pct:
+    if off > band:
         return CheckResult(
-            "price",
-            False,
-            f"limit {limit} is {off:.1f}% from the quote {ref} (band {limits.price_band_pct}%)",
+            "price", False, f"limit {limit} is {off:.1f}% from the quote {ref} (band {band}%)"
         )
     return CheckResult("price", True, f"limit {limit} within {off:.1f}% of {ref}")
 
@@ -343,6 +378,23 @@ def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     entry = ctx.order_price
     if entry is None:
         return CheckResult("risk_at_stop", False, "cannot value the order without a price")
+    if ctx.is_option:
+        if not ctx.opens():
+            return CheckResult("risk_at_stop", True, "closes a short option")
+        # A bought option can expire worthless: the whole premium is the risk.
+        risk = ctx.notional or Decimal(0)
+        equity = ctx.account.equity
+        if equity <= 0:
+            return CheckResult("risk_at_stop", False, "cannot size against zero equity")
+        pct = risk / equity * 100
+        if pct > limits.max_risk_per_trade_pct:
+            return CheckResult(
+                "risk_at_stop",
+                False,
+                f"the premium {_money(risk)} ({pct:.2f}% of equity) can all be lost; the limit "
+                f"is {limits.max_risk_per_trade_pct}%",
+            )
+        return CheckResult("risk_at_stop", True, f"premium at risk {_money(risk)} ({pct:.2f}%)")
     if i.take_profit is not None and i.take_profit <= entry:
         return CheckResult(
             "risk_at_stop", False, f"take-profit {i.take_profit} is not above the entry {entry}"
@@ -387,17 +439,20 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
     """The most whole shares a buy can be and still pass the sizing checks, priced exactly as
     the checks will price it. `ctx.intent` supplies the symbol, the limit price and the
     stop-loss; its quantity is ignored."""
-    price = ctx.order_price
-    if price is None or price <= 0:
+    unit = ctx.order_price
+    if unit is None or unit <= 0:
         return {"error": "no price for this symbol, so a buy can't be sized"}
+    mult = ctx.multiplier
+    price = unit * mult  # what one share, or one contract, costs
     equity = ctx.account.equity
     symbol = ctx.intent.instrument.symbol
     held = ctx.held(symbol)
-    current = (held.market_value or held.avg_price * held.quantity) if held else Decimal(0)
+    current = _value(held) if held else Decimal(0)
     pending = sum(
         # valued as check_position_size values them: an open market buy at the live price
-        (o.intent.limit_price or ctx.reference_price or price)
+        (o.intent.limit_price or ctx.reference_price or unit)
         * (o.intent.quantity - o.filled_quantity)
+        * mult
         for o in ctx.open_buys(symbol)
     )
     caps = {
@@ -406,18 +461,51 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
         "buying_power": ctx.account.buying_power / price,
     }
     stop = ctx.intent.stop_loss
-    if stop is not None:
-        if stop >= price:
-            return {"error": f"stop-loss {stop} is not below the price {price}"}
-        caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / (price - stop)
+    if ctx.is_option:
+        caps["max_premium_at_risk"] = equity * limits.max_risk_per_trade_pct / 100 / price
+        caps["max_options_exposure"] = (
+            equity * limits.max_options_pct / 100 - _long_premium(ctx)
+        ) / price
+    elif stop is not None:
+        if stop >= unit:
+            return {"error": f"stop-loss {stop} is not below the price {unit}"}
+        caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / (unit - stop)
     shares = {name: max(int(cap), 0) for name, cap in caps.items()}
     binding = min(shares, key=lambda name: shares[name])
-    return {
-        "max_shares": shares[binding],
+    out: dict[str, Any] = {
+        "max_contracts" if ctx.is_option else "max_shares": shares[binding],
         "limited_by": binding,
-        "priced_at": price,
+        "priced_at": unit,
         "priced_from": "your limit price" if ctx.intent.limit_price else "the live quote",
     }
+    if ctx.is_option:
+        out["contract_multiplier"] = mult
+    return out
+
+
+def _value(p: Position) -> Decimal:
+    """What a position is worth: the broker's market value, else its cost."""
+    if p.market_value is not None:
+        return p.market_value
+    return p.avg_price * p.quantity * multiplier(p.instrument)
+
+
+def _long_premium(ctx: RiskContext) -> Decimal:
+    """Long options held plus open option buys, at market value or limit price."""
+    held = sum(
+        (_value(p) for p in ctx.positions if p.instrument.option is not None and p.quantity > 0),
+        Decimal(0),
+    )
+    pending = Decimal(0)
+    for o in ctx.open_buys():
+        if o.intent.instrument.option is None:
+            continue
+        held_now = ctx.held_quantity(o.intent.instrument.symbol)
+        if held_now < 0:
+            continue  # buying back a short
+        price = o.intent.limit_price or Decimal(0)
+        pending += price * (o.intent.quantity - o.filled_quantity) * multiplier(o.intent.instrument)
+    return held + pending
 
 
 def check_buying_power(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
@@ -441,7 +529,9 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult("position_size", False, "cannot size against zero equity")
     symbol = ctx.intent.instrument.symbol
     held = ctx.held(symbol)
-    current = (held.market_value or held.avg_price * held.quantity) if held else Decimal(0)
+    if held is not None and held.quantity < 0:
+        return CheckResult("position_size", True, "buys back a short")
+    current = _value(held) if held else Decimal(0)
     # Resting buys in the same symbol count too; otherwise several small limit orders could
     # add up to a position far over the limit once they fill.
     pending = Decimal(0)
@@ -449,7 +539,7 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         price = order.intent.limit_price or ctx.reference_price
         if price is None:
             return CheckResult("position_size", False, "cannot value open orders without a price")
-        pending += price * (order.intent.quantity - order.filled_quantity)
+        pending += price * (order.intent.quantity - order.filled_quantity) * ctx.multiplier
     pct = (current + pending + notional) / equity * 100
     if pct > limits.max_position_pct:
         return CheckResult(
@@ -473,6 +563,102 @@ def check_open_positions(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
                 f"already {len(symbols)} positions, counting open buy orders",
             )
     return CheckResult("open_positions", True)
+
+
+def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """Options only: no expired contracts, no new positions on expiry day unless allowed, no
+    flipping a position through zero, and writing only covered calls and cash-secured puts."""
+    option = ctx.intent.instrument.option
+    if option is None:
+        return CheckResult("option", True, "not an option")
+    i = ctx.intent
+    today = ctx.now.astimezone(MARKET_TZ).date()
+    expiry = expiry_date(option)
+    if expiry < today:
+        return CheckResult("option", False, f"the contract expired on {expiry}")
+    held = ctx.held_quantity(i.instrument.symbol)
+    if not ctx.opens():
+        if i.quantity > abs(held):
+            return CheckResult(
+                "option",
+                False,
+                f"holding {abs(held):f} contracts; {i.side.value} at most that many to close "
+                "(an order can't close and open at once)",
+            )
+        return CheckResult("option", True, f"closes {i.quantity:f} of {abs(held):f} contracts")
+    if expiry == today and not limits.allow_same_day_expiry:
+        return CheckResult(
+            "option",
+            False,
+            "it expires today; set allow_same_day_expiry in risk.toml to open such positions",
+        )
+    if i.side is Side.BUY:
+        return CheckResult("option", True, f"buys to open, expires {expiry}")
+    # Selling to open: writing a contract.
+    if not limits.allow_covered_options:
+        return CheckResult("option", False, "writing options is turned off (allow_covered_options)")
+    mult = ctx.multiplier
+    shorts = [
+        p
+        for p in ctx.positions
+        if p.instrument.option is not None
+        and p.quantity < 0
+        and p.instrument.option.underlying == option.underlying
+        and p.instrument.option.right is option.right
+    ]
+    open_writes = [
+        o
+        for o in ctx.open_orders
+        if o.intent.side is Side.SELL
+        and o.intent.instrument.option is not None
+        and o.intent.instrument.option.underlying == option.underlying
+        and o.intent.instrument.option.right is option.right
+        and ctx.held_quantity(o.intent.instrument.symbol) <= 0
+    ]
+    if option.right is OptionRight.CALL:
+        shares = ctx.held_quantity(option.underlying)
+        covering = sum((-p.quantity * multiplier(p.instrument) for p in shorts), Decimal(0)) + sum(
+            (
+                (o.intent.quantity - o.filled_quantity) * multiplier(o.intent.instrument)
+                for o in open_writes
+            ),
+            Decimal(0),
+        )
+        free = shares - covering
+        need = i.quantity * mult
+        if need > free:
+            return CheckResult(
+                "option",
+                False,
+                f"a covered call needs {need:f} shares of {option.underlying}; {max(free, 0):f} "
+                "are free (naked calls are never allowed)",
+            )
+        return CheckResult("option", True, f"covered by {need:f} shares of {option.underlying}")
+    need = option.strike * mult * i.quantity
+    if need > ctx.account.buying_power:
+        return CheckResult(
+            "option",
+            False,
+            f"a cash-secured put needs {_money(need)} set aside; buying power is "
+            f"{_money(ctx.account.buying_power)} (naked puts are never allowed)",
+        )
+    return CheckResult("option", True, f"secured by {_money(need)} of cash")
+
+
+def check_options_exposure(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    if not ctx.is_option or ctx.intent.side is not Side.BUY or not ctx.opens():
+        return CheckResult("options_exposure", True, "not an option buy")
+    notional, equity = ctx.notional, ctx.account.equity
+    if notional is None or equity <= 0:
+        return CheckResult("options_exposure", False, "cannot value the order")
+    pct = (_long_premium(ctx) + notional) / equity * 100
+    if pct > limits.max_options_pct:
+        return CheckResult(
+            "options_exposure",
+            False,
+            f"long options would be {pct:.1f}% of equity; the limit is {limits.max_options_pct}%",
+        )
+    return CheckResult("options_exposure", True, f"long options {pct:.1f}% of equity")
 
 
 def check_orders_per_day(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
@@ -527,6 +713,8 @@ BUILTIN_RULES: tuple[RiskRule, ...] = (
     check_order_notional,
     check_buying_power,
     check_position_size,
+    check_option,
+    check_options_exposure,
     check_open_positions,
     check_orders_per_day,
     check_daily_loss,

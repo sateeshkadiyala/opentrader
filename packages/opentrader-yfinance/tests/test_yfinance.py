@@ -134,3 +134,50 @@ def test_quote_time_is_the_last_trade_not_now():
 
     with pytest.raises(LookupError, match="no recent trades"):
         YFinanceMarketData(NoTrades).quote(AAPL)
+
+
+class OptionsTicker(FakeTicker):
+    options = ("2026-11-20", "2026-12-18")
+
+    def option_chain(self, expiry):
+        def frame(strikes, prefix):
+            return pd.DataFrame(
+                {
+                    "contractSymbol": [f"{prefix}{s}" for s in strikes],
+                    "strike": strikes,
+                    "lastPrice": [2.5, 1.0],
+                    "bid": [2.4, float("nan")],
+                    "ask": [2.6, 0.0],
+                    "volume": [10.0, float("nan")],
+                    "openInterest": [100, 5],
+                    "impliedVolatility": [0.31, 0.4],
+                    "lastTradeDate": [pd.Timestamp("2026-10-14 15:00", tz="UTC")] * 2,
+                }
+            )
+
+        return SimpleNamespace(calls=frame([190.0, 200.0], "c"), puts=frame([180.0, 170.0], "p"))
+
+
+def test_option_chain_and_contract_quotes():
+    from opentrader.core import OptionsDataPort, resolve_instrument
+
+    data = YFinanceMarketData(OptionsTicker)
+    assert isinstance(data, OptionsDataPort)
+    assert [d.isoformat() for d in data.option_expirations("AAPL")] == ["2026-11-20", "2026-12-18"]
+    chain = data.option_chain("AAPL", datetime(2026, 11, 20).date())
+    symbols = [q.instrument.symbol for q in chain]
+    assert symbols[0] == "AAPL261120C00190000" and "AAPL261120P00170000" in symbols
+    first = chain[0]
+    assert (first.bid, first.ask, first.volume, first.open_interest) == (
+        Decimal("2.4"),
+        Decimal("2.6"),
+        10,
+        100,
+    )
+    assert chain[1].bid is None and chain[1].ask is None  # NaN and zero mean no price
+    quote = data.quote(resolve_instrument("AAPL261120C00190000"))
+    assert quote.last == Decimal("2.5")
+    with pytest.raises(LookupError):
+        data.option_chain("AAPL", datetime(2026, 11, 27).date())
+    with pytest.raises(LookupError):
+        data.quote(resolve_instrument("AAPL261120C00195000"))
