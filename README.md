@@ -378,13 +378,19 @@ without buttons.
 `opentrader ui` opens the desk in your browser, laid out like a chat app: pages on the left,
 the open page in the middle, and a chat with the agent on the right. The pages show the
 account, positions with P&L, open orders, the inbox with Approve and Decline buttons, signals
-(and a form to queue one), the journal, the report and the risk limits. It reads the same
-journal as `opentrader run`, so run both side by side and approve tickets from the browser:
+(and a form to queue one), the journal, the report and the risk limits. It also runs the
+signal loop (`opentrader run`, with the same settings) in the background, so signals from
+your sources turn into inbox tickets without a second terminal; its output is on the
+Activity page, where you can stop and start it:
 
 ```shell
 export OPENTRADER_JOURNAL=~/.opentrader/journal.db
 uv run opentrader ui --broker alpaca:paper --model ollama:qwen3.5   # opens 127.0.0.1:8700
 ```
+
+Only one signal loop works a journal at a time. If you'd rather keep `opentrader run` in its
+own terminal (for `--webhook`, say), start the UI with `--no-signals`. `--config` and
+`--every` are passed on to the loop.
 
 The chat pane is `opentrader chat` in the browser, and takes the same `--model`,
 `--playbook` and `--token-budget`. When the agent proposes an order, the ticket appears in

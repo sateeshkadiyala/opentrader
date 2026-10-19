@@ -1404,6 +1404,41 @@ def progress(kind: str, data: Any) -> None:
         print(f"          · {data.call.name} failed: {data.result}", flush=True)
 
 
+def run_lock(journal_path: str) -> Any:
+    """Hold the lock that lets one signal loop work a journal at a time, so two loops don't
+    hand the same signal to the agent twice. Returns the open lock file, to keep open while
+    the loop runs, or None when another loop holds it. Released when the process ends."""
+    if journal_path in ("", ":memory:"):
+        return True  # a journal no other process can see
+    path = Path(f"{journal_path}.run.lock")
+    try:
+        f = open(path, "a+")  # noqa: SIM115 (held for the life of the loop)
+    except OSError:
+        return True  # nowhere to put a lock: carry on without one
+    try:
+        import fcntl
+
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:  # Windows
+        try:
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except ImportError:
+            return f
+        except OSError:
+            f.close()
+            return None
+    except OSError:
+        f.close()
+        return None
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
+
+
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     if args.webhook is not None and args.once:
         print(
@@ -1420,6 +1455,14 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         return 2
     journal = _need_journal(journal_path)
     if journal is None:
+        return 2
+    lock = run_lock(journal_path or "")
+    if lock is None:
+        print(
+            "error: another `opentrader run` (or `opentrader ui`) is already handling signals "
+            "for this journal; stop it first, or start `opentrader ui --no-signals`",
+            file=sys.stderr,
+        )
         return 2
     path = Path(args.config).expanduser()
     config = _load_automation(path)
@@ -1864,6 +1907,7 @@ def ui_snapshot(args: argparse.Namespace) -> Any:
 def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     """The web UI's pages and chat, without the server."""
     from .surfaces.chat import ChatStore, WebChat
+    from .surfaces.runner import SignalRunner
     from .surfaces.web import SymbolData, WebApp
 
     journal = Journal(journal_path, check_same_thread=False)
@@ -1987,6 +2031,23 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         if saved.get("model"):
             models.append(saved["model"])
     lib = load_library(home())
+    runner = None
+    if not args.no_signals:
+        # `opentrader run` with the same settings, as a child process
+        command = [sys.executable, "-m", "opentrader", "run", "--journal", journal_path]
+        for flag, value in (
+            ("--broker", args.broker),
+            ("--data", args.data),
+            ("--data-dir", args.data_dir),
+            ("--paper-state", args.paper_state),
+            ("--risk", args.risk),
+            ("--config", args.config),
+            ("--model", args.model),
+        ):
+            if value is not None:
+                command += [flag, str(value)]
+        command += ["--every", str(args.every)]
+        runner = SignalRunner(command)
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args),
@@ -2006,6 +2067,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         close=close,
         models=list(dict.fromkeys(models)),
         playbooks=sorted(lib.playbooks),
+        runner=runner,
     )
 
 
@@ -2024,12 +2086,22 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"error: can't listen on 127.0.0.1:{args.port}: {exc}", file=sys.stderr)
         return 2
     server.start()
+    if app.runner is not None:
+        app.runner.start()
+        print("signal loop started: signals become inbox tickets (see Activity in the UI)")
     print(f"opentrader UI at {server.login_url}")
     print("the link carries this session's key; only this machine can open it · Ctrl-C stops")
     if not args.no_browser:
         import webbrowser
 
         webbrowser.open(server.login_url)
+
+    def stopped(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt  # so the signal loop stops with the UI
+
+    import signal
+
+    signal.signal(signal.SIGTERM, stopped)
     try:
         while True:
             clock.sleep(3600)
@@ -2037,6 +2109,8 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         print("\nstopped")
         return 0
     finally:
+        if app.runner is not None:
+            app.runner.stop()
         server.stop()
 
 
@@ -2241,6 +2315,18 @@ def main(argv: list[str] | None = None) -> int:
     ui_cmd.add_argument("--journal", default=journal_default)
     ui_cmd.add_argument("--port", type=_whole_number, default=8700, help="default 8700")
     ui_cmd.add_argument("--no-browser", action="store_true", help="print the link only")
+    ui_cmd.add_argument(
+        "--no-signals",
+        action="store_true",
+        help="don't run the signal loop; use this when `opentrader run` runs on its own",
+    )
+    ui_cmd.add_argument("--config", default=str(automation_path()), help="automation TOML")
+    ui_cmd.add_argument(
+        "--every",
+        type=_pass_interval,
+        default=30,
+        help="seconds between the signal loop's passes, up to 1800 (default 30)",
+    )
     brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
     desk_flags(brief_cmd)
     brief_cmd.add_argument("--journal", default=journal_default)
