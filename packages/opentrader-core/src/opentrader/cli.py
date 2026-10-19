@@ -38,7 +38,7 @@ from .connectors import (
 from .connectors.credentials import env_names
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, Side
-from .core.ports import BrokerPort, MarketDataPort, Port
+from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
     GATE_APPROVED,
     HARD_LIMITS,
@@ -69,6 +69,7 @@ from .tools import BUILTIN_TOOLS, Tier, ToolRegistry, ToolSpec, tool
 from .triggers import (
     Agent,
     Alerts,
+    Approvals,
     Automation,
     AutomationConfig,
     Inbox,
@@ -77,8 +78,10 @@ from .triggers import (
     WebhookServer,
     manual_signal,
     message_template,
+    morning_brief,
     parse_call,
 )
+from .triggers.notify import PlaceTicket, drifted
 from .triggers.tradingview import WEBHOOK_PATH
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
@@ -1175,6 +1178,34 @@ def decline_inbox(journal_path: str | None, ticket_id: str) -> int:
     return 0
 
 
+def _inbox_gate(args: argparse.Namespace, journal: Journal, item: InboxItem) -> OrderGate:
+    """A gate to place an inbox ticket through, on the account the ticket was made for."""
+    desk = build_desk(
+        model=None,
+        playbook_name=item.playbook,
+        data_ref=args.data,
+        data_dir=args.data_dir,
+        paper_state=_path(args.paper_state),
+        risk_config=_path(args.risk),
+        journal=journal,
+        keeps_journal=True,
+        broker_ref=args.broker,
+        token_budget=0,
+        source="inbox",
+    )
+    gate = desk.gate
+    if gate is None:
+        raise SetupError("no broker or market data, so the ticket can't be placed")
+    account = gate.broker.account().account_ref
+    if account != item.intent.account_ref:
+        raise SetupError(
+            f"ticket {item.ticket_id} is for {item.intent.account_ref}, but --broker "
+            f"{args.broker} opened {account}"
+        )
+    gate.standing = None  # this is the user's own decision, not a rule's
+    return gate
+
+
 def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
     """Re-run the risk checks on fresh prices, show the new ticket, and place it on a yes."""
     journal = _need_journal(journal_path)
@@ -1185,35 +1216,10 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
     if item is None:
         return 1
     try:
-        desk = build_desk(
-            model=None,
-            playbook_name=item.playbook,
-            data_ref=args.data,
-            data_dir=args.data_dir,
-            paper_state=_path(args.paper_state),
-            risk_config=_path(args.risk),
-            journal=journal,
-            keeps_journal=True,
-            broker_ref=args.broker,
-            token_budget=0,
-            source="inbox",
-        )
+        gate = _inbox_gate(args, journal, item)
     except SetupError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    gate = desk.gate
-    if gate is None:
-        print("error: no broker or market data, so the ticket can't be placed", file=sys.stderr)
-        return 2
-    account = gate.broker.account().account_ref
-    if account != item.intent.account_ref:
-        print(
-            f"error: ticket {item.ticket_id} is for {item.intent.account_ref}, but --broker "
-            f"{args.broker} opened {account}",
-            file=sys.stderr,
-        )
-        return 2
-    gate.standing = None  # this is the user's own decision, not a rule's
     if args.yes:
         gate.approver = lambda ticket: print("\n" + format_ticket(ticket)) or True
     print(f"checking {item.ticket_id} again with current prices")
@@ -1228,6 +1234,40 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
         return 1
     print("still in the inbox (not placed)")
     return 1
+
+
+def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> PlaceTicket:
+    """What an Approve tap does: the same re-check as `inbox approve`, approved by the tap
+    unless the price moved too far from the one the user saw."""
+
+    def place(item: InboxItem, by: str) -> str:
+        try:
+            gate = _inbox_gate(args, journal, item)
+        except SetupError as exc:
+            return f"Not placed: {exc}."
+        moved: list[str] = []
+
+        def approve(ticket: Ticket) -> bool:
+            why = drifted(item.est_price, ticket.est_price)
+            if why:
+                moved.append(why)
+            return why is None
+
+        gate.approver = approve
+        gate.approved_by = by
+        try:
+            result = gate.propose(item.intent)
+        except Exception as exc:  # the broker refused or is down: the ticket stays
+            return f"Not placed, the broker said {type(exc).__name__}: {exc}. Still in the inbox."
+        if result.outcome == "submitted" and result.order is not None:
+            order = result.order
+            inbox.resolve(item.ticket_id, "approved", by, f"placed as {result.ticket_id}")
+            return f"Placed: order {order.order_id} is {order.status.value}."
+        if moved:
+            return f"Not placed: {moved[0]}. Still in the inbox."
+        return f"Not placed, {result.message}. Still in the inbox."
+
+    return place
 
 
 def add_signal(args: argparse.Namespace, journal_path: str | None) -> int:
@@ -1326,6 +1366,21 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         )
 
     automation = Automation(journal, config, make_agent, feeds=feeds, on_signal=call_arrived)
+    notifier = open_notifier(config, feeds)
+    if notifier is False:
+        return 2
+    approvals = None
+    if notifier is not None and config.notify is not None:
+        approvals = Approvals(
+            journal,
+            inbox,
+            notifier,
+            ref=config.notify.ref,
+            chat=config.notify.chat,
+            place=tap_placer(args, journal, inbox),
+            buttons=config.notify.approvals,
+            clock=lambda: datetime.now(UTC),
+        )
     server = None
     if args.webhook is not None:
         server = start_webhook(journal_path or "", args.webhook)
@@ -1334,6 +1389,12 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     jobs = ", ".join(j.name for j in config.jobs) or "none"
     for source, _feed in feeds:
         print(f"reading {len(source.chats)} chat(s) from {source.ref}")
+    if approvals is not None and config.notify is not None:
+        how = "with Approve and Decline buttons" if approvals.buttons else "to read"
+        print(f"sending tickets to {config.notify.ref} {how}")
+        if config.notify.brief is not None:
+            b = config.notify.brief
+            print(f"morning brief at {b.at.strftime('%H:%M')} New York time, {b.days} days")
     print(f"opentrader run · signals and jobs ({jobs}) · tickets go to the inbox · Ctrl-C stops")
     waiting = len(automation.signals.unhandled())
     if waiting:
@@ -1354,6 +1415,8 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
                         f"{stamp}  {outcome.origin}: no order, and the model gave no reason "
                         "(`opentrader journal --all` shows what it did)"
                     )
+            if approvals is not None:
+                notify_pass(args, journal, inbox, config, approvals)
             if args.once:
                 return 0
             clock.sleep(max(args.every, 1))
@@ -1363,6 +1426,37 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     finally:
         if server is not None:
             server.stop()
+
+
+def notify_pass(
+    args: argparse.Namespace,
+    journal: Journal,
+    inbox: Inbox,
+    config: AutomationConfig,
+    approvals: Approvals,
+) -> None:
+    """Send new tickets, act on taps, and send the morning brief when it is due."""
+    stamp = datetime.now().strftime("%H:%M:%S")
+    try:
+        for line in approvals.run_once():
+            print(f"{stamp}  {line}", flush=True)
+    except Exception as exc:  # the chat app being down must not stop the run
+        print(f"{stamp}  {approvals.ref}: failed, {type(exc).__name__}: {exc}", flush=True)
+    brief = config.notify.brief if config.notify else None
+    if brief is None:
+        return
+    sent = journal.events(kind="brief_sent", newest_first=True, limit=1)
+    if not brief.due(datetime.now(UTC), sent[0].ts if sent else None, MarketCalendar()):
+        return
+    try:
+        result = approvals.notifier.send(build_brief(args, journal, inbox))
+        error = result.error if not result.ok else None
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    journal.record("brief_sent", {"ref": approvals.ref, "error": error})
+    print(
+        f"{stamp}  morning brief: " + (f"couldn't send, {error}" if error else "sent"), flush=True
+    )
 
 
 def list_jobs(config_path: str, journal_path: str | None) -> int:
@@ -1380,6 +1474,12 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
     for source in config.sources:
         who = f", only {', '.join(sorted(source.authors))}" if source.authors else ""
         print(f"  reads {', '.join(sorted(source.chats))} from {source.ref}{who}")
+    if config.notify is not None:
+        n = config.notify
+        how = "with Approve and Decline buttons" if n.approvals else "without buttons"
+        print(f"  sends tickets to chat {n.chat} on {n.ref} {how}")
+        if n.brief is not None:
+            print(f"  morning brief: {n.brief.at:%H:%M} New York, {n.brief.days} days")
     if not config.jobs:
         print("  no jobs")
         return 0
@@ -1496,14 +1596,91 @@ def start_webhook(journal_path: str, address: tuple[str, int]) -> WebhookServer 
 
 def open_feeds(config: AutomationConfig) -> list[tuple[Any, Any]] | None:
     connectors = connector_registry()
+    notify = config.notify
     feeds = []
     for source in config.sources:
+        # a bot that both reads a group and sends tickets is opened once: its updates carry both
+        extra = {"notify_chat": notify.chat} if notify and notify.ref == source.ref else {}
         try:
-            feeds.append((source, _open(connectors, source.ref, {}, chats=sorted(source.chats))))
+            feed = _open(connectors, source.ref, {}, chats=sorted(source.chats), **extra)
         except Exception as exc:
             print(f"error: can't open {source.ref}: {exc}", file=sys.stderr)
             return None
+        feeds.append((source, feed))
     return feeds
+
+
+def open_notifier(config: AutomationConfig, feeds: list[tuple[Any, Any]]) -> Any:
+    """The `[notify]` connector, or None when there is none. False when it can't open."""
+    notify = config.notify
+    if notify is None:
+        return None
+    notifier = next((feed for source, feed in feeds if source.ref == notify.ref), None)
+    if notifier is None:
+        try:
+            notifier = _open(
+                connector_registry(), notify.ref, {}, chats=[], notify_chat=notify.chat
+            )
+        except Exception as exc:
+            print(f"error: can't open {notify.ref} for [notify]: {exc}", file=sys.stderr)
+            return False
+    if not isinstance(notifier, Notifier):
+        print(f"error: {notify.ref} can't send messages; [notify] needs a bot", file=sys.stderr)
+        return False
+    return notifier
+
+
+def build_brief(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Any:
+    """Today's brief from the broker and the journal."""
+    data, broker = open_connectors(args.data, args.data_dir, _path(args.paper_state), args.broker)
+    account, positions, quotes = None, [], {}
+    if broker is not None:
+        try:
+            account, positions = broker.account(), broker.positions()
+        except Exception as exc:
+            print(f"warning: {args.broker}: {exc}", file=sys.stderr)
+        for position in positions:
+            try:
+                if data is not None:
+                    quotes[position.instrument.symbol] = data.quote(position.instrument)
+            except Exception:
+                pass  # the brief shows the position without today's price
+    return morning_brief(
+        now=datetime.now(UTC),
+        journal=journal,
+        inbox=inbox,
+        calendar=MarketCalendar(),
+        account=account,
+        positions=positions,
+        quotes=quotes,
+        halted=halt_path().exists(),
+    )
+
+
+def show_brief(args: argparse.Namespace, journal_path: str | None) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    brief = build_brief(args, journal, Inbox(journal))
+    print(brief.title)
+    print(brief.body)
+    if not args.send:
+        return 0
+    config = _load_automation(Path(args.config).expanduser())
+    if config is None:
+        return 2
+    if config.notify is None:
+        print("error: --send needs a [notify] section in the automation file", file=sys.stderr)
+        return 2
+    notifier = open_notifier(config, [])
+    if not notifier:
+        return 2
+    sent = notifier.send(brief)
+    if not sent.ok:
+        print(f"error: couldn't send it: {sent.error}", file=sys.stderr)
+        return 1
+    print(f"sent to {config.notify.ref}")
+    return 0
 
 
 def list_chats(ref: str) -> int:
@@ -1724,6 +1901,11 @@ def main(argv: list[str] | None = None) -> int:
     chats_cmd.add_argument("ref", help="such as telegram-user:me or discord:main")
     parse_cmd = sub.add_parser("parse", help="show how a chat message would be read as a call")
     parse_cmd.add_argument("text", help="the message, in quotes")
+    brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
+    desk_flags(brief_cmd)
+    brief_cmd.add_argument("--journal", default=journal_default)
+    brief_cmd.add_argument("--config", default=str(automation_path()), help="automation TOML")
+    brief_cmd.add_argument("--send", action="store_true", help="also send it to the [notify] chat")
     jobs_cmd = sub.add_parser("jobs", help="list scheduled jobs from the automation file")
     jobs_cmd.add_argument("--config", default=str(automation_path()))
     jobs_cmd.add_argument("--journal", default=journal_default)
@@ -1806,8 +1988,10 @@ def main(argv: list[str] | None = None) -> int:
         return list_chats(args.ref)
     if args.command == "parse":
         return show_parse(args.text)
-    if args.command in ("signal", "alerts", "run", "jobs", "inbox"):
+    if args.command in ("signal", "alerts", "run", "jobs", "inbox", "brief"):
         path = _path(args.journal)
+        if args.command == "brief":
+            return show_brief(args, path)
         if args.command == "alerts":
             if args.alerts_command == "add":
                 return add_alert(args, path)

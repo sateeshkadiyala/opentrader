@@ -13,6 +13,7 @@ from opentrader_telegram import (
 )
 
 from opentrader.connectors import ConnectorRegistry, check_ports
+from opentrader.core import Action, Notification, Notifier, ReplyChannel
 
 TOKEN = "123:SECRET-token"
 
@@ -218,4 +219,107 @@ def test_bot_updates_shape_is_json_safe():
 
     _, feed = bot(api)
     feed.poll()
-    assert json.loads(seen["allowed_updates"]) == ["message", "channel_post"]
+    assert json.loads(seen["allowed_updates"]) == ["message", "channel_post", "callback_query"]
+
+
+class FakeChatApi(FakeBotApi):
+    """The bot API calls notifications make, on top of getUpdates."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[1]
+        if request.method == "POST":
+            body = json.loads(request.content)
+            self.calls.append((method, body))
+            if method == "sendMessage":
+                return httpx.Response(200, json={"ok": True, "result": {"message_id": 77}})
+            return httpx.Response(200, json={"ok": True, "result": True})
+        return super().__call__(request)
+
+
+def tap(uid, data="approve:t-1", sender=555, chat=555, text="Ticket t-1\n\nBUY 4 ABC"):
+    return {
+        "update_id": uid,
+        "callback_query": {
+            "id": f"q{uid}",
+            "from": {"id": sender},
+            "data": data,
+            "message": {"message_id": 77, "chat": {"id": chat}, "text": text},
+        },
+    }
+
+
+def notifier(api):
+    connector = TelegramBotConnector(transport=httpx.MockTransport(api))
+    return connector.open({"bot_token": TOKEN}, "paper", account="main", notify_chat="555")
+
+
+def test_bot_sends_buttons_and_reads_taps_beside_messages():
+    api = FakeChatApi()
+    bot_ = notifier(api)
+    assert isinstance(bot_, Notifier) and isinstance(bot_, ReplyChannel)
+    note = Notification("Ticket t-1", "BUY 4 ABC", "action", (Action("Approve", "approve:t-1"),))
+    sent = bot_.send(note)
+    assert sent.ok and sent.message_id == "77"
+    method, body = api.calls[-1]
+    assert method == "sendMessage" and body["chat_id"] == "555"
+    assert body["text"] == "Ticket t-1\n\nBUY 4 ABC"
+    assert body["reply_markup"] == {
+        "inline_keyboard": [[{"text": "Approve", "callback_data": "approve:t-1"}]]
+    }
+    # one update stream: a poll for messages keeps the tap for replies(), and the other way
+    api.updates = [update(1), tap(2)]
+    assert [m.message_id for m in bot_.poll()] == ["10"]
+    [reply] = bot_.replies()
+    assert (reply.value, reply.sender_id, reply.chat_id, reply.message_id, reply.reply_id) == (
+        "approve:t-1",
+        "555",
+        "555",
+        "77",
+        "q2",
+    )
+    assert bot_.replies() == [] and bot_.poll() == []
+
+    bot_.answer(reply, "Placed.")
+    assert api.calls[-2] == (
+        "answerCallbackQuery",
+        {"callback_query_id": "q2", "text": "Placed.", "show_alert": False},
+    )
+    method, body = api.calls[-1]
+    assert method == "editMessageText" and "reply_markup" not in body  # the buttons go
+    assert body["text"] == "Ticket t-1\n\nBUY 4 ABC\n\nPlaced."
+
+
+def test_a_tap_that_keeps_the_ticket_waiting_keeps_its_buttons():
+    api = FakeChatApi()
+    bot_ = notifier(api)
+    api.updates = [tap(1)]
+    [reply] = bot_.replies()
+    bot_.answer(reply, "Not placed, the market is closed.", keep_buttons=True)
+    assert [m for m, _ in api.calls] == ["answerCallbackQuery"]
+    assert api.calls[0][1]["show_alert"] is True
+
+
+def test_closing_a_ticket_sent_before_a_restart():
+    api = FakeChatApi()
+    bot_ = notifier(api)
+    bot_.close("70", "No longer waiting: expired.")
+    assert [m for m, _ in api.calls] == ["editMessageReplyMarkup", "sendMessage"]
+    assert api.calls[0][1]["reply_markup"] == {"inline_keyboard": []}
+    assert api.calls[1][1]["reply_parameters"] == {"message_id": 70}
+
+
+def test_send_failures_are_reported_not_raised():
+    def down(request):
+        raise httpx.ConnectError(f"failed to reach {request.url}")
+
+    bot_ = notifier(down)
+    result = bot_.send(Notification("hi", ""))
+    assert not result.ok and "can't reach Telegram" in result.error and TOKEN not in result.error
+    no_chat = TelegramBotConnector(transport=httpx.MockTransport(FakeChatApi())).open(
+        {"bot_token": TOKEN}, "paper"
+    )
+    assert "no chat" in no_chat.send(Notification("hi", "")).error

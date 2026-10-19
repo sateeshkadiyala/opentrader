@@ -15,6 +15,13 @@ ref = "telegram:main"       # a connector added with `opentrader connect`
 chats = ["-1001234567890"]  # only these chats or channels are read
 authors = ["@caller"]       # optional: only these people's messages
 
+[notify]                    # tickets and the morning brief, sent to you on Telegram
+ref = "telegram:main"       # a Telegram bot connector
+chat = "123456789"          # your private chat with the bot (`opentrader chats telegram:main`)
+approvals = true            # Approve and Decline buttons on every new ticket (default true)
+brief = "09:00"             # a morning brief at this New York time (optional)
+brief_days = "market"       # market, weekdays or daily (default market)
+
 [[jobs]]
 name = "morning-review"
 at = "09:45"                # New York time
@@ -23,8 +30,9 @@ playbook = "swing"
 prompt = "Review my open positions against their plans. Propose exits where a plan broke."
 ```
 
-A job runs once per day at its time. If `opentrader run` was not running then, the job is
-skipped for that day rather than run hours late; a missed morning review is stale by noon.
+A job, and the brief, runs once per day at its time. If `opentrader run` was not running
+then, it is skipped for that day rather than run hours late; a missed morning review is stale
+by noon.
 """
 
 from __future__ import annotations
@@ -84,6 +92,14 @@ class Source:
 
 
 @dataclass(frozen=True)
+class Notify:
+    ref: str
+    chat: str
+    approvals: bool = True
+    brief: Job | None = None  # the morning brief, scheduled like a job
+
+
+@dataclass(frozen=True)
 class AutomationConfig:
     signal_playbook: str | None = None
     signal_model: str | None = None
@@ -91,6 +107,7 @@ class AutomationConfig:
     token_budget: int = 200_000
     jobs: tuple[Job, ...] = field(default_factory=tuple)
     sources: tuple[Source, ...] = field(default_factory=tuple)
+    notify: Notify | None = None
 
     @classmethod
     def load(cls, path: Path | None) -> AutomationConfig:
@@ -101,7 +118,7 @@ class AutomationConfig:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AutomationConfig:
-        unknown = set(data) - {"signals", "inbox", "run", "jobs", "sources"}
+        unknown = set(data) - {"signals", "inbox", "run", "jobs", "sources", "notify"}
         if unknown:
             raise ValueError(f"unknown sections: {', '.join(sorted(unknown))}")
         signals = _table(data, "signals", {"playbook", "model"})
@@ -124,6 +141,7 @@ class AutomationConfig:
             token_budget=int(budget),
             jobs=jobs,
             sources=sources,
+            notify=_notify(data["notify"]) if "notify" in data else None,
         )
 
 
@@ -193,3 +211,34 @@ def _names(value: Any, what: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str | int) for v in value):
         raise ValueError(f"{what} must be a list of names or ids")
     return [str(v).strip() for v in value if str(v).strip()]
+
+
+def _notify(raw: Any) -> Notify:
+    table = _table({"notify": raw}, "notify", {"ref", "chat", "approvals", "brief", "brief_days"})
+    ref = table.get("ref")
+    if not isinstance(ref, str) or ":" not in ref:
+        raise ValueError("[notify] needs a ref such as telegram:main")
+    chat = str(table.get("chat", "")).strip()
+    # Taps are only taken from this chat's own user, so it must be a private chat: in a group,
+    # anyone could press Approve.
+    if not chat.isdigit():
+        raise ValueError(
+            "[notify] chat must be the id of your private chat with the bot (a positive number); "
+            "`opentrader chats " + ref + "` lists it after you send the bot a message"
+        )
+    approvals = table.get("approvals", True)
+    if not isinstance(approvals, bool):
+        raise ValueError("[notify] approvals must be true or false")
+    brief = None
+    if "brief" in table:
+        brief = _job(
+            {
+                "name": "morning-brief",
+                "at": table["brief"],
+                "days": table.get("brief_days", "market"),
+                "prompt": "-",
+            }
+        )
+    elif "brief_days" in table:
+        raise ValueError("[notify] brief_days needs a brief time")
+    return Notify(ref, chat, approvals, brief)

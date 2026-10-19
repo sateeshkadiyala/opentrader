@@ -22,11 +22,14 @@ from .models import (
     TimeInForce,
 )
 from .ports import (
+    Action,
     BrokerPort,
     MarketDataPort,
     Notification,
     Notifier,
     Port,
+    Reply,
+    ReplyChannel,
     SendResult,
     SignalSource,
     StreamingMarketDataPort,
@@ -34,6 +37,7 @@ from .ports import (
 
 __all__ = [
     "Account",
+    "Action",
     "Approval",
     "ApprovalError",
     "ApprovedOrder",
@@ -55,6 +59,8 @@ __all__ = [
     "Port",
     "Position",
     "Quote",
+    "Reply",
+    "ReplyChannel",
     "SendResult",
     "Side",
     "Signal",
