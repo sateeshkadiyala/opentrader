@@ -108,7 +108,7 @@ def test_the_desk_shows_the_account(tmp_path):
     web, _, _ = app(tmp_path, snapshot=lambda: snap)
     body = get(web, "/").body
     assert "$58,400.00" in body and "NVDA" in body and "+$400.00" in body
-    assert "Halt all trading" in body and "0 tickets waiting" in body
+    assert "Halt all trading" in body and "tickets waiting" not in body
     web, _, _ = app(tmp_path)
     assert "No account: no broker" in get(web, "/").body
 
@@ -230,7 +230,7 @@ def wait_for(predicate, timeout=5.0):
     return False
 
 
-def ui(monkeypatch, tmp_path, turns):
+def ui(monkeypatch, tmp_path, turns, paper=""):
     """The real `opentrader ui` app on CSV data and the paper simulator, with a scripted model."""
     from opentrader.models import AssistantTurn  # noqa: F401 (turns are built by callers)
 
@@ -244,7 +244,7 @@ def ui(monkeypatch, tmp_path, turns):
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = tmp_path / "journal.db"
     argv = ["ui", "--model", "fake:model", "--data", "csv", "--data-dir", str(tmp_path)]
-    cli.main([*argv, "--paper-state", "", "--journal", str(journal)])
+    cli.main([*argv, "--paper-state", paper, "--journal", str(journal)])
     web = cli.build_ui(captured[0], str(journal))
     web.key, web.port = "k3y", 8700
     return web, Journal(journal)
@@ -268,7 +268,7 @@ def asks(web):
 def test_chat_in_the_browser_places_an_approved_order(monkeypatch, tmp_path):
     web, journal = ui(monkeypatch, tmp_path, order_turns())
     page = get(web, "/").body
-    assert 'id="compose"' in page and "connects on your first message" in page
+    assert 'id="compose"' in page and "fake:model" in page
     assert post(web, "/chat/send", "text=buy+4+abc&back=/inbox").status == 303
     assert wait_for(lambda: asks(web))
     [ask] = asks(web)
@@ -334,7 +334,10 @@ def test_chat_one_message_at_a_time_and_new_chat():
     class Desk:
         model = "m"
         gate = None
-        session = None
+        broker = None
+
+        class session:  # noqa: N801
+            messages = [{"role": "system", "content": "s"}]
 
         class engine:  # noqa: N801
             @staticmethod
@@ -349,6 +352,7 @@ def test_chat_one_message_at_a_time_and_new_chat():
     assert chat.send("hi") is None
     assert "still working" in chat.send("again")
     assert "Wait for the agent" in chat.reset()
+    assert "Wait for the agent" in chat.configure("ollama:x", None)
     release.set()
     chat.join(5)
     assert [e.text for e in chat.state().entries] == ["hi", "done"]
@@ -402,3 +406,309 @@ def test_chat_back_link_stays_on_this_site(tmp_path):
         resp = post(web, "/chat/new", f"back={back}")
         assert dict(resp.headers)["Location"].startswith("/?msg=")
     assert dict(post(web, "/chat/new", "back=/inbox").headers)["Location"].startswith("/inbox?")
+
+
+# -- markdown, cards and saved chats ----------------------------------------------------------
+
+
+def test_agent_markdown_is_formatted_and_safe():
+    from opentrader.surfaces.markdown import render
+
+    html = render(
+        "## Plan\n**NVDA** near `212`, *watch* volume.\n\n- entry 210\n- stop <205>\n\n"
+        "| Level | Price |\n|---|---:|\n| stop | 205 |\n\n1. one\n2. two\n\n"
+        "```\n<b>raw</b>\n```\n[ok](https://example.com/a?b=1) [no](javascript:alert(1))"
+    )
+    assert "<h4>Plan</h4>" in html and "<strong>NVDA</strong>" in html
+    assert "<code>212</code>" in html and "<em>watch</em>" in html
+    assert "<ul><li>entry 210</li><li>stop &lt;205&gt;</li></ul>" in html
+    assert "<th>Level</th>" in html and "<td>205</td>" in html and "<ol><li>one" in html
+    assert "<pre><code>&lt;b&gt;raw&lt;/b&gt;</code></pre>" in html
+    assert 'href="https://example.com/a?b=1"' in html and 'rel="noopener noreferrer"' in html
+    assert "javascript:" not in html.split("[no]")[0] and "<a" not in html.split("[no]")[1]
+    assert render("snake_case and 2*3*4") == "<p>snake_case and 2*3*4</p>"
+
+
+def test_ticket_card_parts():
+    from opentrader.core import Instrument, OrderIntent, OrderType, Side
+    from opentrader.governance import RiskReport, Ticket
+    from opentrader.governance.risk import CheckResult
+    from opentrader.surfaces.chat import ticket_card
+
+    intent = OrderIntent(
+        "paper:main",
+        Instrument("MSFT"),
+        Side.BUY,
+        D(5),
+        OrderType.LIMIT,
+        limit_price=D(410),
+        stop_loss=D(398),
+        take_profit=D(434),
+        rationale="pullback",
+    )
+    report = RiskReport((CheckResult("a", True),))
+    ticket = Ticket("t-1", intent, "paper", D(410), D(2050), report, NOW, playbook="swing")
+    card = ticket_card(ticket, D(100_000))
+    assert card["side"] == "BUY" and card["how"] == "limit 410" and card["est"] == "$2,050.00"
+    assert card["risk"] == "$60.00" and card["risk_pct"] == "0.06% of equity"
+    assert card["reward"] == "2.0R" and card["playbook"] == "swing" and card["why"] == "pullback"
+
+
+def test_chat_shows_cards_and_folds_tools(tmp_path):
+    from opentrader.surfaces.chat import ChatState, Entry
+    from opentrader.surfaces.web import _chat_log
+
+    card = {
+        "ticket": "t-1",
+        "side": "BUY",
+        "qty": "5",
+        "symbol": "MSFT",
+        "how": "market",
+        "account": "paper account paper:main",
+        "checks": "All 3 risk checks passed",
+        "why": "<i>x</i>",
+    }
+    state = ChatState(
+        3,
+        (
+            Entry("you", "buy msft"),
+            Entry("tool", "get_quote({})"),
+            Entry("tool", "get_bars({})"),
+            Entry("ask", "plain", "a1", None, card),
+            Entry("agent", "**Done**"),
+        ),
+        True,
+        "m",
+        False,
+    )
+    html = _chat_log(state)
+    assert "Used 2 tools" in html and html.count("<details") == 1
+    assert 'class="side-buy"' in html and 'href="/symbol?s=MSFT"' in html
+    assert "&lt;i&gt;x&lt;/i&gt;" in html and 'name="ask" value="a1"' in html
+    assert "<strong>Done</strong>" in html and 'class="typing"' in html
+
+
+def test_chats_are_saved_and_picked_up_again(tmp_path):
+    import os
+    import stat
+
+    from opentrader.runtime.engine import TurnResult
+    from opentrader.surfaces.chat import ChatStore, WebChat
+
+    seen = []
+
+    class Desk:
+        model = "m:1"
+        gate = None
+        broker = None
+
+        def __init__(self):
+            self.session = type("S", (), {"messages": [{"role": "system", "content": "new"}]})()
+            desk = self
+
+            class engine:  # noqa: N801
+                @staticmethod
+                def run(session, text):
+                    seen.append(list(session.messages))
+                    session.messages += [
+                        {"role": "user", "content": text},
+                        {"role": "assistant", "content": f"re: {text}"},
+                    ]
+                    return TurnResult(f"re: {text}", (), 1, "answered")
+
+            desk.engine = engine
+
+    store = ChatStore(tmp_path / "chats")
+    chat = WebChat(lambda c: Desk(), str, store=store)
+    chat.send("first question about NVDA")
+    chat.join(5)
+    [saved] = store.list()
+    assert saved.title == "first question about NVDA"
+    path = tmp_path / "chats" / f"{saved.chat_id}.json"
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+    chat.reset()
+    assert chat.state().entries == ()
+    assert chat.open(saved.chat_id).startswith("Opened")
+    assert [e.text for e in chat.state().entries] == [
+        "first question about NVDA",
+        "re: first question about NVDA",
+    ]
+    chat.send("second")
+    chat.join(5)
+    # the model sees the old conversation under today's system prompt
+    assert [m["content"] for m in seen[-1]] == [
+        "new",
+        "first question about NVDA",
+        "re: first question about NVDA",
+    ]
+    assert len(store.list()) == 1
+    assert chat.open("../etc") == "That chat isn't saved here."
+    assert "open chat" in chat.delete(saved.chat_id)
+    chat.reset()
+    assert chat.delete(saved.chat_id) == "Deleted." and store.list() == []
+
+
+def test_stop_ends_the_turn_and_declines_what_waits():
+    from opentrader.surfaces.chat import WebChat
+
+    class Desk:
+        model = "m:1"
+        gate = None
+        broker = None
+        session = type("S", (), {"messages": [{"role": "system", "content": "s"}]})()
+
+    chat = WebChat(lambda c: Desk, str)
+
+    class engine:  # noqa: N801
+        @staticmethod
+        def run(session, text):
+            session.messages.append({"role": "user", "content": text})
+            answer = chat._ask("place it?")
+            chat.on_event("tool_end", None)  # the next step notices the stop
+            return answer
+
+    Desk.engine = engine
+    chat.send("buy")
+    assert wait_for(lambda: any(e.role == "ask" for e in chat.state().entries))
+    assert chat.stop() == "Stopping after the current step."
+    chat.join(5)
+    entries = chat.state().entries
+    assert entries[1].answer == "Declined" and entries[-1].text == "Stopped."
+    assert not chat.state().busy and chat.stop() == "Nothing to stop."
+    assert [m["content"] for m in Desk.session.messages] == ["s", "buy", "(stopped by the user)"]
+
+
+def test_model_and_playbook_choice(tmp_path):
+    from opentrader.surfaces.chat import WebChat
+
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str)
+    web.playbooks = ["swing"]
+    resp = post(web, "/chat/settings", "model=ollama%3Aqwen3.5&playbook=swing&back=/risk")
+    assert "/risk?msg=Next%20replies%20use%20ollama%3Aqwen3.5" in dict(resp.headers)["Location"]
+    assert web.chat.model == "ollama:qwen3.5" and web.chat.playbook == "swing"
+    bad = post(web, "/chat/settings", "model=rm+-rf&playbook=")
+    assert "provider%3Aname" in dict(bad.headers)["Location"]
+    nope = post(web, "/chat/settings", "model=&playbook=yolo")
+    assert "isn%27t%20installed" in dict(nope.headers)["Location"]
+    page = get(web, "/").body
+    assert "ollama:qwen3.5" in page and "<option selected>swing</option>" in page
+
+
+# -- the desk, symbols, cancel and close ------------------------------------------------------
+
+
+def desk_snapshot():
+    from opentrader.core import Order, OrderIntent, OrderStatus, OrderType
+
+    stop = Order(
+        "o-stop",
+        OrderIntent(
+            "paper:main", Instrument("NVDA"), Side.SELL, D(40), OrderType.STOP, stop_price=D(190)
+        ),
+        OrderStatus.OPEN,
+    )
+    return Snapshot(
+        Account("paper:main", "USD", D(50_000), D(58_400), D(50_000)),
+        [
+            Position("paper:main", Instrument("NVDA"), D(40), D(200)),
+            Position("paper:main", Instrument("AAPL"), D(10), D(100)),
+        ],
+        {"NVDA": Quote(Instrument("NVDA"), D(209), D(211), D(210), NOW)},
+        [stop],
+    )
+
+
+def test_desk_tiles_risk_and_actions(tmp_path):
+    web, journal, _ = app(tmp_path, snapshot=desk_snapshot)
+    journal.record("equity_snapshot", {"equity": "58000"}, account_ref="paper:main")
+    body = get(web, "/").body
+    assert "Equity · paper:main" in body and "$58,400.00" in body
+    assert "+$400.00" in body and "+0.69% since the open" in body
+    # NVDA: (210 - 190) * 40 at risk; AAPL has no stop
+    assert "$800.00" in body and "1 without a stop" in body
+    assert 'href="/symbol?s=NVDA"' in body and "confirm=close" in body
+    assert 'action="/orders/cancel"' in body and 'value="o-stop"' in body
+    assert '<td class="num">+5.00%</td>' not in body and "+5.00%" in body
+
+
+def test_cancel_and_close_go_through_the_hooks(tmp_path):
+    web, _, _ = app(tmp_path, snapshot=desk_snapshot)
+    calls = []
+    web.cancel = lambda order_id: calls.append(("cancel", order_id)) or "Order o-stop is canceled."
+    web.close = lambda symbol: calls.append(("close", symbol)) or "Closing NVDA."
+    resp = post(web, "/orders/cancel", "order=o-stop&back=/symbol?s=NVDA")
+    assert dict(resp.headers)["Location"].startswith("/symbol?s=NVDA&msg=Order")
+    resp = post(web, "/positions/close", "symbol=nvda")
+    assert dict(resp.headers)["Location"].startswith("/symbol?s=NVDA&msg=Closing")
+    assert post(web, "/positions/close", "symbol=<x>").status == 303
+    assert calls == [("cancel", "o-stop"), ("close", "NVDA")]
+
+
+def test_symbol_page(tmp_path):
+    from datetime import timedelta
+
+    from opentrader.core import Bar, Timeframe
+    from opentrader.surfaces.chat import WebChat
+    from opentrader.surfaces.web import SymbolData
+
+    bars = [
+        Bar(
+            Instrument("NVDA"), Timeframe.D1, NOW - timedelta(days=30 - i), *(D(190 + i),) * 4, D(1)
+        )
+        for i in range(30)
+    ]
+    web, journal, _ = app(tmp_path, snapshot=desk_snapshot)
+    web.chat = WebChat(lambda c: None, str)
+    web.symbol_data = lambda s: SymbolData(Quote(Instrument(s), None, None, D(220), NOW), bars)
+    SignalQueue(journal).submit(manual_signal("s1", "NVDA", Side.BUY, NOW))
+    body = get(web, "/symbol?s=nvda").body
+    assert "<h1>NVDA</h1>" in body and "220.00" in body and "<svg" in body
+    assert "avg cost 200.00" in body and "stop 190.00" in body
+    assert "Ask the agent about NVDA" in body and 'value="/symbol?s=NVDA"' in body
+    assert "signal" in body and "Yes, close NVDA" not in body
+    web.close = lambda symbol: "closed"
+    confirm = get(web, "/symbol?s=NVDA&confirm=close").body
+    assert "Sell all 40 NVDA at market?" in confirm and "cancels its 1 exit order" in confirm
+    assert "You don&#x27;t hold MSFT" in get(web, "/symbol?s=MSFT").body
+    assert 'name="s"' in get(web, "/symbol?s=<x>").body
+
+
+def test_sidebar_lists_saved_chats(tmp_path):
+    from opentrader.surfaces.chat import ChatStore, WebChat
+
+    store = ChatStore(tmp_path / "chats")
+    store.save(
+        {"id": "a" * 12, "title": "<b>NVDA plan</b>", "updated": NOW.isoformat(), "entries": []}
+    )
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str, store=store)
+    body = get(web, "/journal").body
+    assert "&lt;b&gt;NVDA plan&lt;/b&gt;" in body and 'value="aaaaaaaaaaaa"' in body
+    resp = post(web, "/chat/open", f"id={'a' * 12}&back=/journal")
+    assert dict(resp.headers)["Location"].startswith("/journal?msg=Opened")
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_close_and_cancel_on_the_paper_broker(monkeypatch, tmp_path):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4, "rationale": "t", "stop_loss": 9}
+    turns = [
+        AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)),
+        AssistantTurn("Bought."),
+    ]
+    web, journal = ui(monkeypatch, tmp_path, turns, str(tmp_path / "paper.json"))
+    web.chat.send("buy 4 abc with a stop at 9")
+    assert wait_for(lambda: asks(web))
+    web.chat.answer(asks(web)[0].ask_id, True)
+    web.chat.join(5)
+    message = web.close("ABC")
+    assert (
+        message.startswith("Closing ABC: order") and "Cancelled its 1 exit order first" in message
+    )
+    approvals = [e.payload["approval"] for e in journal.events(kind="approval")]
+    assert approvals[-1]["approved_by"] == "web:local"
+    assert web.close("ABC") == "You don't hold ABC."
+    assert web.cancel("nope").startswith("Not cancelled")

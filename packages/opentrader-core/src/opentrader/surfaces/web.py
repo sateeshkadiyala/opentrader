@@ -32,13 +32,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from ..core.models import Account, Order, OrderType, Position, Quote, Side
+from ..core.models import Account, Bar, Order, OrderType, Position, Quote, Side
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..journal import Journal, JournalEvent, trade_results
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
-from .chat import ChatState, Entry, WebChat
+from .charts import price_chart, sparkline
+from .chat import ChatState, ChatSummary, Entry, WebChat
+from .markdown import render as markdown
 
 COOKIE = "opentrader_ui"
 MAX_FORM = 8 * 1024
@@ -54,6 +56,15 @@ class Snapshot:
     positions: Sequence[Position] = ()
     quotes: dict[str, Quote] = field(default_factory=dict)
     open_orders: Sequence[Order] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class SymbolData:
+    """A quote and daily bars for one symbol's page. `error` explains what's missing."""
+
+    quote: Quote | None = None
+    bars: Sequence[Bar] = ()
     error: str | None = None
 
 
@@ -80,11 +91,21 @@ class WebApp:
         describe: Callable[[JournalEvent], str],
         calendar: MarketCalendar | None = None,
         chat: WebChat | None = None,
+        symbol_data: Callable[[str], SymbolData] | None = None,
+        cancel: Callable[[str], str] | None = None,
+        close: Callable[[str], str] | None = None,
+        models: Sequence[str] = (),
+        playbooks: Sequence[str] = (),
         key: str | None = None,
         port: int = 0,
     ) -> None:
         self.journal = journal
         self.chat = chat
+        self.symbol_data = symbol_data
+        self.cancel = cancel
+        self.close = close
+        self.models = models
+        self.playbooks = playbooks
         self.inbox = Inbox(journal)
         self.signals = SignalQueue(journal)
         self.snapshot = snapshot
@@ -145,7 +166,16 @@ class WebApp:
             "/journal": self._journal,
             "/report": self._report,
             "/risk": self._risk,
+            "/symbol": self._symbol,
         }
+
+    def _safe_back(self, back: str) -> str:
+        """Where a form returns to: one of our pages, never another site."""
+        url = urlsplit(back or "/")
+        if url.scheme or url.netloc or url.path not in self._pages():
+            return "/"
+        symbol = parse_qs(url.query).get("s", [""])[-1]
+        return f"/symbol?s={symbol}" if url.path == "/symbol" and SYMBOL.match(symbol) else url.path
 
     def _get(self, path: str, query: dict[str, str]) -> Response:
         if path == "/app.js":
@@ -157,6 +187,7 @@ class WebApp:
             data = {
                 "v": state.version,
                 "busy": state.busy,
+                "stopping": state.stopping,
                 "model": state.model,
                 "html": _chat_log(state),
             }
@@ -168,10 +199,16 @@ class WebApp:
         flash = query.get("msg")
         if flash:
             html = f'<p class="flash">{escape(flash)}</p>' + html
+        here = self._safe_back(f"{path}?s={query.get('s', '')}") if path == "/symbol" else path
         waiting = len(self.inbox.pending(datetime.now(UTC)))
-        chat = _chat_pane(self.chat.state(), path) if self.chat is not None else ""
+        chats: list[ChatSummary] = []
+        chat = ""
+        if self.chat is not None:
+            state = self.chat.state()
+            chats = self.chat.chats()
+            chat = _chat_pane(state, here, self.models, self.playbooks)
         live = path in ("/", "/inbox")
-        side = _side(path, waiting, self.halt_path.exists())
+        side = _side(path, waiting, self.halt_path.exists(), chats, self.chat, here)
         return Response(200, _page(title, html, side=side, chat=chat, live=live))
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
@@ -200,15 +237,33 @@ class WebApp:
             return _back("/", "Trading resumed.")
         if path == "/signals/new":
             return self._new_signal(form)
+        back = self._safe_back(form.get("back", "/"))
+        if path == "/orders/cancel" and self.cancel is not None:
+            return _back(back, self.cancel(form.get("order", "")[:100]))
+        if path == "/positions/close" and self.close is not None:
+            symbol = form.get("symbol", "").strip().upper()
+            if not SYMBOL.match(symbol):
+                return _back(back, "That isn't a symbol.")
+            return _back(f"/symbol?s={symbol}", self.close(symbol))
         if path.startswith("/chat/") and self.chat is not None:
-            back = form.get("back", "/")
-            back = back if back in self._pages() else "/"
+            chat = self.chat
             if path == "/chat/send":
-                return _back(back, self.chat.send(form.get("text", "")) or "")
+                return _back(back, chat.send(form.get("text", "")) or "")
             if path == "/chat/answer":
-                return _back(back, self.chat.answer(form.get("ask", ""), form.get("yes") == "1"))
+                return _back(back, chat.answer(form.get("ask", ""), form.get("yes") == "1"))
+            if path == "/chat/stop":
+                return _back(back, chat.stop())
             if path == "/chat/new":
-                return _back(back, self.chat.reset())
+                return _back(back, chat.reset())
+            if path == "/chat/open":
+                return _back(back, chat.open(form.get("id", "")))
+            if path == "/chat/delete":
+                return _back(back, chat.delete(form.get("id", "")))
+            if path == "/chat/settings":
+                playbook = form.get("playbook") or None
+                if playbook is not None and playbook not in self.playbooks:
+                    return _back(back, "That playbook isn't installed.")
+                return _back(back, chat.configure(form.get("model"), playbook))
         return Response(404, _page("Not found", "<p>No such action.</p>"))
 
     def _new_signal(self, form: dict[str, str]) -> Response:
@@ -247,52 +302,191 @@ class WebApp:
         why = f" ({escape(session.reason)})" if session.reason else ""
         halted = self.halt_path.exists()
         switch = (
-            '<form method="post" action="/resume"><span class="bad">Kill switch on: no new '
-            "orders.</span> <button>Resume trading</button></form>"
+            '<form method="post" action="/resume" class="switch"><span class="bad">Kill switch '
+            "on: no new orders.</span> <button>Resume trading</button></form>"
             if halted
-            else '<form method="post" action="/halt"><span>Trading allowed.</span> '
-            '<button class="danger">Halt all trading</button></form>'
+            else '<form method="post" action="/halt" class="switch"><span class="muted">Trading '
+            'allowed.</span> <button class="danger">Halt all trading</button></form>'
         )
-        parts = [f"<p>The market is {market}{why}.</p>", switch]
+        dot = "good" if session.open else "muted"
+        parts = [
+            f'<div class="bar"><span><span class="dot {dot}"></span>The market is {market}'
+            f"{why}.</span>{switch}</div>"
+        ]
         snap = self.snapshot()
         if snap.account is None:
             parts.append(f'<p class="bad">No account: {escape(snap.error or "no broker")}</p>')
         else:
-            a = snap.account
-            parts.append(
-                f"<h2>{escape(a.account_ref)}</h2>"
-                + _table(
-                    ["Equity", "Cash", "Buying power"],
-                    [[_money(a.equity), _money(a.cash), _money(a.buying_power)]],
-                )
-            )
-            rows = [_position_row(p, snap.quotes.get(p.instrument.symbol)) for p in snap.positions]
+            parts.append(self._tiles(snap, now))
             parts.append("<h2>Positions</h2>")
-            parts.append(
-                _table(["Symbol", "Shares", "Average", "Now", "P&L"], rows)
-                if rows
-                else "<p>No open positions.</p>"
-            )
+            parts.append(_positions(snap) if snap.positions else _empty("No open positions."))
             if snap.open_orders:
                 parts.append("<h2>Open orders</h2>")
-                parts.append(
-                    _table(
-                        ["Order", "Side", "Shares", "Symbol", "Type", "Status"],
-                        [_order_row(o) for o in snap.open_orders],
-                    )
-                )
+                parts.append(_orders(snap.open_orders, "/"))
         waiting = self.inbox.pending(now)
-        parts.append(
-            f'<p><a href="/inbox">{len(waiting)} ticket{"s" * (len(waiting) != 1)} waiting '
-            "for you</a></p>"
-        )
+        if waiting:
+            parts.append(
+                f'<p class="flash"><a href="/inbox">{len(waiting)} ticket'
+                f"{'s' * (len(waiting) != 1)} waiting for you</a></p>"
+            )
         month = trade_results(self.journal, since=now - timedelta(days=30)).summary
         rate = f", {month.win_rate:.0f}% won" if month.win_rate is not None else ""
         parts.append(
-            f"<p>Last 30 days: {month.trades} closed trades{rate}, P&amp;L "
+            f'<p class="muted">Last 30 days: {month.trades} closed trades{rate}, P&amp;L '
             f'{_signed(month.pnl)}. <a href="/report">Results</a></p>'
         )
         return "Desk", "\n".join(parts)
+
+    def _tiles(self, snap: Snapshot, now: datetime) -> str:
+        a = snap.account
+        assert a is not None
+        snaps = self.journal.events(
+            kind="equity_snapshot", account_ref=a.account_ref, newest_first=True, limit=120
+        )
+        today = now.astimezone(MARKET_TZ).date()
+        opening = next(
+            (
+                Decimal(str(e.payload["equity"]))
+                for e in snaps
+                if e.ts.astimezone(MARKET_TZ).date() == today
+            ),
+            None,
+        )
+        curve = [Decimal(str(e.payload["equity"])) for e in reversed(snaps)] + [a.equity]
+        day = (
+            _tile(
+                "Today",
+                _signed(a.equity - opening, colored=True),
+                f"{(a.equity - opening) / opening:+.2%} since the open" if opening else "",
+            )
+            if opening
+            else _tile("Today", "-", "no opening snapshot yet")
+        )
+        risk, bare = _open_risk(snap)
+        risk_note = (
+            f'<span class="bad">{bare} without a stop</span>'
+            if bare
+            else (f"{risk / a.equity:.2%} of equity at the stops" if a.equity else "")
+        )
+        return (
+            '<div class="tiles">'
+            + _tile(
+                f"Equity · {escape(a.account_ref)}",
+                _money(a.equity),
+                sparkline(curve) if len(curve) > 2 else "",
+            )
+            + day
+            + _tile("Open risk", _money(risk), risk_note)
+            + _tile("Buying power", _money(a.buying_power), f"cash {_money(a.cash)}")
+            + "</div>"
+        )
+
+    def _symbol(self, query: dict[str, str]) -> tuple[str, str]:
+        symbol = query.get("s", "").strip().upper()
+        if not SYMBOL.match(symbol):
+            return "Symbols", (
+                '<form method="get" action="/symbol" class="search wide"><input name="s" '
+                'placeholder="Symbol, such as NVDA" maxlength="10" required autofocus>'
+                '<button class="primary">Open</button></form>'
+            )
+        data = self.symbol_data(symbol) if self.symbol_data else SymbolData(error="no data")
+        snap = self.snapshot()
+        position = next((p for p in snap.positions if p.instrument.symbol == symbol), None)
+        orders = [o for o in snap.open_orders if o.intent.instrument.symbol == symbol]
+        parts = []
+        bars = list(data.bars)
+        last = None
+        if data.quote is not None:
+            last = data.quote.last or data.quote.bid or data.quote.ask
+        if last is None and bars:
+            last = bars[-1].close
+        if last is not None:
+            change = ""
+            if len(bars) >= 2:
+                prev = bars[-2].close if bars[-1].close == last else bars[-1].close
+                if prev:
+                    move = last - prev
+                    cls = "good" if move >= 0 else "bad"
+                    change = (
+                        f'<span class="{cls}">{"+" if move >= 0 else "-"}{abs(move):,.2f} '
+                        f"({move / prev:+.2%})</span>"
+                    )
+            parts.append(f'<div class="quote"><span class="big">{last:,.2f}</span> {change}</div>')
+        if data.error:
+            parts.append(f'<p class="muted">{escape(data.error)}</p>')
+        levels: list[tuple[str, Decimal]] = []
+        if position is not None:
+            levels.append(("avg cost", position.avg_price))
+        for o in orders:
+            if o.intent.stop_price is not None:
+                levels.append(("stop", o.intent.stop_price))
+            elif o.intent.limit_price is not None:
+                levels.append((f"{o.intent.side.value} limit", o.intent.limit_price))
+        if bars:
+            recent = bars[-130:]
+            chart = price_chart([b.ts for b in recent], [b.close for b in recent], levels[:5])
+            parts.append(f'<div class="card chartbox">{chart}</div>')
+        if self.chat is not None:
+            ask = (
+                f"What's your read on {symbol} right now? Look at the chart, my position and "
+                "my open orders."
+            )
+            parts.append(
+                '<form method="post" action="/chat/send" class="askform">'
+                f'<input type="hidden" name="back" value="/symbol?s={symbol}">'
+                f'<input type="hidden" name="text" value="{escape(ask)}">'
+                f'<button class="primary">Ask the agent about {symbol}</button></form>'
+            )
+        parts.append("<h2>Position</h2>")
+        if position is None:
+            parts.append(_empty(f"You don't hold {symbol}."))
+        else:
+            parts.append(_positions(Snapshot(snap.account, [position], snap.quotes, orders)))
+            if query.get("confirm") == "close" and self.close is not None:
+                exit_side = Side.SELL if position.quantity > 0 else Side.BUY
+                n = sum(1 for o in orders if o.intent.side == exit_side)
+                also = f" and cancels its {n} exit order{'s' * (n != 1)} first" if n else ""
+                side = "Sell" if position.quantity > 0 else "Buy back"
+                parts.append(
+                    f'<div class="card confirm"><p><strong>{side} all '
+                    f"{abs(position.quantity).normalize():f} {symbol} at market?</strong> This "
+                    f"runs every risk check{also}. If the checks block the order, the "
+                    "position stays open.</p>"
+                    '<form method="post" action="/positions/close" class="inline">'
+                    f'<input type="hidden" name="symbol" value="{symbol}">'
+                    f'<button class="danger">Yes, close {symbol}</button></form> '
+                    f'<a href="/symbol?s={symbol}">Keep it</a></div>'
+                )
+        if orders:
+            parts.append("<h2>Open orders</h2>")
+            parts.append(_orders(orders, f"/symbol?s={symbol}"))
+        mentions = []
+        needle = f'"{symbol}"'
+        for e in self.journal.events(newest_first=True, limit=600):
+            if e.kind in QUIET_KINDS:
+                continue
+            if needle in json.dumps(e.payload, default=str):
+                mentions.append(e)
+            if len(mentions) >= 15:
+                break
+        parts.append("<h2>History</h2>")
+        parts.append(
+            _table(
+                ["When", "What", "Ticket", "Detail"],
+                [
+                    [
+                        _when(e.ts),
+                        escape(e.kind),
+                        _link_ticket(e.ticket_id) if e.ticket_id else "",
+                        escape(self.describe(e)),
+                    ]
+                    for e in mentions
+                ],
+            )
+            if mentions
+            else _empty(f"Nothing in the journal about {symbol} yet.")
+        )
+        return symbol, "\n".join(parts)
 
     def _inbox(self, query: dict[str, str]) -> tuple[str, str]:
         now = datetime.now(UTC)
@@ -538,86 +732,201 @@ _LOCKED = (
 )
 
 _CSS = """
-:root { --bg: #fbfbfa; --fg: #1d1d1b; --muted: #6b6b66; --line: #e2e1dc; --card: #ffffff;
-  --side: #f3f2ee; --hover: #e9e8e2; --accent: #2459c7; --good: #1f7a3d; --bad: #b3261e; }
+:root { --bg: #fbfbf9; --fg: #1c1c1a; --muted: #6e6d68; --faint: #9a9993; --line: #e6e5df;
+  --card: #ffffff; --side: #f4f3ef; --hover: #ebeae4; --accent: #2f5bd3; --accent-soft: #e8eefc;
+  --good: #1e7b45; --good-soft: #e6f4ea; --bad: #b42318; --bad-soft: #fdecea;
+  --shadow: 0 1px 2px rgba(20, 20, 18, .05), 0 1px 1px rgba(20, 20, 18, .03); }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #1a1a19; --fg: #ecebe6; --muted: #a09f99; --line: #34332f; --card: #21211f;
-    --side: #151514; --hover: #2c2c29; --accent: #7ea2f0; --good: #6cc28b; --bad: #f08a80; } }
+  :root { --bg: #1b1b1a; --fg: #ecebe6; --muted: #a3a29b; --faint: #77766f; --line: #32322f;
+    --card: #222220; --side: #161615; --hover: #2c2c29; --accent: #8aa8f5;
+    --accent-soft: #24304d; --good: #6fcf97; --good-soft: #1d3326; --bad: #f2877c;
+    --bad-soft: #3d2220; --shadow: none; } }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg);
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-.app { display: grid; grid-template-columns: 210px minmax(0, 1fr) 400px; height: 100vh; }
+  font: 14.5px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Inter, sans-serif;
+  -webkit-font-smoothing: antialiased; }
+.app { display: grid; grid-template-columns: 236px minmax(0, 1fr) 420px; height: 100vh; }
 .app.solo { grid-template-columns: minmax(0, 1fr); }
-.side { background: var(--side); border-right: 1px solid var(--line); padding: 16px 10px;
-  display: flex; flex-direction: column; gap: 18px; overflow-y: auto; }
-.brand { padding: 0 10px; } .brand strong { display: block; font-size: 17px; }
-.side nav { display: flex; flex-direction: column; gap: 2px; }
-.side nav a { display: flex; justify-content: space-between; align-items: center;
-  padding: 7px 10px; border-radius: 7px; color: var(--fg); text-decoration: none; }
-.side nav a:hover { background: var(--hover); }
-.side nav a.here { background: var(--hover); font-weight: 600; }
+/* left: navigation and conversations */
+.side { background: var(--side); border-right: 1px solid var(--line); padding: 14px 10px;
+  display: flex; flex-direction: column; gap: 14px; overflow-y: auto; min-height: 0; }
+.brand { display: flex; align-items: baseline; justify-content: space-between; padding: 2px 8px; }
+.brand strong { font-size: 16px; letter-spacing: -.01em; }
+.pill { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--good); background: var(--good-soft); border-radius: 999px; padding: 1px 8px; }
+.side nav { display: flex; flex-direction: column; gap: 1px; }
+.side nav a, .chats button { display: flex; justify-content: space-between; align-items: center;
+  width: 100%; padding: 6px 10px; border-radius: 8px; color: var(--fg); text-decoration: none;
+  border: 0; background: none; font: inherit; text-align: left; cursor: pointer; }
+.side nav a:hover, .chats button:hover { background: var(--hover); }
+.side nav a.here, .chats .here button { background: var(--hover); font-weight: 600; }
 .badge { background: var(--accent); color: var(--card); border-radius: 10px; padding: 0 7px;
-  font-size: 12px; font-weight: 600; }
-.status { margin-top: auto; padding: 0 10px; font-size: 13px; }
-.center { overflow-y: auto; padding: 20px 28px 48px; min-width: 0; }
-.center .inner { max-width: 1000px; margin: 0 auto; }
-h1 { font-size: 22px; margin: 4px 0 12px; } h2 { font-size: 16px; margin: 24px 0 8px; }
-a { color: var(--accent); }
+  font-size: 11.5px; font-weight: 600; line-height: 18px; }
+.search { display: flex; gap: 6px; padding: 0 2px; }
+.search input { flex: 1; min-width: 0; text-transform: uppercase; }
+.search.wide { max-width: 360px; }
+.section { font-size: 11.5px; font-weight: 600; color: var(--faint); text-transform: uppercase;
+  letter-spacing: .05em; padding: 0 10px; display: flex; justify-content: space-between;
+  align-items: center; }
+.chats { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+.chats form { margin: 0; }
+.chats button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status { margin-top: auto; padding: 8px 10px 0; font-size: 12.5px; color: var(--muted);
+  border-top: 1px solid var(--line); }
+/* center: the open page */
+.center { overflow-y: auto; padding: 26px 32px 56px; min-width: 0; }
+.center .inner { max-width: 1040px; margin: 0 auto; }
+h1 { font-size: 24px; letter-spacing: -.015em; margin: 0 0 14px; }
+h2 { font-size: 15px; margin: 28px 0 10px; }
+a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center;
+  justify-content: space-between; margin-bottom: 16px; color: var(--muted); }
+.switch { display: flex; gap: 10px; align-items: center; margin: 0; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px;
+  background: currentColor; vertical-align: 1px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px 12px; box-shadow: var(--shadow); min-width: 0; }
+.tile .label { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.tile .value { font-size: 22px; font-weight: 600; letter-spacing: -.01em;
+  font-variant-numeric: tabular-nums; margin: 2px 0; }
+.tile .sub { color: var(--muted); font-size: 12.5px; min-height: 18px; }
+.spark { display: block; margin-top: 4px; }
+.spark.good, .chart.good { color: var(--good); } .spark.bad, .chart.bad { color: var(--bad); }
+.chart { display: block; }
+.chart .line { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
+.chart .area { fill: currentColor; opacity: .08; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .axis { fill: var(--faint); font-size: 11px; }
+.chart .level { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 4; }
+.chart .level-label { fill: var(--muted); font-size: 11px; paint-order: stroke;
+  stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
+.chart .dot { fill: currentColor; }
+.chartbox { padding: 10px 12px 4px; }
+.quote { display: flex; align-items: baseline; gap: 12px; margin: -6px 0 12px; }
+.quote .big { font-size: 30px; font-weight: 600; letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums; }
+.askform { margin: 12px 0 0; }
 .table { overflow-x: auto; background: var(--card); border: 1px solid var(--line);
-  border-radius: 8px; }
+  border-radius: 12px; box-shadow: var(--shadow); }
 table { width: 100%; border-collapse: collapse; }
 tr:last-child td { border-bottom: none; }
-th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line);
-  font-variant-numeric: tabular-nums; vertical-align: top; }
-th { white-space: nowrap; color: var(--muted); font-weight: 500; font-size: 13px; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
-  padding: 12px 14px; margin: 10px 0; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums; vertical-align: middle; }
+th { white-space: nowrap; color: var(--muted); font-weight: 500; font-size: 12.5px; }
+th.num, td.num { text-align: right; white-space: nowrap; }
+td.act { text-align: right; white-space: nowrap; width: 1%; }
+td.act a { display: inline-block; font-size: 12.5px; padding: 2px 10px; border-radius: 8px;
+  border: 1px solid var(--line); color: var(--fg); text-decoration: none; background: var(--card); }
+td.act a:hover { border-color: var(--bad); color: var(--bad); }
+td a { white-space: nowrap; }
+.tk .sym, .what .sym { text-decoration: none; }
+.confirm form { margin-right: 10px; }
+td .sym { font-weight: 600; text-decoration: none; color: var(--fg); }
+td .sym:hover { color: var(--accent); }
+.empty { color: var(--muted); background: var(--card); border: 1px dashed var(--line);
+  border-radius: 12px; padding: 18px; text-align: center; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; margin: 10px 0; box-shadow: var(--shadow); }
 .card .order { font-weight: 600; } .muted { color: var(--muted); font-size: 13px; }
-.flash { background: var(--card); border-left: 3px solid var(--accent); padding: 8px 12px; }
+.confirm { border-color: var(--bad); }
+.flash { background: var(--accent-soft); border-radius: 10px; padding: 9px 14px; margin: 0 0 16px; }
 .good { color: var(--good); } .bad { color: var(--bad); }
-button { font: inherit; padding: 5px 14px; border-radius: 6px; border: 1px solid var(--line);
-  background: var(--card); color: var(--fg); cursor: pointer; }
+button { font: inherit; font-size: 13.5px; padding: 6px 14px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+button:hover { border-color: var(--faint); }
 button:disabled { opacity: .5; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--card); }
-button.danger { color: var(--bad); border-color: var(--bad); }
-button.small { padding: 2px 10px; font-size: 13px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--card);
+  font-weight: 500; }
+button.danger { color: var(--bad); border-color: var(--bad); background: var(--card); }
+button.small { padding: 2px 10px; font-size: 12.5px; }
+button.link { border: 0; background: none; padding: 0; color: var(--accent); }
 form.inline { display: inline; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px;
   align-items: end; }
-label { display: flex; flex-direction: column; font-size: 13px; color: var(--muted); gap: 3px; }
-input, select, textarea { font: inherit; padding: 5px 8px; border-radius: 6px;
-  border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
-code { font-size: 13px; }
+label { display: flex; flex-direction: column; font-size: 12.5px; color: var(--muted); gap: 3px; }
+input, select, textarea { font: inherit; padding: 6px 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft);
+  border-color: var(--accent); }
+code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; background: var(--hover);
+  border-radius: 4px; padding: 1px 4px; }
+/* right: the chat */
 .chat { background: var(--card); border-left: 1px solid var(--line); display: flex;
   flex-direction: column; min-height: 0; min-width: 0; }
-.chat-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px;
+.chat-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px;
   border-bottom: 1px solid var(--line); }
-.chat-head .model { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; }
-.log { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column;
-  gap: 10px; }
-.msg { white-space: pre-wrap; overflow-wrap: anywhere; }
-.msg.you { align-self: flex-end; background: var(--hover); padding: 8px 12px;
-  border-radius: 14px; max-width: 88%; }
-.tool { color: var(--muted); font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+.chat-head strong { white-space: nowrap; }
+.settings { flex: 1; min-width: 0; position: relative; }
+.settings summary { list-style: none; cursor: pointer; color: var(--muted); font-size: 13px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings summary::-webkit-details-marker { display: none; }
+.settings summary::after { content: " ▾"; }
+.settings form { position: absolute; z-index: 5; left: 0; right: -60px; top: 26px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+  display: flex; flex-direction: column; gap: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, .12); }
+.log { flex: 1; overflow-y: auto; padding: 18px 16px; display: flex; flex-direction: column;
+  gap: 12px; }
+.hello { color: var(--muted); margin: auto 0; text-align: center; padding: 0 12px; }
+.hello strong { display: block; color: var(--fg); font-size: 16px; margin-bottom: 4px; }
+.msg { overflow-wrap: anywhere; }
+.msg.you { align-self: flex-end; background: var(--hover); padding: 8px 13px;
+  border-radius: 16px 16px 4px 16px; max-width: 88%; white-space: pre-wrap; }
+.msg.agent p { margin: 0 0 8px; } .msg.agent p:last-child { margin-bottom: 0; }
+.msg.agent ul, .msg.agent ol { margin: 4px 0 8px; padding-left: 20px; }
+.msg.agent h3, .msg.agent h4, .msg.agent h5, .msg.agent h6 { font-size: 14.5px;
+  margin: 10px 0 4px; }
+.msg.agent pre { background: var(--hover); border-radius: 8px; padding: 8px 10px;
+  overflow-x: auto; font-size: 12.5px; }
+.msg.agent pre code { background: none; padding: 0; }
+.msg.agent .table { box-shadow: none; margin: 6px 0; }
+.msg.agent th, .msg.agent td { padding: 5px 8px; font-size: 13px; }
+.msg.agent hr { border: 0; border-top: 1px solid var(--line); }
+.tools { color: var(--muted); font-size: 12.5px; }
+.tools summary { cursor: pointer; width: fit-content; }
+.tools div { font: 11.5px/1.45 ui-monospace, Menlo, Consolas, monospace; margin: 4px 0 0 14px;
   overflow-wrap: anywhere; }
-.note { color: var(--muted); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.ask { margin: 0; } .ask pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px;
-  font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; }
-.ask form { display: inline; }
-.compose { border-top: 1px solid var(--line); padding: 10px; display: flex; gap: 8px;
-  align-items: flex-end; }
-.compose textarea { flex: 1; resize: vertical; min-height: 42px; max-height: 200px; }
-@media (max-width: 1150px) { .app { grid-template-columns: 180px minmax(0, 1fr) 340px; } }
-@media (max-width: 860px) {
+.note { color: var(--muted); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.typing { display: flex; gap: 4px; padding: 4px 2px; }
+.typing span { width: 6px; height: 6px; border-radius: 50%; background: var(--faint);
+  animation: blink 1.2s infinite ease-in-out; }
+.typing span:nth-child(2) { animation-delay: .15s; }
+.typing span:nth-child(3) { animation-delay: .3s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+.tk { background: var(--bg); border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px 14px; }
+.tk .head { display: flex; justify-content: space-between; gap: 8px; color: var(--muted);
+  font-size: 12px; }
+.tk .what { font-size: 17px; font-weight: 600; margin: 4px 0 8px; }
+.side-buy { color: var(--good); } .side-sell { color: var(--bad); }
+.tk dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px;
+  margin: 0 0 8px; }
+.tk dt { color: var(--muted); font-size: 11.5px; }
+.tk dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tk .why { font-size: 13px; margin: 0 0 10px; }
+.tk .done { font-weight: 600; font-size: 13px; }
+.tk form { display: flex; gap: 8px; margin: 0; }
+.tk pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px;
+  font: 12.5px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+.compose { padding: 10px 12px 12px; }
+.compose .box { display: flex; gap: 8px; align-items: flex-end; border: 1px solid var(--line);
+  border-radius: 14px; padding: 6px 6px 6px 12px; background: var(--bg); }
+.compose .box:focus-within { border-color: var(--accent); }
+.compose textarea { flex: 1; resize: none; min-height: 40px; max-height: 200px; border: 0;
+  background: none; padding: 6px 0; outline: none; }
+.compose .hint { color: var(--faint); font-size: 11.5px; margin: 5px 4px 0; }
+@media (max-width: 1250px) { .app { grid-template-columns: 200px minmax(0, 1fr) 360px; } }
+@media (max-width: 900px) {
   .app { display: block; height: auto; }
   .side { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px;
-    border-right: none; border-bottom: 1px solid var(--line); padding: 10px 6px; }
+    border-right: none; border-bottom: 1px solid var(--line); padding: 10px 8px; }
   .side nav { flex-direction: row; flex-wrap: wrap; }
-  .status { margin: 0; }
-  .center { overflow: visible; padding: 16px; }
-  .chat { border-left: none; border-top: 1px solid var(--line); height: 85vh; } }
+  .side nav a { width: auto; }
+  .section, .chats, .status { display: none; }
+  .center { overflow: visible; padding: 18px 16px; }
+  .chat { border-left: none; border-top: 1px solid var(--line); height: 88vh; } }
 """
 
 _NAV = [
@@ -630,7 +939,7 @@ _NAV = [
 ]
 
 # Our one script: send chat messages and answers in the background, poll the chat while the
-# agent works, and refresh the desk and inbox now and then. Every page works without it.
+# agent works, and refresh the open page now and then. Every page works without it.
 _SCRIPT = r"""(() => {
   const log = document.getElementById("log");
   const form = document.getElementById("compose");
@@ -639,9 +948,19 @@ _SCRIPT = r"""(() => {
   let version = log ? log.dataset.v : null;
   let busy = log ? log.dataset.busy === "1" : false;
   let timer = null;
+  const open = new Set();
 
   const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
   const toBottom = () => { log.scrollTop = log.scrollHeight; };
+
+  function buttons(stopping) {
+    if (!form) return;
+    form.querySelector(".send").hidden = busy;
+    const stop = form.querySelector(".stop");
+    stop.hidden = !busy;
+    stop.disabled = !!stopping;
+    stop.textContent = stopping ? "Stopping" : "Stop";
+  }
 
   async function refreshCenter() {
     if (!center || center.contains(document.activeElement)) return;
@@ -651,6 +970,10 @@ _SCRIPT = r"""(() => {
       const doc = new DOMParser().parseFromString(await r.text(), "text/html");
       const fresh = doc.querySelector(".center");
       if (fresh) center.innerHTML = fresh.innerHTML;
+      for (const part of [".side nav", ".chats"]) {
+        const fresh = doc.querySelector(part), here = document.querySelector(part);
+        if (fresh && here) here.innerHTML = fresh.innerHTML;
+      }
     } catch (e) {}
   }
 
@@ -661,19 +984,26 @@ _SCRIPT = r"""(() => {
       if (r.ok) {
         const s = await r.json();
         if (String(s.v) !== version) {
+          log.querySelectorAll("details[data-k]").forEach((d) => {
+            if (d.open) open.add(d.dataset.k); else open.delete(d.dataset.k);
+          });
           const follow = nearBottom();
           log.innerHTML = s.html;
+          log.querySelectorAll("details[data-k]").forEach((d) => {
+            if (open.has(d.dataset.k)) d.open = true;
+          });
           version = String(s.v);
           if (follow) toBottom();
-          if (s.model) document.querySelector(".chat-head .model").textContent = s.model;
+          const label = document.querySelector(".settings summary");
+          if (s.model && label) label.textContent = s.model;
         }
         const settled = busy && !s.busy;
         busy = s.busy;
-        form.querySelector("button").disabled = busy;
-        if (settled) refreshCenter();
+        buttons(s.stopping);
+        if (settled) setTimeout(refreshCenter, 300);  // after the chat is saved
       }
     } catch (e) {}
-    timer = setTimeout(poll, busy ? 1000 : 5000);
+    timer = setTimeout(poll, busy ? 800 : 5000);
   }
 
   async function post(action, data) {
@@ -685,18 +1015,29 @@ _SCRIPT = r"""(() => {
 
   if (log && form) {
     const box = form.querySelector("textarea");
+    const grow = () => { box.style.height = "auto"; box.style.height = box.scrollHeight + "px"; };
     toBottom();
     form.addEventListener("submit", (e) => {
       e.preventDefault();
       const text = box.value.trim();
       if (!text || busy) return;
       box.value = "";
+      grow();
       busy = true;
-      form.querySelector("button").disabled = true;
-      post("/chat/send", {text, back: "/"}).then(toBottom);
+      buttons(false);
+      post("/chat/send", {text}).then(toBottom);
     });
+    form.querySelector(".stop").addEventListener("click", (e) => {
+      e.preventDefault();
+      buttons(true);
+      post("/chat/stop", {});
+    });
+    box.addEventListener("input", grow);
     box.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        form.requestSubmit();
+      }
     });
     log.addEventListener("submit", (e) => {
       const f = e.target;
@@ -707,6 +1048,16 @@ _SCRIPT = r"""(() => {
       f.querySelectorAll("button").forEach((b) => { b.disabled = true; });
       post("/chat/answer", data).then(refreshCenter);
     });
+    document.addEventListener("submit", (e) => {
+      const f = e.target;
+      if (!f.matches("form.askform")) return;
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      buttons(false);
+      post("/chat/send", new FormData(f)).then(toBottom);
+    });
+    buttons(log.dataset.stopping === "1");
     poll();
   }
   if (center && center.dataset.live === "1") setInterval(refreshCenter, 30000);
@@ -727,40 +1078,87 @@ def _page(title: str, body: str, *, side: str = "", chat: str = "", live: bool =
     )
 
 
-def _side(here: str, waiting: int, halted: bool) -> str:
+def _side(
+    here: str,
+    waiting: int,
+    halted: bool,
+    chats: Sequence[ChatSummary] = (),
+    chat: WebChat | None = None,
+    back: str = "/",
+) -> str:
     links = []
     for href, name in _NAV:
         badge = f'<span class="badge">{waiting}</span>' if href == "/inbox" and waiting else ""
         cls = ' class="here"' if href == here else ""
         links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')
     status = (
-        '<span class="bad">Trading halted</span>'
+        '<span class="bad">● Trading halted</span>'
         if halted
-        else '<span class="muted">Trading allowed</span>'
+        else '<span class="good">●</span> Trading allowed'
     )
+    search = (
+        '<form method="get" action="/symbol" class="search"><input name="s" '
+        'placeholder="Symbol" maxlength="10" aria-label="Open a symbol" '
+        'autocomplete="off"></form>'
+    )
+    convo = ""
+    if chat is not None:
+        current = chat.state().chat_id
+        back_field = f'<input type="hidden" name="back" value="{escape(back)}">'
+        items = "".join(
+            f"<li{' class=here' if c.chat_id == current else ''}>"
+            f'<form method="post" action="/chat/open">{back_field}'
+            f'<input type="hidden" name="id" value="{escape(c.chat_id)}">'
+            f'<button title="{escape(c.title)}"><span>{escape(c.title)}</span></button></form></li>'
+            for c in chats
+        )
+        convo = (
+            '<div class="section"><span>Chats</span><form method="post" action="/chat/new">'
+            f'{back_field}<button class="small">New</button></form></div>'
+            f'<ul class="chats">{items or "<li class=muted style=padding:0_10px>None yet</li>"}'
+            "</ul>"
+        )
     return (
         '<aside class="side"><div class="brand"><strong>opentrader</strong>'
-        '<span class="muted">paper trading</span></div>'
-        f'<nav>{"".join(links)}</nav><div class="status">{status}</div></aside>'
+        '<span class="pill">paper</span></div>'
+        f'{search}<nav>{"".join(links)}</nav>{convo}<div class="status">{status}</div></aside>'
     )
 
 
-def _chat_pane(state: ChatState, back: str) -> str:
-    model = escape(state.model) if state.model else "connects on your first message"
+def _chat_pane(
+    state: ChatState, back: str, models: Sequence[str] = (), playbooks: Sequence[str] = ()
+) -> str:
+    model = escape(state.model) if state.model else "Default model"
     back_field = f'<input type="hidden" name="back" value="{escape(back)}">'
-    disabled = " disabled" if state.busy else ""
+    options = "".join(f'<option value="{escape(m)}">' for m in models)
+    books = '<option value="">No playbook</option>' + "".join(
+        f"<option{' selected' if p == state.playbook else ''}>{escape(p)}</option>"
+        for p in playbooks
+    )
+    settings = f"""<details class="settings"><summary>{model}</summary>
+    <form method="post" action="/chat/settings">{back_field}
+      <label>Model <input name="model" list="models" value="{escape(state.model or "")}"
+        placeholder="provider:model" maxlength="100" autocomplete="off"></label>
+      <datalist id="models">{options}</datalist>
+      <label>Playbook <select name="playbook">{books}</select></label>
+      <button class="primary">Use for this chat</button>
+      <span class="muted">The chat keeps its history when you switch.</span>
+    </form></details>"""
     return f"""
 <section class="chat" aria-label="Chat with the agent">
-  <div class="chat-head"><strong>Agent</strong><span class="model muted">{model}</span>
+  <div class="chat-head"><strong>Agent</strong>{settings}
     <form method="post" action="/chat/new">{back_field}<button class="small">New chat</button>
     </form></div>
-  <div class="log" id="log" data-v="{state.version}" data-busy="{int(state.busy)}">{
-        _chat_log(state)
-    }</div>
+  <div class="log" id="log" data-v="{state.version}" data-busy="{int(state.busy)}"
+    data-stopping="{int(state.stopping)}">{_chat_log(state)}</div>
   <form method="post" action="/chat/send" class="compose" id="compose">{back_field}
-    <textarea name="text" rows="2" maxlength="4000" required
+    <div class="box"><textarea name="text" rows="1" maxlength="4000" required
       placeholder="Ask about a stock, your positions, or a trade"></textarea>
-    <button class="primary"{disabled}>Send</button>
+    <button class="primary send"{" hidden" if state.busy else ""}>Send</button>
+    <button class="stop" formaction="/chat/stop" formnovalidate{
+        "" if state.busy else " hidden"
+    }>Stop</button></div>
+    <div class="hint">Enter to send, Shift+Enter for a new line. Orders wait for your Approve.</div>
   </form>
 </section>"""
 
@@ -768,13 +1166,37 @@ def _chat_pane(state: ChatState, back: str) -> str:
 def _chat_log(state: ChatState) -> str:
     if not state.entries:
         return (
-            '<p class="muted">Ask the agent about a stock, your positions or a trade idea. '
-            "Every order it proposes shows up here as a ticket and waits for your Approve, as "
-            "in <code>opentrader chat</code>.</p>"
+            '<div class="hello"><strong>What are we trading today?</strong>Ask about a stock, '
+            "your positions or a trade idea. Every order the agent proposes shows up here as a "
+            "ticket and waits for your Approve.</div>"
         )
-    parts = [_chat_entry(e) for e in state.entries]
+    parts: list[str] = []
+    tools: list[str] = []
+
+    def fold() -> None:
+        if tools:
+            n = len(tools)
+            parts.append(
+                f'<details class="tools" data-k="t{len(parts)}"><summary>Used {n} '
+                f"tool{'s' * (n != 1)}</summary>"
+                + "".join(f"<div>{escape(t)}</div>" for t in tools)
+                + "</details>"
+            )
+            tools.clear()
+
+    for e in state.entries:
+        if e.role == "tool":
+            tools.append(e.text)
+            continue
+        fold()
+        parts.append(_chat_entry(e))
+    fold()
     if state.busy:
-        parts.append('<div class="tool">Working...</div>')
+        label = "Stopping" if state.stopping else "Working"
+        parts.append(
+            f'<div class="typing" aria-label="{label}">'
+            "<span></span><span></span><span></span></div>"
+        )
     return "".join(parts)
 
 
@@ -783,31 +1205,172 @@ def _chat_entry(e: Entry) -> str:
     if e.role == "you":
         return f'<div class="msg you">{text}</div>'
     if e.role == "agent":
-        return f'<div class="msg">{text}</div>'
-    if e.role == "tool":
-        return f'<div class="tool">· {text}</div>'
+        return f'<div class="msg agent">{markdown(e.text)}</div>'
     if e.role == "error":
         return f'<div class="note bad">{text}</div>'
     if e.role == "ask":
         if e.answer is not None:
-            done = escape(e.answer)
             cls = "good" if e.answer == "Approved" else "muted"
-            return f'<div class="card ask"><pre>{text}</pre><span class="{cls}">{done}</span></div>'
-        ask = escape(e.ask_id or "")
-        return f"""<div class="card ask"><pre>{text}</pre>
-<form method="post" action="/chat/answer" class="answer"><input type="hidden" name="ask"
-  value="{ask}"><button class="primary" name="yes" value="1">Approve</button>
-  <button name="yes" value="0">Decline</button></form></div>"""
+            action = f'<div class="done {cls}">{escape(e.answer)}</div>'
+        else:
+            ask = escape(e.ask_id or "")
+            action = (
+                '<form method="post" action="/chat/answer" class="answer">'
+                f'<input type="hidden" name="ask" value="{ask}">'
+                '<button class="primary" name="yes" value="1">Approve</button>'
+                '<button name="yes" value="0">Decline</button></form>'
+            )
+        return f'<div class="tk">{_ticket_body(e)}{action}</div>'
     return f'<div class="note">{text}</div>'
 
 
-def _table(head: list[str], rows: list[list[str]]) -> str:
-    """`rows` hold HTML: callers escape what came from outside."""
-    th = "".join(f"<th>{escape(h)}</th>" for h in head)
-    trs = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
+def _ticket_body(e: Entry) -> str:
+    c = e.card
+    if not c:
+        return f"<pre>{escape(e.text)}</pre>"
+    side = c["side"]
+    facts = [
+        ("Price", c.get("price")),
+        ("Cost", c.get("est")),
+        ("Stop", c.get("stop")),
+        ("Target", c.get("target")),
+        ("At risk", c.get("risk")),
+        ("Reward", c.get("reward")),
+    ]
+    dl = "".join(f"<div><dt>{k}</dt><dd>{escape(v)}</dd></div>" for k, v in facts if v)
+    pct = f" · {escape(c['risk_pct'])}" if c.get("risk_pct") else ""
+    book = f" · {escape(c['playbook'])} playbook" if c.get("playbook") else ""
+    why = f'<p class="why">{escape(c["why"])}</p>' if c.get("why") else ""
+    symbol = escape(c["symbol"])
+    return (
+        f'<div class="head"><span>Order ticket · {escape(c["account"])}{book}</span>'
+        f"<span>{escape(c['ticket'])}</span></div>"
+        f'<div class="what"><span class="side-{side.lower()}">{escape(side)}</span> '
+        f'{escape(c["qty"])} <a class="sym" href="/symbol?s={symbol}">{symbol}</a> '
+        f'<span class="muted">{escape(c["how"])}</span></div>'
+        f"<dl>{dl}</dl>{why}"
+        f'<div class="muted" style="margin:0 0 10px">{escape(c["checks"])}{pct}</div>'
+    )
+
+
+def _table(head: list[str], rows: list[list[str]], num: Sequence[int] = ()) -> str:
+    """`rows` hold HTML: callers escape what came from outside. Columns in `num` hold
+    numbers and line up on the right."""
+
+    def cls(i: int) -> str:
+        return ' class="num"' if i in num else ""
+
+    th = "".join(f"<th{cls(i)}>{escape(h)}</th>" for i, h in enumerate(head))
+    trs = "".join(
+        "<tr>" + "".join(f"<td{cls(i)}>{c}</td>" for i, c in enumerate(row)) + "</tr>"
+        for row in rows
+    )
     return (
         f'<div class="table"><table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table></div>'
     )
+
+
+def _empty(text: str) -> str:
+    return f'<div class="empty">{escape(text)}</div>'
+
+
+def _tile(label: str, value: str, sub: str = "") -> str:
+    """`label` and `sub` hold HTML: callers escape what came from outside."""
+    return (
+        f'<div class="tile"><div class="label">{label}</div><div class="value">{value}</div>'
+        f'<div class="sub">{sub}</div></div>'
+    )
+
+
+def _last(p: Position, quote: Quote | None) -> Decimal | None:
+    """What closing would get: the last trade, else the bid for a long, the ask for a short."""
+    last = None
+    if quote is not None:
+        last = quote.last or (quote.bid if p.quantity > 0 else quote.ask)
+    if last is None and p.market_value is not None and p.quantity:
+        last = p.market_value / p.quantity
+    return last
+
+
+def _stops(snap: Snapshot, symbol: str, long: bool) -> list[Order]:
+    exit_side = Side.SELL if long else Side.BUY
+    return [
+        o
+        for o in snap.open_orders
+        if o.intent.instrument.symbol == symbol
+        and o.intent.side == exit_side
+        and o.intent.stop_price is not None
+    ]
+
+
+def _open_risk(snap: Snapshot) -> tuple[Decimal, int]:
+    """Dollars lost if every protective stop filled at its price, and how many positions
+    have no stop at all."""
+    risk, bare = Decimal(0), 0
+    for p in snap.positions:
+        stops = _stops(snap, p.instrument.symbol, p.quantity > 0)
+        if not stops:
+            bare += 1
+            continue
+        last = _last(p, snap.quotes.get(p.instrument.symbol)) or p.avg_price
+        stop = stops[0].intent.stop_price
+        assert stop is not None
+        risk += max((last - stop) * p.quantity, Decimal(0))
+    return risk, bare
+
+
+def _symbol_link(symbol: str) -> str:
+    s = escape(symbol)
+    return f'<a class="sym" href="/symbol?s={quote(symbol)}">{s}</a>'
+
+
+def _positions(snap: Snapshot) -> str:
+    rows = []
+    for p in snap.positions:
+        symbol = p.instrument.symbol
+        last = _last(p, snap.quotes.get(symbol))
+        value = pnl = pct = ""
+        if last is not None:
+            gain = (last - p.avg_price) * p.quantity
+            cost = abs(p.quantity) * p.avg_price
+            tone = "good" if gain >= 0 else "bad"
+            value = _money(abs(last * p.quantity))
+            pnl = f'<span class="{tone}">{_signed(gain)}</span>'
+            pct = f'<span class="{tone}">{gain / cost:+.2%}</span>' if cost else ""
+        stops = _stops(snap, symbol, p.quantity > 0)
+        stop = f"{stops[0].intent.stop_price}" if stops else '<span class="bad">none</span>'
+        rows.append(
+            [
+                _symbol_link(symbol),
+                f"{p.quantity.normalize():f}",
+                f"{p.avg_price:,.2f}",
+                f"{last:,.2f}" if last is not None else "",
+                value,
+                pnl,
+                pct,
+                stop,
+                f'<a href="/symbol?s={quote(symbol)}&amp;confirm=close">Close</a>',
+            ]
+        )
+    head = ["Symbol", "Shares", "Average", "Last", "Value", "P&L", "P&L %", "Stop", ""]
+    return _table(head, rows, num=(1, 2, 3, 4, 5, 6, 7)).replace(
+        "<td>" + '<a href="/symbol?s=', '<td class="act"><a href="/symbol?s='
+    )
+
+
+def _orders(orders: Sequence[Order], back: str) -> str:
+    rows = []
+    for o in orders:
+        row = _order_row(o)
+        row.append(
+            '<form method="post" action="/orders/cancel" class="inline">'
+            f'<input type="hidden" name="order" value="{escape(o.order_id)}">'
+            f'<input type="hidden" name="back" value="{escape(back)}">'
+            '<button class="small">Cancel</button></form>'
+        )
+        rows.append(row)
+    head = ["Order", "Side", "Shares", "Symbol", "Type", "Status", ""]
+    return _table(head, rows, num=(2,))
 
 
 def _ticket_card(item: InboxItem, now: datetime) -> str:
@@ -844,26 +1407,6 @@ def _order_text(item: InboxItem) -> str:
     return f"{i.side.value.upper()} {i.quantity.normalize():f} {i.instrument.symbol} {how}"
 
 
-def _position_row(p: Position, quote: Quote | None) -> list[str]:
-    last = None
-    if quote is not None:
-        last = quote.last or (quote.bid if p.quantity > 0 else quote.ask)
-    if last is None and p.market_value is not None and p.quantity:
-        last = p.market_value / p.quantity
-    pnl = ""
-    if last is not None:
-        value = (last - p.avg_price) * p.quantity
-        cls = "good" if value >= 0 else "bad"
-        pnl = f'<span class="{cls}">{_signed(value)}</span>'
-    return [
-        escape(p.instrument.symbol),
-        f"{p.quantity.normalize():f}",
-        str(p.avg_price),
-        f"{last:.2f}" if last is not None else "",
-        pnl,
-    ]
-
-
 def _order_row(o: Order) -> list[str]:
     i = o.intent
     kind = {
@@ -873,10 +1416,10 @@ def _order_row(o: Order) -> list[str]:
         OrderType.STOP_LIMIT: f"stop {i.stop_price} limit {i.limit_price}",
     }.get(i.order_type, i.order_type.value)
     return [
-        escape(o.order_id),
+        f'<span class="muted">{escape(o.order_id)}</span>',
         escape(i.side.value),
         f"{(i.quantity - o.filled_quantity).normalize():f}",
-        escape(i.instrument.symbol),
+        _symbol_link(i.instrument.symbol),
         escape(kind),
         escape(o.status.value),
     ]
@@ -895,8 +1438,11 @@ def _money(value: Decimal) -> str:
     return f"${value:,.2f}"
 
 
-def _signed(value: Decimal) -> str:
-    return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+def _signed(value: Decimal, colored: bool = False) -> str:
+    text = f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+    if colored:
+        return f'<span class="{"good" if value >= 0 else "bad"}">{text}</span>'
+    return text
 
 
 def _price(text: str | None) -> Decimal | None:
@@ -923,5 +1469,6 @@ def _cookie(header: str) -> str:
 
 
 def _back(path: str, message: str) -> Response:
-    location = f"{path}?msg={quote(message)}" if message else path
+    joiner = "&" if "?" in path else "?"
+    location = f"{path}{joiner}msg={quote(message)}" if message else path
     return Response(303, "", (("Location", location),))
