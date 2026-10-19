@@ -16,12 +16,25 @@ import time as clock
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .backtest import (
+    STRATEGIES,
+    BacktestError,
+    BacktestStore,
+    Costs,
+    StrategyError,
+    journal_signals,
+    load_signals_csv,
+    parse_params,
+    result_json,
+    run_backtest,
+)
+from .backtest.tools import backtest_tools
 from .builtin import BUILTIN_CONNECTORS
 from .connectors import (
     AuthField,
@@ -376,6 +389,10 @@ def build_desk(
     registry = build_registry(data, broker, gate, source)
     if keeps_journal:
         registry.register_all(results_tools(journal))
+    if data is not None:
+        registry.register_all(
+            backtest_tools(data, limits, journal if keeps_journal else None, playbook_name)
+        )
     if skills:
         registry.register_all(skill_tools(skills))
     if playbook is not None and playbook.tools is not None:
@@ -1117,6 +1134,161 @@ def show_report(
             f"  ({results.unmatched_sells} sells had no buy in the journal to match, such as "
             "shares bought before opentrader; they are left out)"
         )
+    return 0
+
+
+# -- backtests ------------------------------------------------------------------------------
+
+
+def backtest_limits(risk_config: str | None, playbook_name: str | None) -> RiskLimits:
+    """The limits a live ticket would get: risk.toml, tightened by the playbook."""
+    try:
+        limits = RiskLimits.load(Path(risk_config) if risk_config else None)
+    except (ValueError, OSError) as exc:
+        raise SetupError(f"risk settings in {risk_config}: {exc}") from None
+    if playbook_name:
+        try:
+            limits = limits.tightened(library().get_playbook(playbook_name).risk)
+        except (PlaybookError, ValueError) as exc:
+            raise SetupError(f"playbook {playbook_name}: {exc}") from None
+    return limits
+
+
+def open_data(data_ref: str | None, data_dir: str | None, broker_ref: str) -> MarketDataPort:
+    """Just the market data feed, chosen as for a chat: the named feed, else the broker's own
+    data if it serves any, else Yahoo Finance."""
+    connectors = connector_registry()
+    if data_ref is None:
+        try:
+            desc = connectors.get(ConnectorRef.parse(broker_ref).connector).descriptor
+            data_ref = broker_ref if Port.MARKET_DATA in desc.ports else DEFAULT_DATA
+        except Exception:
+            data_ref = DEFAULT_DATA
+    try:
+        return _open(connectors, data_ref, {"directory": data_dir} if data_dir else {})
+    except Exception as exc:
+        raise SetupError(f"no market data from {data_ref}: {exc}") from None
+
+
+def _day(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date like 2024-01-31") from None
+
+
+def _backtest_money(text: str) -> Decimal:
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not value.is_finite() or value < 0:
+        raise argparse.ArgumentTypeError("must be zero or more")
+    return value
+
+
+def _pct(value: Any) -> str:
+    return "n/a" if value is None else f"{value:+.2f}%"
+
+
+def print_backtest(out: dict[str, Any], limit: int) -> None:
+    s = out["summary"]
+    print(
+        f"{out['strategy']} on {', '.join(out['symbols'])}, {out['start']} to {out['end']}"
+        f" ({out['settings']})"
+    )
+    print(
+        f"  ${out['starting_equity']:,.2f} -> ${out['final_equity']:,.2f}  "
+        f"return {_pct(out['return_pct'])}  a year {_pct(out['cagr_pct'])}  "
+        f"max drawdown {_pct(out['max_drawdown_pct'])}"
+    )
+    extra = [f"buy and hold {_pct(out['buy_and_hold_pct'])}"]
+    if out["sharpe"] is not None:
+        extra.append(f"Sharpe {out['sharpe']:.2f}")
+    extra.append(f"in the market {out['exposure_pct']:.0f}% of days")
+    print("  " + " · ".join(extra))
+    rate = f" ({s['win_rate_pct']:.0f}% won)" if s["win_rate_pct"] is not None else ""
+    noun = "trade" if s["trades"] == 1 else "trades"
+    print(f"  {s['trades']} {noun}, {s['wins']} won, {s['losses']} lost{rate}")
+    if s["trades"]:
+        parts = []
+        if s["profit_factor"] is not None:
+            parts.append(f"profit factor {s['profit_factor']:.2f}")
+        if s["average_r"] is not None:
+            parts.append(f"average {s['average_r']:+.2f}R")
+        if out["average_days_held"] is not None:
+            parts.append(f"held {out['average_days_held']:.0f} days on average")
+        exits = ", ".join(f"{n} {k}" for k, n in sorted(out["exits"].items()))
+        parts.append(f"exits: {exits}")
+        print("  " + " · ".join(parts))
+    if out["sized_by"]:
+        sized = ", ".join(f"{k} {n}" for k, n in sorted(out["sized_by"].items()))
+        print(f"  sizes set by: {sized}")
+    if out["skipped_entries"]:
+        skipped = ", ".join(f"{n} {k}" for k, n in sorted(out["skipped_entries"].items()))
+        print(f"  entries skipped: {skipped}")
+    for note in out["notes"]:
+        print(f"  note: {note}")
+    if limit and out["trades"]:
+        print("trades")
+        for t in out["trades"][-limit:]:
+            r = f"  {t['r']:+.2f}R" if t["r"] is not None else ""
+            print(
+                f"  {t['opened']} -> {t['closed']}  {t['symbol']:<6} {t['quantity']} @ "
+                f"{t['entry']} -> {t['exit']}  {_signed(Decimal(str(t['pnl'])))}{r}  "
+                f"{t['exit_by']}"
+            )
+    print("history only: fills are simulated at the next open with slippage, not a forecast")
+
+
+def run_backtest_cmd(args: argparse.Namespace) -> int:
+    today = datetime.now(UTC).date()
+    start = args.start or today - timedelta(days=3 * 365)
+    end = min(args.end or today, today)
+    try:
+        params = parse_params(args.set or [])
+        limits = backtest_limits(_path(args.risk), args.playbook)
+        signals = None
+        if args.strategy == "signals":
+            if args.signals_file:
+                signals = load_signals_csv(Path(args.signals_file).expanduser())
+            else:
+                journal = _need_journal(_path(args.journal))
+                if journal is None:
+                    return 1
+                signals = journal_signals(journal, args.source, args.author)
+        data = open_data(args.data, args.data_dir, args.broker)
+        result = run_backtest(
+            data,
+            args.strategy,
+            args.symbols,
+            start=start,
+            end=end,
+            limits=limits,
+            equity=args.equity,
+            params=params,
+            costs=Costs(args.slippage_bps, args.fee),
+            playbook=args.playbook,
+            signals=signals,
+        )
+    except (SetupError, BacktestError, StrategyError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print_backtest(result_json(result, trades=max(args.limit, 0)), args.limit)
+    if args.save:
+        run_id = BacktestStore(home() / "backtests").save(result)
+        print(f"saved as {run_id} (open the Backtest page in `opentrader ui` to see it)")
+    return 0
+
+
+def list_strategies() -> int:
+    for name, cls in STRATEGIES.items():
+        print(f"{name:<10} {cls.summary}")
+        for key, (default, help_text) in cls.params.items():
+            print(f"    {key}={default:g}  {help_text}")
+    print("signals    Replay the buy and sell calls the journal received (or --signals-file).")
+    print("    entry_days=3  days a call's entry price may take to fill")
+    print("    max_days=0  sell after this many days (0: no limit)")
     return 0
 
 
@@ -1908,7 +2080,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     """The web UI's pages and chat, without the server."""
     from .surfaces.chat import ChatStore, WebChat
     from .surfaces.runner import SignalRunner
-    from .surfaces.web import SymbolData, WebApp
+    from .surfaces.web import BacktestRequest, SymbolData, WebApp
 
     journal = Journal(journal_path, check_same_thread=False)
     inbox = Inbox(journal)
@@ -2048,6 +2220,26 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
                 command += [flag, str(value)]
         command += ["--every", str(args.every)]
         runner = SignalRunner(command)
+    backtests = BacktestStore(home() / "backtests")
+
+    def backtest(req: BacktestRequest) -> str:
+        try:
+            result = run_backtest(
+                open_data(args.data, args.data_dir, args.broker),
+                req.strategy,
+                req.symbols,
+                start=req.start,
+                end=req.end,
+                limits=backtest_limits(risk, req.playbook),
+                equity=req.equity,
+                params=parse_params([req.settings]) if req.settings.strip() else {},
+                playbook=req.playbook,
+                signals=req.signals,
+            )
+        except SetupError as exc:
+            raise BacktestError(str(exc)) from None
+        return backtests.save(result)
+
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args),
@@ -2068,6 +2260,8 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         models=list(dict.fromkeys(models)),
         playbooks=sorted(lib.playbooks),
         runner=runner,
+        backtest=backtest,
+        backtests=backtests,
     )
 
 
@@ -2327,6 +2521,36 @@ def main(argv: list[str] | None = None) -> int:
         default=30,
         help="seconds between the signal loop's passes, up to 1800 (default 30)",
     )
+    bt_cmd = sub.add_parser(
+        "backtest", help="test a strategy or past signals on price history, with your limits"
+    )
+    bt_cmd.add_argument(
+        "strategy", help="sma-cross, breakout, rsi-dip or signals; `list` shows their settings"
+    )
+    bt_cmd.add_argument("symbols", nargs="*", help="tickers (for signals: default all named)")
+    bt_cmd.add_argument("--start", type=_day, help="first day, YYYY-MM-DD (default 3 years ago)")
+    bt_cmd.add_argument("--end", type=_day, help="last day (default today)")
+    bt_cmd.add_argument(
+        "--set", action="append", metavar="KEY=VALUE", help="a strategy setting; can repeat"
+    )
+    bt_cmd.add_argument(
+        "--equity", type=_backtest_money, default=Decimal(100000), help="default 100000"
+    )
+    bt_cmd.add_argument("--playbook", default=os.environ.get("OPENTRADER_PLAYBOOK") or None)
+    bt_cmd.add_argument("--slippage-bps", type=_backtest_money, default=Decimal(5))
+    bt_cmd.add_argument("--fee", type=_backtest_money, default=Decimal(0), help="per order")
+    bt_cmd.add_argument("--source", help="signals: only calls whose source contains this")
+    bt_cmd.add_argument("--author", help="signals: only calls posted by this name")
+    bt_cmd.add_argument(
+        "--signals-file", help="signals: a CSV of date,symbol,side,entry,stop,target"
+    )
+    bt_cmd.add_argument("-n", "--limit", type=int, default=20, help="trades to list")
+    bt_cmd.add_argument("--save", action="store_true", help="keep the result for the web UI")
+    bt_cmd.add_argument("--journal", default=journal_default)
+    bt_cmd.add_argument("--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
+    bt_cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
+    bt_cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
+    bt_cmd.add_argument("--risk", default=risk_default)
     brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
     desk_flags(brief_cmd)
     brief_cmd.add_argument("--journal", default=journal_default)
@@ -2412,6 +2636,10 @@ def main(argv: list[str] | None = None) -> int:
         return show_journal(path, args.limit, args.ticket, args.all)
     if args.command == "chats":
         return list_chats(args.ref)
+    if args.command == "backtest":
+        if args.strategy == "list":
+            return list_strategies()
+        return run_backtest_cmd(args)
     if args.command == "parse":
         return show_parse(args.text)
     if args.command in ("signal", "alerts", "run", "jobs", "inbox", "brief", "ui"):

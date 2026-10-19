@@ -81,10 +81,11 @@ def price_chart(
             f'<text class="level-label" x="{left + 4}" y="{label_y:.1f}">{escape(label)}</text>'
         )
     parts.append(f'<circle class="dot" cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="3.5"/>')
+    stamp = "%b %d, %Y" if (dates[-1] - dates[0]).days > 300 else "%b %d"
     for x, anchor, when in ((left, "start", dates[0]), (right, "end", dates[-1])):
         parts.append(
             f'<text class="axis" x="{x}" y="{height - 6}" text-anchor="{anchor}">'
-            f"{when.strftime('%b %d')}</text>"
+            f"{when.strftime(stamp)}</text>"
         )
     parts.append("</svg>")
     return "".join(parts)

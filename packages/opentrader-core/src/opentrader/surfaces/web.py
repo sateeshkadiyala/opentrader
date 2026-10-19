@@ -24,7 +24,7 @@ import threading
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +32,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from ..core.models import Account, Bar, Order, OrderType, Position, Quote, Side
+from ..backtest import STRATEGIES, BacktestError, BacktestStore, journal_signals, symbols_from
+from ..core.models import Account, Bar, Order, OrderType, Position, Quote, Side, Signal
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..journal import Journal, JournalEvent, trade_results
 from ..triggers.inbox import Inbox, InboxItem
@@ -70,6 +71,20 @@ class SymbolData:
 
 
 @dataclass(frozen=True)
+class BacktestRequest:
+    """A backtest asked for on the Backtest page, checked and ready to run."""
+
+    strategy: str
+    symbols: Sequence[str]
+    start: date
+    end: date
+    equity: Decimal
+    settings: str
+    playbook: str | None
+    signals: Sequence[Signal] | None = None
+
+
+@dataclass(frozen=True)
 class Response:
     status: int
     body: str
@@ -98,6 +113,8 @@ class WebApp:
         models: Sequence[str] = (),
         playbooks: Sequence[str] = (),
         runner: SignalRunner | None = None,
+        backtest: Callable[[BacktestRequest], str] | None = None,
+        backtests: BacktestStore | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
@@ -109,6 +126,8 @@ class WebApp:
         self.models = models
         self.playbooks = playbooks
         self.runner = runner
+        self.backtest = backtest
+        self.backtests = backtests
         self.inbox = Inbox(journal)
         self.signals = SignalQueue(journal)
         self.snapshot = snapshot
@@ -136,24 +155,28 @@ class WebApp:
             return Response(401, _page("Locked", _LOCKED))
         if not hmac.compare_digest(_cookie(headers.get("cookie", "")), self.key):
             return Response(401, _page("Locked", _LOCKED))
-        with self._lock:
-            if method == "GET":
+        if method == "GET":
+            with self._lock:
                 return self._get(url.path, query)
-            if method == "POST":
-                origin = headers.get("origin")
-                if origin and not self._local_host(urlsplit(origin).netloc):
-                    return Response(403, "cross-site form refused")
-                if len(body) > MAX_FORM:
-                    return Response(413, "form too large")
-                form = {k: v[-1] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
-                resp = self._post(url.path, form)
-                if headers.get("x-opentrader") == "fetch" and resp.status == 303:
-                    # the chat script posts in the background: no page to load, just the note
-                    location = dict(resp.headers).get("Location", "")
-                    note = parse_qs(urlsplit(location).query).get("msg", [""])[-1]
-                    return Response(200, json.dumps({"msg": note}), (), "application/json")
-                return resp
-        return Response(405, "method not allowed")
+        if method != "POST":
+            return Response(405, "method not allowed")
+        origin = headers.get("origin")
+        if origin and not self._local_host(urlsplit(origin).netloc):
+            return Response(403, "cross-site form refused")
+        if len(body) > MAX_FORM:
+            return Response(413, "form too large")
+        form = {k: v[-1] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
+        if url.path == "/backtest/run":
+            # Fetching history can take a while: run it without holding up other pages.
+            return self._run_backtest(form)
+        with self._lock:
+            resp = self._post(url.path, form)
+        if headers.get("x-opentrader") == "fetch" and resp.status == 303:
+            # the chat script posts in the background: no page to load, just the note
+            location = dict(resp.headers).get("Location", "")
+            note = parse_qs(urlsplit(location).query).get("msg", [""])[-1]
+            return Response(200, json.dumps({"msg": note}), (), "application/json")
+        return resp
 
     def _local_host(self, host: str) -> bool:
         name, _, port = host.rpartition(":") if ":" in host else (host, "", "")
@@ -171,6 +194,7 @@ class WebApp:
             "/risk": self._risk,
             "/symbol": self._symbol,
             "/activity": self._activity,
+            "/backtest": self._backtest,
         }
 
     def _safe_back(self, back: str) -> str:
@@ -273,6 +297,45 @@ class WebApp:
                     return _back(back, "That playbook isn't installed.")
                 return _back(back, chat.configure(form.get("model"), playbook))
         return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    def _run_backtest(self, form: dict[str, str]) -> Response:
+        if self.backtest is None or self.backtests is None:
+            return _back("/backtest", "Backtests are off in this UI.")
+        strategy = form.get("strategy", "")
+        try:
+            if strategy not in STRATEGIES and strategy != "signals":
+                raise BacktestError("Pick a strategy.")
+            symbols = symbols_from(form.get("symbols", ""))
+            today = datetime.now(UTC).date()
+            start = _form_day(form.get("start"), today - timedelta(days=3 * 365))
+            end = min(_form_day(form.get("end"), today), today)
+            equity = _price(form.get("equity")) or Decimal(100000)
+            playbook = form.get("playbook") or None
+            if playbook is not None and playbook not in self.playbooks:
+                raise BacktestError("That playbook isn't installed.")
+            signals = None
+            if strategy == "signals":
+                with self._lock:
+                    signals = journal_signals(self.journal, form.get("source", "")[:100] or None)
+            elif not symbols:
+                raise BacktestError("Name at least one symbol, such as AAPL.")
+            run_id = self.backtest(
+                BacktestRequest(
+                    strategy,
+                    symbols,
+                    start,
+                    end,
+                    equity,
+                    form.get("settings", "")[:300],
+                    playbook,
+                    signals,
+                )
+            )
+        except ValueError as exc:  # BacktestError and StrategyError included
+            return _back("/backtest", str(exc))
+        except Exception as exc:
+            return _back("/backtest", f"The backtest failed: {type(exc).__name__}: {exc}")
+        return _back(f"/backtest?run={run_id}", "")
 
     def _new_signal(self, form: dict[str, str]) -> Response:
         symbol = form.get("symbol", "").strip().upper()
@@ -445,6 +508,8 @@ class WebApp:
                 f'<input type="hidden" name="text" value="{escape(ask)}">'
                 f'<button class="primary">Ask the agent about {symbol}</button></form>'
             )
+        if self.backtest is not None:
+            parts.append(f'<p><a href="/backtest?s={symbol}">Backtest {symbol}</a></p>')
         parts.append("<h2>Position</h2>")
         if position is None:
             parts.append(_empty(f"You don't hold {symbol}."))
@@ -682,6 +747,78 @@ class WebApp:
             )
         return "Results", "\n".join(parts)
 
+    def _backtest(self, query: dict[str, str]) -> tuple[str, str]:
+        if self.backtest is None or self.backtests is None:
+            return "Backtest", _empty("Backtests are off in this UI.")
+        parts = []
+        run = self.backtests.load(query.get("run", "")) if query.get("run") else None
+        if run is not None:
+            parts.append(_backtest_result(run.data))
+        symbol = query.get("s", "").strip().upper()
+        last = run.data if run is not None else {}
+        chosen = last.get("strategy") or "breakout"
+        options = "".join(
+            f'<option value="{n}"{" selected" * (n == chosen)}>{n}</option>'
+            for n in [*STRATEGIES, "signals"]
+        )
+        playbooks = '<option value="">none</option>' + "".join(
+            f'<option value="{escape(p)}">{escape(p)}</option>' for p in self.playbooks
+        )
+        symbols = symbol if SYMBOL.match(symbol) else " ".join(last.get("symbols") or [])
+        today = datetime.now(UTC).date()
+        start = last.get("start") or (today - timedelta(days=3 * 365)).isoformat()
+        help_rows = "".join(
+            f"<li><strong>{n}</strong>: {escape(cls.summary)} Settings: "
+            + ", ".join(f"<code>{k}={d:g}</code> {escape(h)}" for k, (d, h) in cls.params.items())
+            + "</li>"
+            for n, cls in STRATEGIES.items()
+        )
+        parts.append(
+            f"""<h2>{"Run another" if run else "Test a strategy on history"}</h2>
+<p>Sized by your risk limits (and the playbook's, if you pick one), filled at the next day's
+open with 5 bps slippage. History, not a forecast.</p>
+<form method="post" action="/backtest/run" class="grid">
+  <label>Strategy <select name="strategy">{options}</select></label>
+  <label>Symbols <input name="symbols" value="{escape(symbols)}" placeholder="AAPL MSFT NVDA"
+    maxlength="300"></label>
+  <label>From <input name="start" type="date" value="{escape(start)}"></label>
+  <label>To <input name="end" type="date" value="{today.isoformat()}"></label>
+  <label>Starting equity <input name="equity" inputmode="decimal" value="100000"></label>
+  <label>Playbook <select name="playbook">{playbooks}</select></label>
+  <label>Settings <input name="settings" placeholder="fast=10 slow=30" maxlength="300"></label>
+  <label>Signal source <input name="source" placeholder="for signals: telegram, a group"
+    maxlength="100"></label>
+  <button class="primary">Run backtest</button>
+</form>
+<details class="help"><summary>What the strategies do</summary><ul>{help_rows}
+<li><strong>signals</strong>: replays the buy and sell calls in your journal (TradingView,
+Telegram, Discord or typed in), filtered by source. Symbols may be left blank. Settings:
+<code>entry_days=3</code> days a call's entry price may take to fill, <code>max_days=0</code>
+sell after this many days.</li></ul></details>"""
+        )
+        saved = self.backtests.list()[:20]
+        if saved:
+            parts.append("<h2>Saved runs</h2>")
+            parts.append(
+                _table(
+                    ["Run", "Strategy", "Symbols", "Period", "Return", "Max DD", "Trades"],
+                    [
+                        [
+                            f'<a href="/backtest?run={r.run_id}">{_when(r.saved)}</a>',
+                            escape(r.data.get("strategy", "")),
+                            escape(_short_list(r.data.get("symbols") or [])),
+                            escape(f"{r.data.get('start')} to {r.data.get('end')}"),
+                            _pct_cell(r.data.get("return_pct")),
+                            _pct_cell(r.data.get("max_drawdown_pct")),
+                            str(r.data.get("trade_count", "")),
+                        ]
+                        for r in saved
+                    ],
+                    num=(4, 5, 6),
+                )
+            )
+        return "Backtest", "\n".join(parts)
+
     def _risk(self, query: dict[str, str]) -> tuple[str, str]:
         try:
             limits = self.limits()
@@ -826,6 +963,11 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
 .switch { display: flex; gap: 10px; align-items: center; margin: 0; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px;
   background: currentColor; vertical-align: 1px; }
+.lead { margin: 0 0 12px; }
+.nowrap { white-space: nowrap; }
+.facts { color: var(--muted); font-size: 13px; margin: 12px 0; padding-left: 18px; }
+.help { color: var(--muted); font-size: 13px; margin: 12px 0; }
+.help li { margin: 4px 0; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
 .tile { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
   padding: 14px 16px 12px; box-shadow: var(--shadow); min-width: 0; }
@@ -977,6 +1119,7 @@ _NAV = [
     ("/activity", "Activity"),
     ("/journal", "Journal"),
     ("/report", "Results"),
+    ("/backtest", "Backtest"),
     ("/risk", "Risk"),
 ]
 
@@ -1318,6 +1461,130 @@ def _table(head: list[str], rows: list[list[str]], num: Sequence[int] = ()) -> s
     return (
         f'<div class="table"><table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table></div>'
     )
+
+
+def _backtest_trade(t: dict[str, Any]) -> list[str]:
+    return [
+        f'<span class="nowrap">{escape(t["opened"])}</span>',
+        f'<span class="nowrap">{escape(t["closed"])}</span>',
+        _symbol_link(t["symbol"]) if SYMBOL.match(t["symbol"]) else "",
+        escape(t["quantity"]),
+        escape(t["entry"]),
+        escape(t["exit"]),
+        _signed(Decimal(str(t["pnl"])), colored=True),
+        f"{t['r']:+.2f}" if t.get("r") is not None else "",
+        escape(t["exit_by"]),
+    ]
+
+
+def _form_day(text: str | None, default: date) -> date:
+    text = (text or "").strip()
+    if not text:
+        return default
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise BacktestError(f"{text!r} is not a date like 2024-01-31") from None
+
+
+def _pct_cell(value: Any, colored: bool = True) -> str:
+    if value is None:
+        return "-"
+    text = f"{value:+.2f}%"
+    return f'<span class="{"good" if value >= 0 else "bad"}">{text}</span>' if colored else text
+
+
+def _short_list(items: Sequence[str], keep: int = 4) -> str:
+    more = len(items) - keep
+    return ", ".join(items[:keep]) + (f" +{more}" if more > 0 else "")
+
+
+def _backtest_result(d: dict[str, Any]) -> str:
+    """One saved backtest: headline tiles, the equity curve, why entries were sized or
+    skipped, and the trades."""
+    s = d.get("summary") or {}
+    symbols = d.get("symbols") or []
+    links = ", ".join(_symbol_link(x) for x in symbols[:12] if SYMBOL.match(x))
+    head = (
+        f'<p class="lead"><strong>{escape(d.get("strategy", ""))}</strong> on {links}, '
+        f"{escape(str(d.get('start')))} to {escape(str(d.get('end')))} "
+        f'<span class="muted">({escape(d.get("settings", ""))})</span></p>'
+    )
+    bh = d.get("buy_and_hold_pct")
+    rate = s.get("win_rate_pct")
+    pf, avg_r = s.get("profit_factor"), s.get("average_r")
+    tiles = [
+        _tile(
+            "Return",
+            _pct_cell(d.get("return_pct")),
+            f"buy and hold {_pct_cell(bh, colored=False)}" if bh is not None else "",
+        ),
+        _tile(
+            "A year",
+            _pct_cell(d.get("cagr_pct")),
+            f"Sharpe {d['sharpe']:.2f}" if d.get("sharpe") is not None else "",
+        ),
+        _tile(
+            "Max drawdown",
+            _pct_cell(d.get("max_drawdown_pct")),
+            f"in the market {d.get('exposure_pct') or 0:.0f}% of days",
+        ),
+        _tile(
+            "Trades",
+            str(s.get("trades", 0)),
+            f"{rate:.0f}% won" if rate is not None else "",
+        ),
+        _tile(
+            "Profit factor",
+            f"{pf:.2f}" if pf is not None else "-",
+            f"average {avg_r:+.2f}R" if avg_r is not None else "",
+        ),
+        _tile(
+            "Final equity",
+            f"${d.get('final_equity') or 0:,.2f}",
+            f"from ${d.get('starting_equity') or 0:,.0f}",
+        ),
+    ]
+    parts = [head, f'<div class="tiles">{"".join(tiles)}</div>']
+    curve = d.get("equity_curve") or []
+    if len(curve) >= 2:
+        dates = [datetime.fromisoformat(day) for day, _ in curve]
+        values = [Decimal(str(v)) for _, v in curve]
+        start_eq = Decimal(str(d.get("starting_equity") or values[0]))
+        chart = price_chart(dates, values, [("start", start_eq)])
+        parts.append(f'<div class="card chartbox">{chart}</div>')
+    facts = []
+    if d.get("sized_by"):
+        facts.append(
+            "Sizes set by "
+            + ", ".join(f"{escape(k)} ({n})" for k, n in sorted(d["sized_by"].items()))
+        )
+    if d.get("skipped_entries"):
+        facts.append(
+            "Entries skipped: "
+            + ", ".join(f"{escape(k)} ({n})" for k, n in sorted(d["skipped_entries"].items()))
+        )
+    if d.get("exits"):
+        facts.append(
+            "Exits: " + ", ".join(f"{escape(k)} ({n})" for k, n in sorted(d["exits"].items()))
+        )
+    facts.extend(escape(n) for n in (d.get("notes") or [])[:8])
+    if facts:
+        parts.append('<ul class="facts">' + "".join(f"<li>{f}</li>" for f in facts) + "</ul>")
+    trades = d.get("trades") or []
+    if trades:
+        head = ["Opened", "Closed", "Symbol", "Shares", "Entry", "Exit", "P&L", "R", "Exit by"]
+        rows = [_backtest_trade(t) for t in reversed(trades[-200:])]
+        parts.append("<h2>Latest trades</h2>")
+        parts.append(_table(head, rows[:15], num=(3, 4, 5, 6, 7)))
+        if len(rows) > 15:
+            parts.append(
+                f'<details class="help"><summary>All {len(rows)} trades</summary>'
+                f"{_table(head, rows, num=(3, 4, 5, 6, 7))}</details>"
+            )
+    else:
+        parts.append(_empty("No trades: the strategy never bought in this period."))
+    return "\n".join(parts)
 
 
 def _empty(text: str) -> str:

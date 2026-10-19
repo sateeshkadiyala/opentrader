@@ -418,6 +418,42 @@ requests for any other host name and form posts from other sites, and pages load
 its own small one, which keeps the chat live.
 Use `--port` to change the port and `--no-browser` to just print the link.
 
+## Backtesting
+
+Test a strategy on daily history before trusting it with an order. A backtest sizes every
+trade with your own risk limits (risk.toml, tightened by `--playbook`), fills at the next
+day's open with 5 bps slippage, and counts a day that touches both the stop and the target
+as the stop.
+
+```shell
+uv run opentrader backtest list                          # strategies and their settings
+uv run opentrader backtest breakout AAPL MSFT NVDA --start 2022-01-01
+uv run opentrader backtest sma-cross SPY --set fast=10 --set slow=30 --playbook swing --save
+```
+
+Built in: `sma-cross` (moving average crossover), `breakout` (close above the 20-day high)
+and `rsi-dip` (oversold dips above the 200-day average). Each sets its stop from the
+average true range.
+
+`signals` replays the calls your journal received from TradingView, Telegram, Discord or by
+hand, so you can see how following a group would have gone:
+
+```shell
+uv run opentrader backtest signals --source telegram --author some_trader
+uv run opentrader backtest signals --signals-file calls.csv   # date,symbol,side,entry,stop,target
+```
+
+A call made before the 9:30 New York open is tried that day, a later one from the next day.
+An entry price waits up to 3 days as a limit (`--set entry_days=5`). Calls without an entry
+buy at the open.
+
+The report shows the return against buy and hold, the yearly rate, max drawdown, Sharpe,
+win rate, profit factor, average R, and which limit set each size. The web UI has a
+Backtest page with the equity curve and saved runs, and the agent has a `backtest` tool,
+so you can ask "how would a breakout strategy have done on NVDA since 2023?" It is history,
+not a forecast: daily bars can't show intraday order, and the daily loss and order count
+limits aren't simulated.
+
 ## Other commands
 
 | Command | What it does |
