@@ -65,6 +65,7 @@ class Journal:
         self._db.executescript(SCHEMA)
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self._clock = clock
+        self.clock = clock  # what "now" is for this journal's records
 
     def record(
         self,
@@ -75,23 +76,59 @@ class Journal:
         ticket_id: str | None = None,
         order_id: str | None = None,
     ) -> int:
+        with self._db:
+            return self._insert(kind, payload, account_ref, ticket_id, order_id)
+
+    def record_if(
+        self,
+        kind: str,
+        payload: dict[str, Any] | None,
+        *,
+        ticket_id: str,
+        allow: Callable[[list[JournalEvent]], bool],
+    ) -> int | None:
+        """Record `kind` for a ticket only if `allow` passes on the ticket's events so far.
+
+        The read and the write happen in one write-locked transaction, so two processes on
+        the same journal (`opentrader run` and a terminal) can't both pass. Returns the new
+        event's id, or None when `allow` refused.
+        """
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if not allow(self.events(ticket_id=ticket_id)):
+                self._db.rollback()
+                return None
+            event_id = self._insert(kind, payload, None, ticket_id, None)
+        except BaseException:
+            self._db.rollback()
+            raise
+        self._db.commit()
+        return event_id
+
+    def _insert(
+        self,
+        kind: str,
+        payload: dict[str, Any] | None,
+        account_ref: str | None,
+        ticket_id: str | None,
+        order_id: str | None,
+    ) -> int:
         from ..connectors.tools import to_jsonable
 
-        with self._db:
-            cur = self._db.execute(
-                "INSERT INTO events"
-                " (ts, session_id, kind, account_ref, ticket_id, order_id, payload)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    self._clock().isoformat(),
-                    self.session_id,
-                    kind,
-                    account_ref,
-                    ticket_id,
-                    order_id,
-                    json.dumps(to_jsonable(payload or {}), default=str),
-                ),
-            )
+        cur = self._db.execute(
+            "INSERT INTO events"
+            " (ts, session_id, kind, account_ref, ticket_id, order_id, payload)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                self._clock().isoformat(),
+                self.session_id,
+                kind,
+                account_ref,
+                ticket_id,
+                order_id,
+                json.dumps(to_jsonable(payload or {}), default=str),
+            ),
+        )
         return int(cur.lastrowid or 0)
 
     def events(

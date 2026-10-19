@@ -7,13 +7,14 @@ from opentrader.connectors import check_ports
 TOKEN = "bot-token"
 
 
-def message(mid, content="", author="caller", embeds=()):
+def message(mid, content="", author="caller", embeds=(), **extra):
     return {
         "id": str(mid),
         "content": content,
         "timestamp": "2026-10-19T15:00:00.000000+00:00",
-        "author": {"username": author},
+        "author": {"id": f"9{mid}", "username": author, "discriminator": "0"},
         "embeds": list(embeds),
+        **extra,
     }
 
 
@@ -21,6 +22,7 @@ class FakeDiscord:
     def __init__(self):
         self.messages = {"111": [message(1, "old: BUY AMD @ 150")]}
         self.status = 200
+        self.broken = set()  # channels that answer 403
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == f"Bot {TOKEN}"
@@ -39,12 +41,15 @@ class FakeDiscord:
                     {"id": "112", "name": "voice", "type": 2},
                 ],
             )
-        if path == "/channels/111":
-            return httpx.Response(200, json={"id": "111", "name": "calls"})
-        if path == "/channels/111/messages":
+        channel = path.split("/")[2] if path.startswith("/channels/") else None
+        if channel in self.broken:
+            return httpx.Response(403, json={"message": "Missing Access"})
+        if channel in self.messages and path == f"/channels/{channel}":
+            return httpx.Response(200, json={"id": channel, "name": f"calls-{channel}"})
+        if channel in self.messages and path == f"/channels/{channel}/messages":
             after = int(request.url.params.get("after", 0))
             limit = int(request.url.params["limit"])
-            found = [m for m in self.messages["111"] if int(m["id"]) > after]
+            found = [m for m in self.messages[channel] if int(m["id"]) > after]
             return httpx.Response(200, json=sorted(found, key=lambda m: -int(m["id"]))[:limit])
         return httpx.Response(404, json={"message": "Unknown Channel"})
 
@@ -71,9 +76,45 @@ def test_feed_reads_new_messages_and_embeds():
         ("2", "SELL TSLA @ 250", "@guru"),
         ("3", "BUY NVDA\nSL: 208", "@caller"),
     ]
-    assert got[0].source == "discord:main" and got[0].chat_title == "#calls"
+    assert got[0].source == "discord:main" and got[0].chat_title == "#calls-111"
+    assert [m.author_handle for m in got] == ["guru", "caller"]
     assert got[0].ts.tzinfo is not None
     assert f.poll() == []
+
+
+def test_handles_are_usernames_or_ids_and_webhooks_get_none():
+    api = FakeDiscord()
+    _, f = feed(api)
+    f.poll()
+    api.messages["111"] += [
+        message(2, "BUY NVDA", author="BigCaller", webhook_id="55"),  # any name it likes
+        message(3, "BUY NVDA", author="bigcaller"),
+        message(4, "BUY NVDA", author="BigCaller"),
+    ]
+    api.messages["111"][2]["author"]["discriminator"] = "1234"  # a bot's name, not unique
+    assert [(m.author, m.author_handle) for m in f.poll()] == [
+        ("@BigCaller", None),
+        ("@bigcaller", "93"),
+        ("@BigCaller", "bigcaller"),
+    ]
+
+
+def test_one_unreadable_channel_does_not_hold_up_the_others():
+    api = FakeDiscord()
+    api.messages["222"] = []
+    _, f = feed(api, channels=("111", "222"))
+    f.poll()
+    api.messages["111"].append(message(2, "BUY NVDA @ 215"))
+    api.broken.add("222")
+    [got] = f.poll()
+    assert got.message_id == "2" and f.last_errors == [
+        "channel 222: Discord refused the bot (it can't see that channel or read its history)"
+    ]
+    with pytest.raises(DiscordError, match="channel 222"):  # nothing read at all
+        f.poll()
+    api.broken.clear()
+    api.messages["222"].append(message(7, "SELL TSLA"))
+    assert [m.message_id for m in f.poll()] == ["7"] and f.last_errors == []
 
 
 def test_chats_lists_text_channels_and_validate_names_the_bot():

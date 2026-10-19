@@ -25,6 +25,7 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -42,7 +43,11 @@ from .signals import SignalQueue
 
 WEBHOOK_PATH = "/tradingview"
 MAX_BODY = 16 * 1024  # an alert message is a few hundred bytes
-MAX_PER_MINUTE = 60  # across all alerts; TradingView itself caps alerts well below this
+MAX_PER_MINUTE = 60  # per alert; TradingView itself caps alerts well below this
+MAX_CONNECTIONS = 16  # requests handled at once; more are answered 503
+TIMEOUT = 10  # seconds a client may take to send its request
+MAX_PRICE = Decimal(1_000_000)
+PRICE = re.compile(r"^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)$")  # plain decimals, no 1_000 or 1e9
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 SIDES = {"buy": Side.BUY, "long": Side.BUY, "sell": Side.SELL, "short": Side.SELL}
@@ -109,24 +114,28 @@ class Alerts:
 
     def _live(self) -> dict[str, tuple[Alert, str]]:
         live: dict[str, tuple[Alert, str]] = {}
-        for e in self.journal.events(kind="tv_alert_added"):
+        added = self.journal.events(kind="tv_alert_added")
+        revoked = self.journal.events(kind="tv_alert_revoked")
+        for e in sorted([*added, *revoked], key=lambda e: e.id):  # in the order they happened
             p = e.payload
+            if e.kind == "tv_alert_revoked":
+                live.pop(p["name"], None)
+                continue
             alert = Alert(p["name"], e.ts, frozenset(p.get("symbols") or ()), p.get("note", ""))
             live[p["name"]] = (alert, p["secret_hash"])
-        for e in self.journal.events(kind="tv_alert_revoked"):
-            live.pop(e.payload["name"], None)
         return live
 
 
 def _hash(secret: str) -> str:
-    return hashlib.sha256(secret.encode()).hexdigest()
+    # surrogatepass: a JSON body can carry a lone surrogate ("\ud800") that utf-8 refuses
+    return hashlib.sha256(secret.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def parse_alert(body: bytes, alerts: Alerts, now: datetime) -> Signal:
     """Turn a webhook body into a signal, or raise AlertError saying why not."""
     try:
         data = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, RecursionError):  # bad JSON, bad utf-8, huge ints, deep nesting
         raise AlertError("the alert message must be JSON; see `opentrader alerts add`") from None
     if not isinstance(data, dict):
         raise AlertError("the alert message must be a JSON object")
@@ -153,7 +162,7 @@ def parse_alert(body: bytes, alerts: Alerts, now: datetime) -> Signal:
     raw = message if isinstance(message, str) else ""
     sent = str(data.get("time") or "")
     if sent:
-        key = f"{name}|{sent}|{ticker}|{action}"
+        key = f"{name}|{sent}|{ticker}|{action}|{entry}|{stop}"
         signal_id = "tv-" + hashlib.sha256(key.encode()).hexdigest()[:12]
     else:  # no time to tell a retry from a new alert, so every post counts
         signal_id = "tv-" + secrets.token_hex(6)
@@ -181,7 +190,7 @@ def _price(data: dict[str, Any], *keys: str) -> Decimal | None:
 
 
 def _targets(data: dict[str, Any]) -> tuple[Decimal, ...]:
-    raw = data.get("targets", data.get("target"))
+    raw = data.get("targets") or data.get("target")
     if raw in (None, ""):
         return ()
     values = raw if isinstance(raw, list) else [raw]
@@ -193,12 +202,17 @@ def _targets(data: dict[str, Any]) -> tuple[Decimal, ...]:
 def _positive(value: Any, key: str) -> Decimal:
     if isinstance(value, bool):
         raise AlertError(f"{key} must be a price")
+    text = str(value).strip()
+    if not PRICE.match(text):
+        raise AlertError(f"{key} must be a price, not {text[:20]!r}")
     try:
-        number = Decimal(str(value).strip())
+        number = Decimal(text)
     except InvalidOperation:
-        raise AlertError(f"{key} must be a price, not {str(value)[:20]!r}") from None
+        raise AlertError(f"{key} must be a price, not {text[:20]!r}") from None
     if not number.is_finite() or number <= 0:
         raise AlertError(f"{key} must be above zero")
+    if number > MAX_PRICE:
+        raise AlertError(f"{key} is too large to be a price")
     return number
 
 
@@ -220,6 +234,43 @@ class RateLimit:
             return True
 
 
+class _Server(ThreadingHTTPServer):
+    """A threading server that handles at most `slots` requests at once."""
+
+    def __init__(self, address: tuple[str, int], handler: Any, slots: int) -> None:
+        self.slots = threading.BoundedSemaphore(slots)
+        super().__init__(address, handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.slots.acquire(blocking=False):
+            body = json.dumps({"ok": False, "detail": "busy, try again"}).encode()
+            head = (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            )
+            try:
+                request.settimeout(0.5)
+                # read the request first: closing with it unread resets the connection, and
+                # the client sees a broken pipe instead of the 503
+                request.recv(MAX_BODY + 8192)
+                request.sendall(head.encode() + body)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 class WebhookServer:
     """Listens for TradingView alerts and queues them as signals, on a background thread."""
 
@@ -232,14 +283,17 @@ class WebhookServer:
         on_signal: Callable[[Signal, bool], None] | None = None,
         on_refused: Callable[[str], None] | None = None,
         per_minute: int = MAX_PER_MINUTE,
+        max_connections: int = MAX_CONNECTIONS,
     ) -> None:
         self.journal_path = str(journal_path)
         self.on_signal = on_signal
         self.on_refused = on_refused
-        self.limit = RateLimit(per_minute)
+        self.per_minute = per_minute
+        self._limits: dict[str, RateLimit] = {}  # per alert, counting only verified posts
+        self.refused_limit = RateLimit(per_minute)  # refused posts, so junk can't flood the log
         self._lock = threading.Lock()  # one journal connection, used by one request at a time
         self._journal: Journal | None = None
-        self.httpd = ThreadingHTTPServer((host, port), self._handler())
+        self.httpd = _Server((host, port), self._handler(), max_connections)
         self._thread: threading.Thread | None = None
 
     @property
@@ -257,8 +311,6 @@ class WebhookServer:
 
     def receive(self, body: bytes) -> tuple[int, str]:
         """Handle one webhook body; returns the HTTP status and a short reason."""
-        if not self.limit.allow():
-            return 429, "too many alerts this minute"
         with self._lock:
             if self._journal is None:
                 # sqlite connections stay on the thread that made them unless told otherwise
@@ -267,9 +319,14 @@ class WebhookServer:
             try:
                 signal = parse_alert(body, Alerts(journal), datetime.now(UTC))
             except AlertError as exc:
+                if not self.refused_limit.allow():
+                    return 429, "too many refused alerts this minute"
                 if self.on_refused:
                     self.on_refused(str(exc))
                 return exc.status, str(exc)
+            limit = self._limits.setdefault(signal.source, RateLimit(self.per_minute))
+            if not limit.allow():
+                return 429, "too many alerts this minute"
             fresh = SignalQueue(journal).submit(signal)
         if self.on_signal:
             self.on_signal(signal, fresh)
@@ -279,6 +336,8 @@ class WebhookServer:
         server = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = TIMEOUT  # a slow client can't hold a thread forever
+
             def do_POST(self) -> None:  # noqa: N802 (the http.server API)
                 if self.path.split("?")[0] != WEBHOOK_PATH:
                     return self._answer(404, "not found")
@@ -288,7 +347,14 @@ class WebhookServer:
                     return self._answer(400, "bad length")
                 if length <= 0 or length > MAX_BODY:
                     return self._answer(413, "the alert message is empty or too long")
-                status, reason = server.receive(self.rfile.read(length))
+                raw = self.rfile.read(length)
+                try:
+                    status, reason = server.receive(raw)
+                except Exception as exc:  # answer, and say so, rather than drop the connection
+                    busy = isinstance(exc, sqlite3.OperationalError)  # such as a locked journal
+                    status, reason = (503, "busy, try again") if busy else (500, "internal error")
+                    if server.on_refused:
+                        server.on_refused(f"{reason} ({type(exc).__name__})")
                 self._answer(status, reason)
 
             def do_GET(self) -> None:  # noqa: N802

@@ -96,31 +96,28 @@ class Approvals:
         self._failed: dict[str, int] = {}
 
     def run_once(self) -> list[str]:
-        """Act on the taps, send new tickets, and take the buttons off finished ones."""
+        """Act on the taps, send new tickets, and take the buttons off finished ones. A chat
+        app error on one ticket is reported and the rest carry on."""
         lines: list[str] = []
         now = self._clock()
-        items = {i.ticket_id: i for i in self.inbox.items(now)}
-        sent = {
-            e.ticket_id or "": e.payload["message_id"]
-            for e in self.journal.events(kind="notice_sent")
-        }
-        closed = {e.ticket_id or "" for e in self.journal.events(kind="notice_closed")}
-        if self.buttons:
-            assert isinstance(self.notifier, ReplyChannel)
+        if isinstance(self.notifier, ReplyChannel):
+            # drained even with approvals off, so old buttons get an answer instead of a spinner
             for reply in self.notifier.replies():
-                line = self._tap(reply, items, closed)
+                try:
+                    line = self._tap(reply)
+                except Exception as exc:
+                    line = f"{self.ref}: couldn't handle a tap, {type(exc).__name__}: {exc}"
                 if line:
                     lines.append(line)
-        for item in items.values():
-            if item.status != "pending" or item.ticket_id in sent:
-                continue
-            if self._failed.get(item.ticket_id, 0) >= SEND_TRIES:
+        sent = {e.ticket_id or "": e for e in self.journal.events(kind="notice_sent")}
+        for item in self.inbox.pending(now):
+            if item.ticket_id in sent or self._failed.get(item.ticket_id, 0) >= SEND_TRIES:
                 continue
             result = self.notifier.send(ticket_notice(item, self.buttons))
             if result.ok:
                 self.journal.record(
                     "notice_sent",
-                    {"ref": self.ref, "message_id": result.message_id},
+                    {"ref": self.ref, "message_id": result.message_id, "buttons": self.buttons},
                     ticket_id=item.ticket_id,
                 )
                 lines.append(f"{item.ticket_id}: sent to {self.ref}")
@@ -130,18 +127,27 @@ class Approvals:
                 lines.append(
                     f"{item.ticket_id}: couldn't send to {self.ref}: {result.error}{gave_up}"
                 )
-        if self.buttons:
-            assert isinstance(self.notifier, ReplyChannel)
-            for ticket_id, message_id in sent.items():
-                fresh = self.inbox.get(ticket_id, now)
-                if ticket_id in closed or fresh is None or fresh.status == "pending":
-                    continue
-                note = f": {fresh.note}" if fresh.note else ""
-                self.notifier.close(str(message_id), f"No longer waiting: {fresh.status}{note}.")
-                self.journal.record("notice_closed", {"status": fresh.status}, ticket_id=ticket_id)
+        closed = {e.ticket_id or "" for e in self.journal.events(kind="notice_closed")}
+        for ticket_id, notice in sent.items():
+            fresh = self.inbox.get(ticket_id, now)
+            if ticket_id in closed or fresh is None or fresh.status == "pending":
+                continue
+            # recorded first, so a message the app can't edit (deleted, say) isn't retried forever
+            self.journal.record("notice_closed", {"status": fresh.status}, ticket_id=ticket_id)
+            if not notice.payload.get("buttons", True) or not isinstance(
+                self.notifier, ReplyChannel
+            ):
+                continue
+            note = f": {fresh.note}" if fresh.note else ""
+            try:
+                self.notifier.close(
+                    str(notice.payload["message_id"]), f"No longer waiting: {fresh.status}{note}."
+                )
+            except Exception as exc:
+                lines.append(f"{ticket_id}: couldn't update the message, {type(exc).__name__}")
         return lines
 
-    def _tap(self, reply: Reply, items: dict[str, InboxItem], closed: set[str]) -> str | None:
+    def _tap(self, reply: Reply) -> str | None:
         assert isinstance(self.notifier, ReplyChannel)
         if reply.sender_id != self.chat or reply.chat_id != self.chat:
             self.journal.record(
@@ -154,17 +160,23 @@ class Approvals:
                 },
             )
             return f"ignored a tap from {reply.sender_id} on {self.ref}: only your own chat counts"
+        if not self.buttons:
+            self.notifier.answer(reply, "Approvals from the chat are off; use the terminal.")
+            return None
         action, _, ticket_id = reply.value.partition(":")
-        item = items.get(ticket_id)
+        # read now, not at the start of the pass: an earlier tap in this batch may have placed it
+        item = self.inbox.get(ticket_id, self._clock())
         if action not in ("approve", "decline") or item is None:
             self.notifier.answer(reply, "That ticket isn't in the inbox.")
             return None
-        by = f"{self.ref}:{reply.sender_id}"
         if item.status != "pending":
-            text = f"Nothing done: the ticket is {item.status}."
-        elif action == "decline":
-            self.inbox.resolve(ticket_id, "declined", by)
-            text = "Declined."
+            # a second tap: say so in a pop-up, and leave the message showing the first result
+            self.notifier.answer(reply, f"Nothing done: the ticket is {item.status}.", True)
+            return None
+        by = f"{self.ref}:{reply.sender_id}"
+        if action == "decline":
+            declined = self.inbox.decline(ticket_id, by)
+            text = "Declined." if declined else "Nothing done: it is being placed elsewhere."
         else:
             text = self.place(item, by)
         fresh = self.inbox.get(ticket_id, self._clock())
@@ -172,11 +184,10 @@ class Approvals:
             # still waiting (blocked, say, or the market is shut): keep the buttons for later
             self.notifier.answer(reply, text, keep_buttons=True)
         else:
-            self.notifier.answer(reply, text)
             self.journal.record(
                 "notice_closed", {"status": fresh.status if fresh else "?"}, ticket_id=ticket_id
             )
-            closed.add(ticket_id)
+            self.notifier.answer(reply, text)
         return f"{ticket_id}: {action} on {self.ref}: {text}"
 
 
@@ -230,12 +241,14 @@ def morning_brief(
             qty = f"{p.quantity.normalize():f}"
             line = f"  {p.instrument.symbol} {qty} @ {p.avg_price}"
             quote = quotes.get(p.instrument.symbol)
-            last = (quote.last or quote.bid) if quote else None
+            # what closing would get: the bid for a long, the ask for a short
+            last = (quote.last or (quote.bid if p.quantity > 0 else quote.ask)) if quote else None
             if last is None and p.market_value is not None and p.quantity:
                 last = p.market_value / p.quantity
             if last is not None:
                 pnl = (last - p.avg_price) * p.quantity
-                pct = (last - p.avg_price) / p.avg_price if p.avg_price else Decimal(0)
+                cost = abs(p.quantity) * p.avg_price
+                pct = pnl / cost if cost else Decimal(0)
                 line += f", now {last:.2f}, {_signed(pnl)} ({pct:+.1%})"
             lines.append(line)
         if not positions:

@@ -312,7 +312,7 @@ uv run opentrader chats telegram-user:me       # your groups and channels, with 
 [[sources]]
 ref = "telegram-user:me"
 chats = ["-1001234567890"]    # only these chats are read
-authors = ["@caller"]         # optional: only the group's caller, not the chatter
+authors = ["@caller"]         # optional: only these usernames or numeric user ids
 ```
 
 Then `uv run opentrader run` reads them on every pass.

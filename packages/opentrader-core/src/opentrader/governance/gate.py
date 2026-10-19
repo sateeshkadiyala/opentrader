@@ -42,6 +42,7 @@ class Ticket:
     report: RiskReport
     created_at: datetime
     playbook: str | None = None
+    ref_price: Decimal | None = None  # the market price the checks saw, even for a limit order
 
 
 TicketApprover = Callable[[Ticket], bool]
@@ -124,6 +125,7 @@ class OrderGate:
             report,
             self._clock(),
             self.playbook,
+            ctx.reference_price,
         )
         if self.queue is not None:
             # An unattended run (a signal or a scheduled job) never approves its own orders,

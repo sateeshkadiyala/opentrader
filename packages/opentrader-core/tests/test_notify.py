@@ -99,6 +99,8 @@ def approvals(clock=None, place=None):
     placed = []
 
     def default_place(item, by):
+        if inbox.claim(item.ticket_id, by) is None:
+            return "Nothing done: it is being placed or declined elsewhere."
         placed.append((item.ticket_id, by))
         inbox.resolve(item.ticket_id, "approved", by, "placed as t-x")
         return "Placed."
@@ -326,3 +328,123 @@ def test_brief_command(capsys, tmp_path):
     none = str(tmp_path / "none.toml")
     assert cli.main(["brief", "--send", "--config", none, "--journal", journal, *desk]) == 2
     assert "needs a [notify] section" in capsys.readouterr().err
+
+
+def test_a_double_tap_places_once():
+    a, gate, inbox, chat, placed = approvals()
+    gate.propose(buy())
+    ticket = inbox.pending(NOW)[0].ticket_id
+    a.run_once()
+    chat.taps = [tap(f"approve:{ticket}"), tap(f"approve:{ticket}"), tap(f"decline:{ticket}")]
+    a.run_once()
+    assert len(placed) == 1 and inbox.get(ticket, NOW).status == "approved"
+    assert [text for _, text, _ in chat.answers] == [
+        "Placed.",
+        "Nothing done: the ticket is approved.",
+        "Nothing done: the ticket is approved.",
+    ]
+    assert [keep for _, _, keep in chat.answers] == [False, True, True]  # the result stays shown
+
+
+def test_a_failing_tap_does_not_lose_the_others():
+    a, gate, inbox, chat, _ = approvals()
+    gate.propose(buy())
+    gate.propose(buy(qty="2"))
+    first, second = (i.ticket_id for i in inbox.pending(NOW))
+    a.run_once()
+    answers = []
+
+    def flaky(reply, text, keep_buttons=False):
+        if not answers:
+            answers.append("boom")
+            raise RuntimeError("message to edit not found")
+        answers.append(text)
+
+    chat.answer = flaky
+    chat.taps = [tap(f"decline:{first}"), tap(f"decline:{second}")]
+    lines = a.run_once()
+    assert "couldn't handle a tap, RuntimeError" in lines[0]
+    assert inbox.get(first, NOW).status == inbox.get(second, NOW).status == "declined"
+    assert answers == ["boom", "Declined."]
+    a.run_once()
+    assert chat.closed == []  # both were marked closed before the network calls
+
+
+def test_closing_carries_on_past_a_message_that_cannot_be_edited():
+    a, gate, inbox, chat, _ = approvals()
+    gate.propose(buy())
+    gate.propose(buy(qty="2"))
+    first, second = (i.ticket_id for i in inbox.pending(NOW))
+    a.run_once()
+    inbox.decline(first, "user:local")
+    inbox.decline(second, "user:local")
+    calls = []
+
+    def close(message_id, text):
+        calls.append(message_id)
+        if message_id == "1":
+            raise RuntimeError("deleted")
+
+    chat.close = close
+    lines = a.run_once()
+    assert calls == ["1", "2"] and "couldn't update the message" in lines[0]
+    a.run_once()
+    assert calls == ["1", "2"]  # not retried every pass
+
+
+def test_taps_with_approvals_off_are_answered_not_acted_on():
+    a, gate, inbox, chat, placed = approvals()
+    a.buttons = False
+    gate.propose(buy())
+    ticket = inbox.pending(NOW)[0].ticket_id
+    a.run_once()
+    assert chat.sent[0].actions == ()
+    chat.taps = [tap(f"approve:{ticket}")]
+    a.run_once()
+    assert placed == [] and "off" in chat.answers[0][1]
+    inbox.decline(ticket, "user:local")
+    a.run_once()
+    assert chat.closed == []  # it never had buttons to take off
+
+
+def test_short_positions_in_the_brief():
+    gate, journal, inbox = queued_gate(Clock())
+    short = Position("paper:main", Instrument("AAPL"), D(-10), D(100))
+    quote = Quote(Instrument("AAPL"), D(109), D(110), None, NOW)
+    brief = morning_brief(
+        now=NOW,
+        journal=journal,
+        inbox=inbox,
+        calendar=MarketCalendar(),
+        account=Account("paper:main", "USD", D(1000), D(1000), D(1000)),
+        positions=[short],
+        quotes={"AAPL": quote},
+    )
+    assert "AAPL -10 @ 100, now 110.00, -$100.00 (-10.0%)" in brief.body
+
+
+def test_a_failed_brief_is_sent_again_later(tmp_path):
+    import argparse
+
+    from opentrader.governance.calendar import MARKET_TZ
+    from opentrader.triggers import Job, Notify
+
+    journal = Journal()
+    inbox = Inbox(journal)
+    chat = FakeChat()
+    chat.down = True
+    at = (datetime.now(MARKET_TZ) - timedelta(minutes=1)).time()
+    brief = Job("morning-brief", at, "-", "daily")
+    config = AutomationConfig(notify=Notify("telegram:main", "555", True, brief))
+    a = Approvals(
+        journal, inbox, chat, ref="telegram:main", chat="555", place=None, clock=journal.clock
+    )
+    args = argparse.Namespace(
+        data="csv", data_dir=str(tmp_path), paper_state="", broker="paper", risk=None
+    )
+    cli.notify_pass(args, journal, inbox, config, a, MarketCalendar())
+    assert journal.count("brief_failed") == 1 and chat.sent == []
+    chat.down = False
+    cli.notify_pass(args, journal, inbox, config, a, MarketCalendar())
+    cli.notify_pass(args, journal, inbox, config, a, MarketCalendar())
+    assert len(chat.sent) == 1 and chat.sent[0].title.startswith("Morning brief")

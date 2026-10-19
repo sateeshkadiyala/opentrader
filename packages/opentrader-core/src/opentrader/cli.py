@@ -45,6 +45,7 @@ from .governance import (
     HARD_MAX_AUTO_NOTIONAL,
     MarketCalendar,
     OrderGate,
+    ProposalResult,
     RiskLimits,
     StandingRule,
     StandingRules,
@@ -81,6 +82,7 @@ from .triggers import (
     morning_brief,
     parse_call,
 )
+from .triggers.config import LATE_START
 from .triggers.notify import PlaceTicket, drifted
 from .triggers.tradingview import WEBHOOK_PATH
 
@@ -485,6 +487,14 @@ def _find_connector(connectors: ConnectorRegistry, ref: str) -> tuple[ConnectorR
         return None
 
 
+def _pass_interval(text: str) -> int:
+    seconds = _whole_number(text)
+    # jobs and the brief start within 30 minutes of their time or not at all
+    if seconds > LATE_START.total_seconds():
+        raise argparse.ArgumentTypeError("at most 1800 seconds, or jobs could miss their time")
+    return seconds
+
+
 def _ask(field: AuthField) -> str:
     if field.help:
         print(f"  {field.label}: {field.help}")
@@ -566,20 +576,24 @@ def disconnect(ref: str) -> int:
     if found is None:
         return 2
     parsed, connector = found
+    status = 0
     try:
         removed = forget_credentials(connector.descriptor, parsed.account)
     except KeychainUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
-    if removed:
-        print(f"Removed {len(removed)} saved values for {parsed} from the OS keychain.")
+        status = 1
     else:
-        print(f"Nothing was saved for {parsed} in the OS keychain.")
-    forget = getattr(connector, "forget", None)  # state a connector keeps outside the keychain
+        if removed:
+            print(f"Removed {len(removed)} saved values for {parsed} from the OS keychain.")
+        else:
+            print(f"Nothing was saved for {parsed} in the OS keychain.")
+    # state a connector keeps outside the keychain, such as a login file: removed even when
+    # the keys came from the environment and there is no keychain
+    forget = getattr(connector, "forget", None)
     if forget is not None:
         for line in forget(parsed.account or "default"):
             print(line)
-    return 0
+    return status
 
 
 def _ports(connector: Any) -> str:
@@ -1173,7 +1187,9 @@ def decline_inbox(journal_path: str | None, ticket_id: str) -> int:
     inbox = Inbox(journal)
     if _pending(inbox, ticket_id) is None:
         return 1
-    inbox.resolve(ticket_id, "declined", "user:local")
+    if not inbox.decline(ticket_id, "user:local"):
+        print(f"error: ticket {ticket_id} is being placed elsewhere", file=sys.stderr)
+        return 1
     print(f"declined {ticket_id}")
     return 0
 
@@ -1221,19 +1237,67 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.yes:
-        gate.approver = lambda ticket: print("\n" + format_ticket(ticket)) or True
+
+        def approve(ticket: Ticket) -> bool:
+            print("\n" + format_ticket(ticket))
+            return True
+    else:
+        approve = ask_ticket
     print(f"checking {item.ticket_id} again with current prices")
-    result = gate.propose(item.intent)
+    lost: list[str] = []
+    result = place_ticket(inbox, gate, item, "user:local", approve, lost)
+    if result is None:
+        print(f"error: ticket {item.ticket_id} is being placed elsewhere", file=sys.stderr)
+        return 1
     if result.outcome == "submitted":
         status = result.order.status.value if result.order else "sent"
-        inbox.resolve(item.ticket_id, "approved", "user:local", f"placed as {result.ticket_id}")
         print(f"placed: order {result.order.order_id if result.order else ''} is {status}")
         return 0
+    if lost:
+        print(f"not placed: {lost[0]}")
+        return 1
     if result.outcome == "blocked":
         print(f"still in the inbox: {result.message}")
         return 1
     print("still in the inbox (not placed)")
     return 1
+
+
+def place_ticket(
+    inbox: Inbox,
+    gate: OrderGate,
+    item: InboxItem,
+    by: str,
+    approve: Callable[[Ticket], bool],
+    lost: list[str],
+) -> ProposalResult | None:
+    """Claim the ticket, re-check it and place it if `approve` says yes. None when someone
+    else has it. The claim is checked once more after the yes, since a prompt can sit open
+    while the ticket expires or a tap places it."""
+    claim = inbox.claim(item.ticket_id, by)
+    if claim is None:
+        return None
+
+    def guarded(ticket: Ticket) -> bool:
+        if not approve(ticket):
+            return False
+        if not inbox.holds(item.ticket_id, claim):
+            lost.append("the ticket expired or was handled elsewhere while waiting")
+            return False
+        return True
+
+    gate.approver = guarded
+    gate.approved_by = by
+    try:
+        result = gate.propose(item.intent)
+    except BaseException:
+        inbox.release(item.ticket_id)
+        raise
+    if result.outcome == "submitted":
+        inbox.resolve(item.ticket_id, "approved", by, f"placed as {result.ticket_id}")
+    elif not lost:
+        inbox.release(item.ticket_id)
+    return result
 
 
 def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> PlaceTicket:
@@ -1248,20 +1312,20 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
         moved: list[str] = []
 
         def approve(ticket: Ticket) -> bool:
-            why = drifted(item.est_price, ticket.est_price)
+            # market prices, not order prices: a limit ticket's limit never moves
+            why = drifted(item.ref_price or item.est_price, ticket.ref_price or ticket.est_price)
             if why:
                 moved.append(why)
             return why is None
 
-        gate.approver = approve
-        gate.approved_by = by
         try:
-            result = gate.propose(item.intent)
+            result = place_ticket(inbox, gate, item, by, approve, moved)
         except Exception as exc:  # the broker refused or is down: the ticket stays
             return f"Not placed, the broker said {type(exc).__name__}: {exc}. Still in the inbox."
+        if result is None:
+            return "Nothing done: it is being placed or declined elsewhere."
         if result.outcome == "submitted" and result.order is not None:
             order = result.order
-            inbox.resolve(item.ticket_id, "approved", by, f"placed as {result.ticket_id}")
             return f"Placed: order {order.order_id} is {order.status.value}."
         if moved:
             return f"Not placed: {moved[0]}. Still in the inbox."
@@ -1322,6 +1386,19 @@ def progress(kind: str, data: Any) -> None:
 
 
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
+    if args.webhook is not None and args.once:
+        print(
+            "error: --webhook listens while `opentrader run` keeps going; drop --once",
+            file=sys.stderr,
+        )
+        return 2
+    if args.webhook is not None and journal_path in (None, "", ":memory:"):
+        print(
+            "error: --webhook needs the journal in a file, where `opentrader alerts add` "
+            "keeps the alerts; set --journal or OPENTRADER_JOURNAL to a file",
+            file=sys.stderr,
+        )
+        return 2
     journal = _need_journal(journal_path)
     if journal is None:
         return 2
@@ -1365,7 +1442,14 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
             f"{stamp}  {signal.source}: {side} {signal.instrument.symbol}{who} queued", flush=True
         )
 
-    automation = Automation(journal, config, make_agent, feeds=feeds, on_signal=call_arrived)
+    try:  # one-off closures in risk.toml count for "market" days too
+        closed = RiskLimits.load(Path(args.risk) if args.risk else None).market_closed_dates
+    except (ValueError, OSError):
+        closed = frozenset()  # the risk checks report a bad file on the first proposal
+    calendar = MarketCalendar(closed)
+    automation = Automation(
+        journal, config, make_agent, calendar=calendar, feeds=feeds, on_signal=call_arrived
+    )
     notifier = open_notifier(config, feeds)
     if notifier is False:
         return 2
@@ -1401,6 +1485,8 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"{waiting} new signal{'s' if waiting > 1 else ''} to look at", flush=True)
     try:
         while True:
+            if approvals is not None:  # before the agent runs, which can be slow
+                notify_pass(args, journal, inbox, config, approvals, calendar)
             for outcome in automation.run_once():
                 stamp = datetime.now().strftime("%H:%M:%S")
                 if outcome.error:
@@ -1416,7 +1502,7 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
                         "(`opentrader journal --all` shows what it did)"
                     )
             if approvals is not None:
-                notify_pass(args, journal, inbox, config, approvals)
+                notify_pass(args, journal, inbox, config, approvals, calendar)
             if args.once:
                 return 0
             clock.sleep(max(args.every, 1))
@@ -1434,6 +1520,7 @@ def notify_pass(
     inbox: Inbox,
     config: AutomationConfig,
     approvals: Approvals,
+    calendar: MarketCalendar,
 ) -> None:
     """Send new tickets, act on taps, and send the morning brief when it is due."""
     stamp = datetime.now().strftime("%H:%M:%S")
@@ -1445,15 +1532,21 @@ def notify_pass(
     brief = config.notify.brief if config.notify else None
     if brief is None:
         return
+    now = datetime.now(UTC)
     sent = journal.events(kind="brief_sent", newest_first=True, limit=1)
-    if not brief.due(datetime.now(UTC), sent[0].ts if sent else None, MarketCalendar()):
+    if not brief.due(now, sent[0].ts if sent else None, calendar):
+        return
+    # a failed send is tried again on later passes while the start window lasts, 3 times
+    if journal.count("brief_failed", since=brief.scheduled_for(now, calendar)) >= 3:
         return
     try:
         result = approvals.notifier.send(build_brief(args, journal, inbox))
         error = result.error if not result.ok else None
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-    journal.record("brief_sent", {"ref": approvals.ref, "error": error})
+    journal.record(
+        "brief_failed" if error else "brief_sent", {"ref": approvals.ref, "error": error}
+    )
     print(
         f"{stamp}  morning brief: " + (f"couldn't send, {error}" if error else "sent"), flush=True
     )
@@ -1555,12 +1648,18 @@ def revoke_alert(journal_path: str | None, name: str) -> int:
 
 def _listen_address(value: str) -> tuple[str, int]:
     host, _, port = value.rpartition(":")
+    if ":" in host or "[" in host or "]" in host:
+        raise argparse.ArgumentTypeError(
+            "only IPv4 hosts such as 127.0.0.1 or 0.0.0.0 work, not IPv6"
+        )
     try:
         number = int(port)
     except ValueError:
         raise argparse.ArgumentTypeError("use PORT or HOST:PORT, such as 8765") from None
-    if not 0 <= number < 65536:  # 0 picks any free port
-        raise argparse.ArgumentTypeError("the port must be between 1 and 65535")
+    if not 0 <= number < 65536:
+        raise argparse.ArgumentTypeError(
+            "the port must be between 0 and 65535 (0 picks any free port)"
+        )
     return host or "127.0.0.1", number
 
 
@@ -1883,7 +1982,10 @@ def main(argv: list[str] | None = None) -> int:
         help="also take TradingView alerts on this port (host 127.0.0.1 unless given)",
     )
     run_cmd.add_argument(
-        "--every", type=_whole_number, default=30, help="seconds between passes (default 30)"
+        "--every",
+        type=_pass_interval,
+        default=30,
+        help="seconds between passes, up to 1800 (default 30)",
     )
     alerts_cmd = sub.add_parser("alerts", help="TradingView alerts that can send signals")
     alerts_cmd.add_argument("--journal", default=journal_default)

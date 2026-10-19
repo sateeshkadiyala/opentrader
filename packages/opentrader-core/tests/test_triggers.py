@@ -262,7 +262,10 @@ def test_automation_handles_signals_then_due_jobs_and_survives_a_failure():
     ]
     assert [o.error for o in outcomes] == [None, None, "RuntimeError: model down"]
     assert auto.signals.unhandled() == [] and auto.last_run(cfg.jobs[0]) == clock.now
-    assert auto.run_once() == []  # nothing new, and both jobs already ran today
+    # the review already ran today; the failed job is tried again, three times in all
+    assert [o.origin for o in auto.run_once()] == ["job:x"]
+    assert [o.origin for o in auto.run_once()] == ["job:x"]
+    assert auto.run_once() == [] and auto.last_run(cfg.jobs[1]) is None
 
 
 def test_a_failed_signal_is_tried_three_times():
@@ -417,3 +420,122 @@ def test_max_shares_uses_the_price_the_checks_use():
     assert tool(symbol="NVDA", stop_loss=230)["buy"]["error"].startswith("stop-loss 230")
     tight = tool(symbol="NVDA", stop_loss=227, limit_price=228)["buy"]
     assert tight["limited_by"] == "max_order_value" and tight["priced_from"] == "your limit price"
+
+
+def test_a_run_that_fails_after_queuing_is_not_retried():
+    gate, journal, inbox, _ = queued_gate()
+    attempts = []
+
+    class Flaky:
+        def run(self, session, prompt):
+            gate.propose(buy())  # the ticket is queued, then the model drops
+            raise ConnectionError("model went away")
+
+    def make_agent(playbook, model, origin, budget):
+        attempts.append(origin)
+        return Agent(Flaky(), Session(model="m"))
+
+    auto = Automation(journal, AutomationConfig(), make_agent, clock=Clock())
+    auto.signals.submit(manual_signal("s1", "AAPL", Side.BUY, NOW))
+    [outcome] = auto.run_once()
+    assert outcome.tickets and "after queuing a ticket" in outcome.error
+    assert auto.run_once() == [] and len(attempts) == 1 and len(inbox.pending(NOW)) == 1
+    [handled] = journal.events(kind="signal_handled")
+    assert handled.payload["tickets"] == list(outcome.tickets)
+
+
+def test_sizing_values_an_open_market_buy_like_the_check_does():
+    from dataclasses import replace
+
+    from opentrader.core import Account, Order, OrderStatus
+    from opentrader.governance import RiskEngine, RiskLimits
+    from opentrader.governance.risk import RiskContext, max_buy_shares
+
+    stock = Instrument("AAPL")
+    resting = Order("o1", OrderIntent("p", stock, Side.BUY, D(50)), OrderStatus.OPEN)
+    probe = OrderIntent("p", stock, Side.BUY, D(1), OrderType.LIMIT, limit_price=D(96))
+    equity = D(100_000)
+    ctx = RiskContext(
+        probe,
+        "paper",
+        Account("p", "USD", equity, equity, equity),
+        [],
+        [resting],
+        Quote(stock, D(100), D(100), D(100), NOW),
+        0,
+        equity,
+        NOW,
+    )
+    limits = RiskLimits(max_order_notional=D(1_000_000))
+    shares = max_buy_shares(ctx, limits)["max_shares"]
+    sized = replace(ctx, intent=replace(probe, quantity=D(shares)))
+    failed = [c.name for c in RiskEngine(limits).check(sized).checks if not c.passed]
+    assert "position_size" not in failed
+
+
+def test_a_ticket_is_claimed_once_across_processes(tmp_path):
+    path = tmp_path / "j.db"
+    clock = Clock()
+    gate, _, _, _ = queued_gate(clock)
+    terminal, phone = Inbox(Journal(path, clock=clock)), Inbox(Journal(path, clock=clock))
+    gate.queue = terminal.add
+    gate.propose(buy())
+    ticket = terminal.pending(NOW)[0].ticket_id
+    claim = terminal.claim(ticket, "user:local")
+    assert claim is not None and phone.claim(ticket, "telegram:main:5") is None
+    assert not phone.decline(ticket, "telegram:main:5")
+    assert terminal.holds(ticket, claim)
+    terminal.release(ticket)  # it was blocked: back to pending, free for the next try
+    assert not terminal.holds(ticket, claim)
+    again = phone.claim(ticket, "telegram:main:5")
+    assert again is not None
+    clock.now = NOW + timedelta(minutes=20)  # a claim left by a process that died
+    assert terminal.claim(ticket, "user:local") is not None
+    clock.now = NOW + timedelta(hours=3)
+    assert phone.claim(ticket, "x") is None  # expired
+
+
+def test_an_approval_that_waited_past_expiry_is_not_placed(monkeypatch, tmp_path):
+    clock = Clock()
+    gate, journal, inbox, _ = queued_gate(clock)
+    gate.propose(buy())
+    item = inbox.pending(NOW)[0]
+    gate.queue = None
+
+    def slow_yes(ticket):
+        clock.now = NOW + timedelta(hours=3)  # the y/n prompt sat open
+        return True
+
+    lost = []
+    result = cli.place_ticket(inbox, gate, item, "user:local", slow_yes, lost)
+    assert result.outcome == "declined" and lost and journal.count("approval") == 0
+
+
+def test_a_limit_ticket_keeps_the_market_price_for_drift_checks():
+    gate, _, inbox, _ = queued_gate()
+    limit = OrderIntent(
+        "paper:main",
+        Instrument("AAPL"),
+        Side.BUY,
+        D(5),
+        OrderType.LIMIT,
+        limit_price=D(99),
+        stop_loss=D(95),
+        source="signal:s1",
+    )
+    gate.propose(limit)
+    [item] = inbox.pending(NOW)
+    assert item.est_price == D(99) and item.ref_price == D(100)
+
+
+def test_the_signal_prompt_fits_the_side():
+    sell = signal_prompt(manual_signal("s1", "AAPL", Side.SELL, NOW))
+    assert "only shares the account holds" in sell and "get_risk_limits" not in sell
+    buy_ = signal_prompt(manual_signal("s2", "AAPL", Side.BUY, NOW, stop=D(95)))
+    assert "get_risk_limits" in buy_ and "limit price" in buy_
+
+
+def test_run_refuses_a_pass_interval_longer_than_a_job_window(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--every", "3600"])
+    assert "at most 1800 seconds" in capsys.readouterr().err
