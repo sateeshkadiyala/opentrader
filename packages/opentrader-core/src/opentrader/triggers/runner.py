@@ -9,7 +9,7 @@ fresh agent for each run (fresh broker state, fresh history), so one run can't s
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,6 +18,8 @@ from ..journal import Journal
 from ..runtime.engine import Engine, Session, TurnResult
 from .config import AutomationConfig, Job
 from .signals import SignalQueue, signal_prompt
+
+SIGNAL_TRIES = 3  # a run that fails (model down, broker unreachable) is retried on later passes
 
 
 @dataclass
@@ -63,7 +65,10 @@ class Automation:
             outcome = self._run(
                 self.config.signal_playbook, self.config.signal_model, origin, signal_prompt(signal)
             )
-            self.signals.mark_handled(signal, outcome.error or "handled", list(outcome.tickets))
+            if outcome.error and self.signals.failed(signal, outcome.error) < SIGNAL_TRIES:
+                outcome = replace(outcome, error=f"{outcome.error} (will try again)")
+            else:
+                self.signals.mark_handled(signal, outcome.error or "handled", list(outcome.tickets))
             outcomes.append(outcome)
         now = self._clock()
         for job in self.config.jobs:

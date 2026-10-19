@@ -41,6 +41,15 @@ class SignalQueue:
             if e.payload["signal"]["signal_id"] not in handled
         ]
 
+    def failed(self, signal: Signal, error: str) -> int:
+        """Record a failed attempt at a signal; returns how many attempts have failed."""
+        self.journal.record("signal_failed", {"signal_id": signal.signal_id, "error": error})
+        return sum(
+            1
+            for e in self.journal.events(kind="signal_failed")
+            if e.payload["signal_id"] == signal.signal_id
+        )
+
     def mark_handled(self, signal: Signal, outcome: str, tickets: list[str]) -> None:
         self.journal.record(
             "signal_handled",

@@ -265,6 +265,25 @@ def test_automation_handles_signals_then_due_jobs_and_survives_a_failure():
     assert auto.run_once() == []  # nothing new, and both jobs already ran today
 
 
+def test_a_failed_signal_is_tried_three_times():
+    journal = Journal()
+    attempts = []
+
+    def make_agent(playbook, model, origin, budget):
+        attempts.append(origin)
+        raise ConnectionError("ollama is not running")
+
+    auto = Automation(journal, AutomationConfig(), make_agent)
+    auto.signals.submit(manual_signal("s1", "AAPL", Side.BUY, NOW))
+    errors = [o.error for _ in range(4) for o in auto.run_once()]
+    assert errors == [
+        "ConnectionError: ollama is not running (will try again)",
+        "ConnectionError: ollama is not running (will try again)",
+        "ConnectionError: ollama is not running",
+    ]
+    assert len(attempts) == 3 and auto.signals.unhandled() == []
+
+
 # -- the commands ------------------------------------------------------------------------
 
 

@@ -1,0 +1,325 @@
+"""TradingView alerts in, as signals: a small local web server TradingView posts to.
+
+Each alert gets its own name and secret (`opentrader alerts add`). TradingView sends the alert
+message, a JSON body the user pastes into the alert, to the webhook; the server checks the
+secret, turns the body into a `Signal` and drops it in the signal queue, where `opentrader
+run` picks it up. Nothing here places or approves an order: a signal can only start a run,
+and the run's tickets wait in the inbox.
+
+Only a hash of each secret is kept, in the journal with the rest of the alert's history, so
+the secret is shown once when the alert is added. A body is accepted only for a known, live
+alert with the right secret, only for the alert's symbols if it has any, and its free text is
+kept as the signal's untrusted raw text. The secret never reaches the signal or the model.
+
+```json
+{"alert": "nvda-breakout", "secret": "...", "ticker": "{{ticker}}", "action": "buy",
+ "price": "{{close}}", "stop": "176", "target": "195", "time": "{{timenow}}",
+ "message": "breakout over the 20-day high"}
+```
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from ..core.models import Instrument, Side, Signal
+from ..journal import Journal
+from .signals import SignalQueue
+
+WEBHOOK_PATH = "/tradingview"
+MAX_BODY = 16 * 1024  # an alert message is a few hundred bytes
+MAX_PER_MINUTE = 60  # across all alerts; TradingView itself caps alerts well below this
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+SIDES = {"buy": Side.BUY, "long": Side.BUY, "sell": Side.SELL, "short": Side.SELL}
+# TradingView prefixes the exchange ("NASDAQ:NVDA") in some placeholders; keep the ticker.
+EXCHANGE_PREFIX = re.compile(r"^[A-Z_]+:")
+
+
+class AlertError(ValueError):
+    """Why a webhook body was refused; the status is the HTTP status to answer with."""
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Alert:
+    name: str
+    created_at: datetime
+    symbols: frozenset[str] = frozenset()  # empty allows any symbol
+    note: str = ""
+
+
+class Alerts:
+    """The user's TradingView alerts, kept in the journal."""
+
+    def __init__(self, journal: Journal) -> None:
+        self.journal = journal
+
+    def add(self, name: str, symbols: frozenset[str] = frozenset(), note: str = "") -> str:
+        """Create an alert and return its secret, which is not stored and can't be shown again."""
+        if not NAME.match(name):
+            raise ValueError(
+                "alert names are lowercase letters, digits and dashes, up to 40 characters"
+            )
+        if name in self._live():
+            raise ValueError(f"alert {name} already exists; revoke it first to get a new secret")
+        bad = sorted(s for s in symbols if not SYMBOL.match(s))
+        if bad:
+            raise ValueError(f"not a ticker: {', '.join(bad)}")
+        secret = secrets.token_urlsafe(24)
+        self.journal.record(
+            "tv_alert_added",
+            {"name": name, "secret_hash": _hash(secret), "symbols": sorted(symbols), "note": note},
+        )
+        return secret
+
+    def revoke(self, name: str) -> bool:
+        if name not in self._live():
+            return False
+        self.journal.record("tv_alert_revoked", {"name": name})
+        return True
+
+    def active(self) -> list[Alert]:
+        return [alert for alert, _ in self._live().values()]
+
+    def verify(self, name: str, secret: str) -> Alert | None:
+        found = self._live().get(name)
+        if found is None:
+            _hash(secret)  # same work either way, so a wrong name takes as long as a wrong secret
+            return None
+        alert, digest = found
+        return alert if hmac.compare_digest(digest, _hash(secret)) else None
+
+    def _live(self) -> dict[str, tuple[Alert, str]]:
+        live: dict[str, tuple[Alert, str]] = {}
+        for e in self.journal.events(kind="tv_alert_added"):
+            p = e.payload
+            alert = Alert(p["name"], e.ts, frozenset(p.get("symbols") or ()), p.get("note", ""))
+            live[p["name"]] = (alert, p["secret_hash"])
+        for e in self.journal.events(kind="tv_alert_revoked"):
+            live.pop(e.payload["name"], None)
+        return live
+
+
+def _hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def parse_alert(body: bytes, alerts: Alerts, now: datetime) -> Signal:
+    """Turn a webhook body into a signal, or raise AlertError saying why not."""
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise AlertError("the alert message must be JSON; see `opentrader alerts add`") from None
+    if not isinstance(data, dict):
+        raise AlertError("the alert message must be a JSON object")
+    name, secret = data.get("alert"), data.get("secret")
+    if not isinstance(name, str) or not isinstance(secret, str):
+        raise AlertError("the alert message needs alert and secret", 401)
+    alert = alerts.verify(name, secret)
+    if alert is None:
+        raise AlertError("unknown alert or wrong secret", 401)
+    ticker = str(data.get("ticker") or data.get("symbol") or "").strip().upper()
+    ticker = EXCHANGE_PREFIX.sub("", ticker)
+    if not SYMBOL.match(ticker):
+        raise AlertError(f"not a ticker: {ticker[:20]!r}")
+    if alert.symbols and ticker not in alert.symbols:
+        raise AlertError(f"alert {name} is only for {', '.join(sorted(alert.symbols))}")
+    action = str(data.get("action") or "").strip().lower()
+    if action and action not in SIDES:
+        raise AlertError("action must be buy, sell, long or short")
+    side = SIDES.get(action)
+    entry = _price(data, "price", "entry")
+    stop = _price(data, "stop", "stop_loss")
+    targets = _targets(data)
+    message = data.get("message")
+    raw = message if isinstance(message, str) else ""
+    sent = str(data.get("time") or "")
+    if sent:
+        key = f"{name}|{sent}|{ticker}|{action}"
+        signal_id = "tv-" + hashlib.sha256(key.encode()).hexdigest()[:12]
+    else:  # no time to tell a retry from a new alert, so every post counts
+        signal_id = "tv-" + secrets.token_hex(6)
+    return Signal(
+        signal_id,
+        f"tradingview:{name}",
+        Instrument(ticker),
+        side,
+        now,
+        entry,
+        stop,
+        targets,
+        None,
+        raw,
+    )
+
+
+def _price(data: dict[str, Any], *keys: str) -> Decimal | None:
+    for key in keys:
+        value = data.get(key)
+        if value in (None, ""):
+            continue
+        return _positive(value, key)
+    return None
+
+
+def _targets(data: dict[str, Any]) -> tuple[Decimal, ...]:
+    raw = data.get("targets", data.get("target"))
+    if raw in (None, ""):
+        return ()
+    values = raw if isinstance(raw, list) else [raw]
+    if len(values) > 5:
+        raise AlertError("at most five targets")
+    return tuple(_positive(v, "target") for v in values)
+
+
+def _positive(value: Any, key: str) -> Decimal:
+    if isinstance(value, bool):
+        raise AlertError(f"{key} must be a price")
+    try:
+        number = Decimal(str(value).strip())
+    except InvalidOperation:
+        raise AlertError(f"{key} must be a price, not {str(value)[:20]!r}") from None
+    if not number.is_finite() or number <= 0:
+        raise AlertError(f"{key} must be above zero")
+    return number
+
+
+class RateLimit:
+    def __init__(self, per_minute: int, clock: Callable[[], float] = time.monotonic) -> None:
+        self.per_minute = per_minute
+        self._clock = clock
+        self._hits: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def allow(self) -> bool:
+        with self._lock:
+            now = self._clock()
+            while self._hits and now - self._hits[0] > 60:
+                self._hits.popleft()
+            if len(self._hits) >= self.per_minute:
+                return False
+            self._hits.append(now)
+            return True
+
+
+class WebhookServer:
+    """Listens for TradingView alerts and queues them as signals, on a background thread."""
+
+    def __init__(
+        self,
+        journal_path: str | Path,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        *,
+        on_signal: Callable[[Signal, bool], None] | None = None,
+        on_refused: Callable[[str], None] | None = None,
+        per_minute: int = MAX_PER_MINUTE,
+    ) -> None:
+        self.journal_path = str(journal_path)
+        self.on_signal = on_signal
+        self.on_refused = on_refused
+        self.limit = RateLimit(per_minute)
+        self._lock = threading.Lock()  # one journal connection, used by one request at a time
+        self._journal: Journal | None = None
+        self.httpd = ThreadingHTTPServer((host, port), self._handler())
+        self._thread: threading.Thread | None = None
+
+    @property
+    def address(self) -> tuple[str, int]:
+        host, port = self.httpd.server_address[:2]
+        return str(host), int(port)
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def receive(self, body: bytes) -> tuple[int, str]:
+        """Handle one webhook body; returns the HTTP status and a short reason."""
+        if not self.limit.allow():
+            return 429, "too many alerts this minute"
+        with self._lock:
+            if self._journal is None:
+                # sqlite connections stay on the thread that made them unless told otherwise
+                self._journal = Journal(self.journal_path, check_same_thread=False)
+            journal = self._journal
+            try:
+                signal = parse_alert(body, Alerts(journal), datetime.now(UTC))
+            except AlertError as exc:
+                if self.on_refused:
+                    self.on_refused(str(exc))
+                return exc.status, str(exc)
+            fresh = SignalQueue(journal).submit(signal)
+        if self.on_signal:
+            self.on_signal(signal, fresh)
+        return 200, "queued" if fresh else "already received"
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 (the http.server API)
+                if self.path.split("?")[0] != WEBHOOK_PATH:
+                    return self._answer(404, "not found")
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    return self._answer(400, "bad length")
+                if length <= 0 or length > MAX_BODY:
+                    return self._answer(413, "the alert message is empty or too long")
+                status, reason = server.receive(self.rfile.read(length))
+                self._answer(status, reason)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._answer(405, "TradingView posts alerts here")
+
+            def _answer(self, status: int, reason: str) -> None:
+                body = json.dumps({"ok": status == 200, "detail": reason}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass  # the run's own output says what arrived
+
+        return Handler
+
+
+def message_template(name: str, secret: str, side: str = "buy") -> str:
+    """The alert message to paste into TradingView, with its placeholders filled in there."""
+    return json.dumps(
+        {
+            "alert": name,
+            "secret": secret,
+            "ticker": "{{ticker}}",
+            "action": side,
+            "price": "{{close}}",
+            "stop": "",
+            "target": "",
+            "time": "{{timenow}}",
+            "message": "",
+        }
+    )

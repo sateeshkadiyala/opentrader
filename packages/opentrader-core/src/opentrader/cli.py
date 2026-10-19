@@ -1,6 +1,7 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
 `rules`, `playbooks`, `skills`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
-commands, plus `signal`, `run`, `jobs` and `inbox` for work done while nobody is watching."""
+commands, plus `signal`, `alerts`, `run`, `jobs` and `inbox` for work done while nobody is
+watching."""
 
 from __future__ import annotations
 
@@ -67,13 +68,17 @@ from .runtime.engine import (
 from .tools import BUILTIN_TOOLS, Tier, ToolRegistry, ToolSpec, tool
 from .triggers import (
     Agent,
+    Alerts,
     Automation,
     AutomationConfig,
     Inbox,
     InboxItem,
     SignalQueue,
+    WebhookServer,
     manual_signal,
+    message_template,
 )
+from .triggers.tradingview import WEBHOOK_PATH
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_DATA = "yfinance"
@@ -1299,6 +1304,11 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         return Agent(desk.engine, desk.session)
 
     automation = Automation(journal, config, make_agent)
+    server = None
+    if args.webhook is not None:
+        server = start_webhook(journal_path or "", args.webhook)
+        if server is None:
+            return 2
     jobs = ", ".join(j.name for j in config.jobs) or "none"
     print(f"opentrader run · signals and jobs ({jobs}) · tickets go to the inbox · Ctrl-C stops")
     waiting = len(automation.signals.unhandled())
@@ -1326,6 +1336,9 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     except KeyboardInterrupt:
         print("\nstopped; a signal cut off midway is looked at again on the next run")
         return 0
+    finally:
+        if server is not None:
+            server.stop()
 
 
 def list_jobs(config_path: str, journal_path: str | None) -> int:
@@ -1351,6 +1364,107 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
         playbook = f", {job.playbook} playbook" if job.playbook else ""
         print(f"  {job.name}: {job.at:%H:%M} New York, {job.days} days{playbook}{ran}")
     return 0
+
+
+def list_alerts(journal_path: str | None) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    alerts = Alerts(journal).active()
+    if not alerts:
+        print("no TradingView alerts; add one with `opentrader alerts add <name>`")
+        return 0
+    for a in alerts:
+        symbols = ", ".join(sorted(a.symbols)) or "any symbol"
+        note = f" ({a.note})" if a.note else ""
+        print(f"  {a.name}: {symbols}, added {a.created_at.astimezone():%Y-%m-%d}{note}")
+    return 0
+
+
+def add_alert(args: argparse.Namespace, journal_path: str | None) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    symbols = frozenset(
+        s.strip().upper() for group in args.symbol or () for s in group.split(",") if s.strip()
+    )
+    try:
+        secret = Alerts(journal).add(args.name, symbols, args.note or "")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"alert {args.name} added. Its secret is shown only now; keep it out of chats.\n")
+    print("Paste this as the alert's message in TradingView (fill in stop and target, or")
+    print("leave them empty):\n")
+    print("  " + message_template(args.name, secret, args.side))
+    print(f"\nand set the alert's webhook URL to your tunnel's address plus {WEBHOOK_PATH}.")
+    print("Then run `opentrader run --webhook 8765`; see the README for the tunnel.")
+    symbol = min(symbols) if symbols else "SPY"
+    test = json.dumps(
+        {
+            "alert": args.name,
+            "secret": secret,
+            "ticker": symbol,
+            "action": args.side,
+            "time": "test-1",
+            "message": "a test alert from curl",
+        }
+    )
+    print("\nTo test it without TradingView, while the run is going (change time for each try):\n")
+    print(f"  curl -X POST http://127.0.0.1:8765{WEBHOOK_PATH} -d '{test}'")
+    return 0
+
+
+def revoke_alert(journal_path: str | None, name: str) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    if not Alerts(journal).revoke(name):
+        print(f"error: no alert {name}", file=sys.stderr)
+        return 1
+    print(f"revoked {name}; its secret no longer works")
+    return 0
+
+
+def _listen_address(value: str) -> tuple[str, int]:
+    host, _, port = value.rpartition(":")
+    try:
+        number = int(port)
+    except ValueError:
+        raise argparse.ArgumentTypeError("use PORT or HOST:PORT, such as 8765") from None
+    if not 0 <= number < 65536:  # 0 picks any free port
+        raise argparse.ArgumentTypeError("the port must be between 1 and 65535")
+    return host or "127.0.0.1", number
+
+
+def start_webhook(journal_path: str, address: tuple[str, int]) -> WebhookServer | None:
+    def arrived(signal: Any, fresh: bool) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        what = f"{signal.side.value if signal.side else 'idea'} {signal.instrument.symbol}"
+        status = "queued" if fresh else "a repeat, ignored"
+        print(f"{stamp}  {signal.source}: {what} {status}", flush=True)
+
+    def refused(reason: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        print(f"{stamp}  webhook refused an alert: {reason}", flush=True)
+
+    try:
+        server = WebhookServer(journal_path, *address, on_signal=arrived, on_refused=refused)
+    except OSError as exc:
+        print(f"error: can't listen on {address[0]}:{address[1]}: {exc}", file=sys.stderr)
+        if "in use" in str(exc):
+            print(
+                f"another program has that port, often an earlier `opentrader run`; "
+                f"`lsof -i :{address[1]}` shows which, or pick another port",
+                file=sys.stderr,
+            )
+        return None
+    server.start()
+    host, port = server.address
+    print(f"listening for TradingView alerts on http://{host}:{port}{WEBHOOK_PATH}")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print("warning: listening beyond this computer; only alerts with a valid secret count")
+    return server
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1512,8 +1626,26 @@ def main(argv: list[str] | None = None) -> int:
     run_cmd.add_argument("--config", default=str(automation_path()), help="automation TOML")
     run_cmd.add_argument("--once", action="store_true", help="one pass, then exit")
     run_cmd.add_argument(
+        "--webhook",
+        type=_listen_address,
+        metavar="[HOST:]PORT",
+        help="also take TradingView alerts on this port (host 127.0.0.1 unless given)",
+    )
+    run_cmd.add_argument(
         "--every", type=_whole_number, default=30, help="seconds between passes (default 30)"
     )
+    alerts_cmd = sub.add_parser("alerts", help="TradingView alerts that can send signals")
+    alerts_cmd.add_argument("--journal", default=journal_default)
+    alerts_sub = alerts_cmd.add_subparsers(dest="alerts_command")
+    alert_add = alerts_sub.add_parser("add", help="create an alert and show its secret once")
+    alert_add.add_argument("name", help="lowercase letters, digits and dashes")
+    alert_add.add_argument("--symbol", action="append", help="only these tickers; repeat or commas")
+    alert_add.add_argument("--side", choices=["buy", "sell"], default="buy")
+    alert_add.add_argument("--note", help="a reminder of what the alert watches for")
+    alert_revoke = alerts_sub.add_parser("revoke", help="turn an alert's secret off")
+    alert_revoke.add_argument("name")
+    for cmd in (alert_add, alert_revoke):
+        cmd.add_argument("--journal", default=argparse.SUPPRESS)
     jobs_cmd = sub.add_parser("jobs", help="list scheduled jobs from the automation file")
     jobs_cmd.add_argument("--config", default=str(automation_path()))
     jobs_cmd.add_argument("--journal", default=journal_default)
@@ -1592,8 +1724,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "journal":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         return show_journal(path, args.limit, args.ticket, args.all)
-    if args.command in ("signal", "run", "jobs", "inbox"):
+    if args.command in ("signal", "alerts", "run", "jobs", "inbox"):
         path = _path(args.journal)
+        if args.command == "alerts":
+            if args.alerts_command == "add":
+                return add_alert(args, path)
+            if args.alerts_command == "revoke":
+                return revoke_alert(path, args.name)
+            return list_alerts(path)
         if args.command == "signal":
             return add_signal(args, path)
         if args.command == "run":
