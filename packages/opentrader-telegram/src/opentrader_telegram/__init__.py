@@ -37,6 +37,7 @@ TIMEOUT = 15.0
 HISTORY_LIMIT = 50  # newest messages read per chat per poll
 BUFFER_LIMIT = 500  # messages kept for a feed nobody reads, when the bot only notifies
 UPDATES = ["message", "channel_post", "callback_query"]
+UNCHANGED = ("message is not modified", "message to edit not found", "message can't be edited")
 
 
 class TelegramError(Exception):
@@ -120,6 +121,14 @@ class TelegramBotFeed:
             self.close(reply.message_id, text)
 
     def close(self, message_id: str, text: str) -> None:
+        try:
+            self._close(message_id, text)
+        except TelegramError as exc:
+            # the user deleted the message, or it already says this: nothing left to change
+            if not any(gone in str(exc).lower() for gone in UNCHANGED):
+                raise
+
+    def _close(self, message_id: str, text: str) -> None:
         chat = self.notify_chat
         original = self._texts.pop(message_id, None)
         if original is not None:
@@ -155,6 +164,7 @@ class TelegramBotFeed:
             if tap:
                 self._taps.append(self._tap(tap))
         del self._messages[:-BUFFER_LIMIT]
+        del self._taps[:-BUFFER_LIMIT]
 
     def _tap(self, tap: dict[str, Any]) -> Reply:
         msg = tap.get("message") or {}

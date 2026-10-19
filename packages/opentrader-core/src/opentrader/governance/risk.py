@@ -395,7 +395,9 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
     held = ctx.held(symbol)
     current = (held.market_value or held.avg_price * held.quantity) if held else Decimal(0)
     pending = sum(
-        (o.intent.limit_price or price) * (o.intent.quantity - o.filled_quantity)
+        # valued as check_position_size values them: an open market buy at the live price
+        (o.intent.limit_price or ctx.reference_price or price)
+        * (o.intent.quantity - o.filled_quantity)
         for o in ctx.open_buys(symbol)
     )
     caps = {

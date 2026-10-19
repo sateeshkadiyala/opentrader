@@ -323,3 +323,17 @@ def test_send_failures_are_reported_not_raised():
         {"bot_token": TOKEN}, "paper"
     )
     assert "no chat" in no_chat.send(Notification("hi", "")).error
+
+
+def test_closing_a_message_that_is_gone_or_unchanged_is_fine():
+    class Gone(FakeChatApi):
+        def __call__(self, request):
+            if request.method == "POST" and request.url.path.endswith("editMessageReplyMarkup"):
+                return httpx.Response(
+                    400, json={"ok": False, "description": "Bad Request: message to edit not found"}
+                )
+            return super().__call__(request)
+
+    api = Gone()
+    notifier(api).close("70", "No longer waiting: expired.")
+    assert [m for m, _ in api.calls] == []

@@ -72,14 +72,18 @@ class Automation:
             outcome = self._run(
                 self.config.signal_playbook, self.config.signal_model, origin, signal_prompt(signal)
             )
-            if outcome.error and self.signals.failed(signal, outcome.error) < SIGNAL_TRIES:
+            if outcome.error and outcome.tickets:
+                # It failed after queuing a ticket: retrying would queue the same trade again.
+                outcome = replace(outcome, error=f"{outcome.error} (after queuing a ticket)")
+                self.signals.mark_handled(signal, outcome.error or "", list(outcome.tickets))
+            elif outcome.error and self.signals.failed(signal, outcome.error) < SIGNAL_TRIES:
                 outcome = replace(outcome, error=f"{outcome.error} (will try again)")
             else:
                 self.signals.mark_handled(signal, outcome.error or "handled", list(outcome.tickets))
             outcomes.append(outcome)
         now = self._clock()
         for job in self.config.jobs:
-            if job.due(now, self.last_run(job), self.calendar):
+            if job.due(now, self.last_run(job), self.calendar) and self._may_retry(job, now):
                 outcome = self._run(job.playbook, job.model, f"job:{job.name}", job.prompt)
                 self.journal.record(
                     "job_run",
@@ -109,16 +113,41 @@ class Automation:
         return failures
 
     def last_run(self, job: Job) -> datetime | None:
-        runs = [e for e in self.journal.events(kind="job_run") if e.payload["job"] == job.name]
+        """When the job last ran without failing. A failed run is tried again on later
+        passes, while its start window lasts, up to SIGNAL_TRIES times."""
+        runs = [
+            e
+            for e in self.journal.events(kind="job_run")
+            if e.payload["job"] == job.name and not e.payload.get("error")
+        ]
         return runs[-1].ts if runs else None
 
+    def _may_retry(self, job: Job, now: datetime) -> bool:
+        when = job.scheduled_for(now, self.calendar)
+        failed = [
+            e
+            for e in self.journal.events(kind="job_run", since=when)
+            if e.payload["job"] == job.name and e.payload.get("error")
+        ]
+        return len(failed) < SIGNAL_TRIES
+
     def _run(self, playbook: str | None, model: str | None, origin: str, prompt: str) -> RunOutcome:
+        before = self._queued(origin)
         try:
             agent = self.make_agent(playbook, model, origin, self.config.token_budget)
             result = agent.engine.run(agent.session, prompt)
         except Exception as exc:  # one bad run must not stop the loop
-            return RunOutcome(origin, (), "", _error(exc))
+            # the run may have queued tickets before it failed; the journal knows which
+            fresh = tuple(t for t in self._queued(origin) if t not in before)
+            return RunOutcome(origin, fresh, "", _error(exc))
         return RunOutcome(origin, queued_tickets(result), result.text)
+
+    def _queued(self, origin: str) -> list[str]:
+        return [
+            e.ticket_id or ""
+            for e in self.journal.events(kind="queued")
+            if e.payload.get("origin") == origin
+        ]
 
 
 def queued_tickets(result: TurnResult) -> tuple[str, ...]:
