@@ -74,10 +74,19 @@ class SignalSource(Protocol):
 
 
 @dataclass(frozen=True)
+class Action:
+    """A button on a notification. Tapping it comes back as a `Reply` carrying `value`."""
+
+    label: str
+    value: str
+
+
+@dataclass(frozen=True)
 class Notification:
     title: str
     body: str
     level: Literal["info", "warning", "action"] = "info"
+    actions: tuple[Action, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -87,9 +96,40 @@ class SendResult:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class Reply:
+    """Someone tapped one of a notification's actions."""
+
+    value: str  # the action's value
+    sender_id: str  # who tapped, as the chat app identifies them
+    chat_id: str
+    message_id: str  # the notification it was on
+    reply_id: str = ""  # the app's id for the tap, if answering it needs one
+
+
 @runtime_checkable
 class Notifier(Protocol):
+    """Sends notifications to the one chat it was opened for."""
+
     def send(self, notification: Notification) -> SendResult: ...
+
+
+@runtime_checkable
+class ReplyChannel(Protocol):
+    """A notifier whose actions can be tapped, such as Telegram's buttons."""
+
+    def replies(self) -> list[Reply]:
+        """Taps since the last call, oldest first. Must not block for long."""
+        ...
+
+    def answer(self, reply: Reply, text: str, keep_buttons: bool = False) -> None:
+        """Tell the person who tapped what happened, and take the buttons off unless the
+        notification is still waiting for an answer."""
+        ...
+
+    def close(self, message_id: str, text: str) -> None:
+        """Take the buttons off a notification nobody answered, saying why."""
+        ...
 
 
 PORT_PROTOCOLS: dict[Port, type] = {

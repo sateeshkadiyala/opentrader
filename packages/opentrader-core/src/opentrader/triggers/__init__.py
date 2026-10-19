@@ -1,14 +1,16 @@
 """Signals, scheduled jobs and the inbox: the agent working while nobody is at the terminal."""
 
 from .chat import ParsedCall, message_signal, parse_call
-from .config import AutomationConfig, Job, Source
+from .config import AutomationConfig, Job, Notify, Source
 from .inbox import Inbox, InboxItem
+from .notify import Approvals, morning_brief, ticket_notice
 from .runner import Agent, AgentFactory, Automation, RunOutcome
 from .signals import SignalQueue, manual_signal, signal_from_json, signal_prompt
 from .tradingview import Alert, AlertError, Alerts, WebhookServer, message_template, parse_alert
 
 __all__ = [
     "Agent",
+    "Approvals",
     "Alert",
     "AlertError",
     "Alerts",
@@ -18,6 +20,7 @@ __all__ = [
     "Inbox",
     "InboxItem",
     "Job",
+    "Notify",
     "ParsedCall",
     "RunOutcome",
     "Source",
@@ -26,8 +29,10 @@ __all__ = [
     "signal_from_json",
     "message_signal",
     "message_template",
+    "morning_brief",
     "parse_alert",
     "parse_call",
     "signal_prompt",
+    "ticket_notice",
     "WebhookServer",
 ]

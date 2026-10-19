@@ -321,7 +321,7 @@ Then `uv run opentrader run` reads them on every pass.
 plus your two-step password if you have one. The login is kept in
 `~/.opentrader/telegram/<account>.session`, which only you can read. It is a login to your
 Telegram account, so keep it private. `opentrader disconnect telegram-user:me` deletes it.
-opentrader only reads from Telegram; it never sends a message.
+The `telegram-user` connector only reads; it never sends a message as you.
 
 A message becomes a signal only if it holds one clear call: one side (buy, long, sell, short)
 and one ticker, written as `$NVDA` or `NVDA`, with any entry, stop and targets it gives.
@@ -337,6 +337,42 @@ The first read of a chat only notes where it is, so old calls are not replayed. 
 text reaches the agent as untrusted data, the agent decides whether the call is worth a
 trade, and any order waits in the inbox like any other signal's.
 
+## Approving tickets on Telegram, and the morning brief
+
+`opentrader run` can send each new inbox ticket to your phone, with Approve and Decline
+buttons, and a short brief before the open. It needs a Telegram bot (create one with
+@BotFather), even if you read groups through your own account:
+
+```shell
+uv run opentrader connect telegram:main      # asks for the bot token
+```
+
+Send your bot any message, then `uv run opentrader chats telegram:main` shows your private
+chat with it. Put its id in automation.toml:
+
+```toml
+[notify]
+ref = "telegram:main"
+chat = "123456789"       # your private chat with the bot
+brief = "09:00"          # optional: a morning brief at 9:00 New York time on market days
+```
+
+Tapping Approve does what `opentrader inbox approve` does: it runs every risk check again on
+fresh prices and places the order only if they pass. It also refuses when the price moved
+more than 2% from the one on the ticket, since you approved that price; check those in the
+terminal with `opentrader inbox approve`. When a ticket can't be placed yet (the market is
+shut, say), the buttons stay so you can tap again later. Buttons come off tickets that expire
+or that you handle in the terminal.
+
+Only taps from your own private chat count, so the chat must be a private chat, not a group.
+Taps from anyone else are ignored and journaled. The bot sends only to that chat.
+
+The brief lists whether the market is open today, your account and positions with their P&L,
+tickets waiting for you, the last day's signals, tickets and orders, and the last 30 days'
+results. It comes from the broker and the journal, not the model. `uv run opentrader brief`
+shows it now, and `--send` sends it. Set `approvals = false` under `[notify]` to get tickets
+without buttons.
+
 ## Other commands
 
 | Command | What it does |
@@ -351,6 +387,7 @@ trade, and any order waits in the inbox like any other signal's.
 | `opentrader alerts` | TradingView alerts that can send signals; `add` and `revoke` change them |
 | `opentrader chats <ref>` | The chats a Telegram or Discord connector can read, with their ids |
 | `opentrader parse "<message>"` | How a chat message would be read as a trade call |
+| `opentrader brief` | The morning brief now: market, account, positions, inbox and recent results; `--send` sends it |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |

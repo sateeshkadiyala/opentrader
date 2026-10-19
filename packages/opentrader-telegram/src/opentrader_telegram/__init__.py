@@ -10,7 +10,11 @@ Two connectors, both serving the signals port:
   `opentrader connect` and keeps the login in a session file only you can read.
 
 Either way `opentrader run` reads only the chats listed in automation.toml, and only messages
-that hold a clear trade call become signals. Nothing here can send a message or place an order.
+that hold a clear trade call become signals.
+
+The bot is also a notifier: with `[notify]` in automation.toml it sends inbox tickets, with
+Approve and Decline buttons, and the morning brief to your private chat with it. It never
+writes to any other chat, and the user-account connector never sends anything at all.
 """
 
 from __future__ import annotations
@@ -26,11 +30,13 @@ from typing import Any
 import httpx
 
 from opentrader.connectors import AuthField, ConnectorDescriptor, Mode, ValidationResult
-from opentrader.core import ChatMessage, Port
+from opentrader.core import ChatMessage, Notification, Port, Reply, SendResult
 
 API = "https://api.telegram.org"
 TIMEOUT = 15.0
 HISTORY_LIMIT = 50  # newest messages read per chat per poll
+BUFFER_LIMIT = 500  # messages kept for a feed nobody reads, when the bot only notifies
+UPDATES = ["message", "channel_post", "callback_query"]
 
 
 class TelegramError(Exception):
@@ -41,31 +47,127 @@ class TelegramError(Exception):
 
 
 class TelegramBotFeed:
-    """Messages a bot receives, read with getUpdates (short polls, so `run` never waits)."""
+    """Messages a bot receives, read with getUpdates (short polls, so `run` never waits), and
+    the notifications it sends to `notify_chat`, with the taps on their buttons."""
 
     def __init__(
-        self, token: str, source: str, transport: httpx.BaseTransport | None = None
+        self,
+        token: str,
+        source: str,
+        transport: httpx.BaseTransport | None = None,
+        notify_chat: str | None = None,
     ) -> None:
         self._token = token
         self.source = source
+        self.notify_chat = notify_chat
         self._http = httpx.Client(base_url=API, timeout=TIMEOUT, transport=transport)
         self._offset: int | None = None
+        # One getUpdates stream carries both messages and taps, and reading it confirms
+        # everything in it, so whichever is read first keeps the other for its reader.
+        self._messages: list[ChatMessage] = []
+        self._taps: list[Reply] = []
+        self._texts: dict[str, str] = {}  # what each notification said, to edit it later
 
     def poll(self) -> list[ChatMessage]:
-        params: dict[str, Any] = {
-            "timeout": 0,
-            "allowed_updates": json.dumps(["message", "channel_post"]),
-        }
+        self._fetch()
+        messages, self._messages = self._messages, []
+        return messages
+
+    def replies(self) -> list[Reply]:
+        self._fetch()
+        taps, self._taps = self._taps, []
+        return taps
+
+    def send(self, notification: Notification) -> SendResult:
+        if not self.notify_chat:
+            return SendResult(False, error="no chat to send to; set chat under [notify]")
+        text = (
+            f"{notification.title}\n\n{notification.body}"
+            if notification.body
+            else notification.title
+        )
+        params: dict[str, Any] = {"chat_id": self.notify_chat, "text": text}
+        if notification.actions:
+            params["reply_markup"] = {
+                "inline_keyboard": [
+                    [{"text": a.label, "callback_data": a.value} for a in notification.actions]
+                ]
+            }
+        try:
+            sent = self._call("sendMessage", params, post=True)
+        except TelegramError as exc:
+            return SendResult(False, error=str(exc))
+        message_id = str(sent["message_id"])
+        self._texts[message_id] = text
+        return SendResult(True, message_id)
+
+    def answer(self, reply: Reply, text: str, keep_buttons: bool = False) -> None:
+        if reply.reply_id:
+            # a pop-up when the buttons stay, so the reason isn't missed; a toast otherwise
+            try:
+                self._call(
+                    "answerCallbackQuery",
+                    {
+                        "callback_query_id": reply.reply_id,
+                        "text": text[:200],
+                        "show_alert": keep_buttons,
+                    },
+                    post=True,
+                )
+            except TelegramError:
+                pass  # a tap answered too late; the edit below still says what happened
+        if not keep_buttons:
+            self.close(reply.message_id, text)
+
+    def close(self, message_id: str, text: str) -> None:
+        chat = self.notify_chat
+        original = self._texts.pop(message_id, None)
+        if original is not None:
+            edit = {"chat_id": chat, "message_id": int(message_id), "text": f"{original}\n\n{text}"}
+            self._call("editMessageText", edit, post=True)  # no reply_markup: the buttons go
+            return
+        # sent before a restart: take the buttons off and answer underneath
+        self._call(
+            "editMessageReplyMarkup",
+            {
+                "chat_id": chat,
+                "message_id": int(message_id),
+                "reply_markup": {"inline_keyboard": []},
+            },
+            post=True,
+        )
+        self._call(
+            "sendMessage",
+            {"chat_id": chat, "text": text, "reply_parameters": {"message_id": int(message_id)}},
+            post=True,
+        )
+
+    def _fetch(self) -> None:
+        params: dict[str, Any] = {"timeout": 0, "allowed_updates": json.dumps(UPDATES)}
         if self._offset is not None:
             params["offset"] = self._offset
-        updates = self._call("getUpdates", params)
-        messages = []
-        for update in updates:
+        for update in self._call("getUpdates", params):
             self._offset = max(self._offset or 0, int(update["update_id"]) + 1)
             msg = update.get("message") or update.get("channel_post")
             if msg:
-                messages.append(self._message(msg))
-        return messages
+                self._messages.append(self._message(msg))
+            tap = update.get("callback_query")
+            if tap:
+                self._taps.append(self._tap(tap))
+        del self._messages[:-BUFFER_LIMIT]
+
+    def _tap(self, tap: dict[str, Any]) -> Reply:
+        msg = tap.get("message") or {}
+        message_id = str(msg.get("message_id", ""))
+        if msg.get("text") and message_id not in self._texts:
+            self._texts[message_id] = str(msg["text"])
+        return Reply(
+            str(tap.get("data") or ""),
+            str((tap.get("from") or {}).get("id", "")),
+            str((msg.get("chat") or {}).get("id", "")),
+            message_id,
+            str(tap.get("id", "")),
+        )
 
     def chats(self) -> list[tuple[str, str]]:
         """Chats the bot has pending messages from, to find the ids to list in the config.
@@ -94,9 +196,10 @@ class TelegramBotFeed:
             _chat_title(chat),
         )
 
-    def _call(self, method: str, params: dict[str, Any]) -> Any:
+    def _call(self, method: str, params: dict[str, Any], post: bool = False) -> Any:
+        url = f"/bot{self._token}/{method}"
         try:
-            resp = self._http.get(f"/bot{self._token}/{method}", params=params)
+            resp = self._http.post(url, json=params) if post else self._http.get(url, params=params)
         except httpx.HTTPError as exc:
             # httpx puts the URL, and so the token, in its messages; keep it out of logs
             raise TelegramError(f"can't reach Telegram ({type(exc).__name__})") from None
@@ -141,7 +244,7 @@ class TelegramBotConnector:
     descriptor = ConnectorDescriptor(
         id="telegram",
         title="Telegram (bot)",
-        ports=frozenset({Port.SIGNALS}),
+        ports=frozenset({Port.SIGNALS, Port.NOTIFIER}),
         auth_fields=(
             AuthField(
                 "bot_token",
@@ -150,7 +253,7 @@ class TelegramBotConnector:
                 env=("TELEGRAM_BOT_TOKEN",),
             ),
         ),
-        description="Trade calls from groups your bot is in, or that you forward to it.",
+        description="Trade calls from groups your bot is in; tickets and briefs sent to you.",
         docs_url="https://core.telegram.org/bots/tutorial",
     )
 
@@ -159,7 +262,13 @@ class TelegramBotConnector:
 
     def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> TelegramBotFeed:
         account = context.get("account") or "default"
-        return TelegramBotFeed(credentials["bot_token"], f"telegram:{account}", self._transport)
+        notify_chat = context.get("notify_chat")
+        return TelegramBotFeed(
+            credentials["bot_token"],
+            f"telegram:{account}",
+            self._transport,
+            str(notify_chat) if notify_chat else None,
+        )
 
     def validate(
         self, credentials: Mapping[str, str], mode: Mode, **context: Any

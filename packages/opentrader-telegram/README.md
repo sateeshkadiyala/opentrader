@@ -8,6 +8,8 @@ Telegram groups and channels as trade signals for
   [my.telegram.org](https://my.telegram.org/apps); `opentrader connect telegram-user:me`
   asks for them and logs in once.
 - `telegram` reads through a bot from @BotFather: groups it is in, channels where it is an
-  admin, and calls you forward to it.
+  admin, and calls you forward to it. The bot also sends inbox tickets, with Approve and
+  Decline buttons, and the morning brief to your private chat with it.
 
-Both only read. See the main README's "Discord and Telegram groups" section for the setup.
+`telegram-user` only reads. See the main README's "Discord and Telegram groups" and
+"Approving tickets on Telegram" sections for the setup.
