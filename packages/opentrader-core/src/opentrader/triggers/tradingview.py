@@ -249,7 +249,10 @@ class _Server(ThreadingHTTPServer):
                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
             )
             try:
-                request.settimeout(1)
+                request.settimeout(0.5)
+                # read the request first: closing with it unread resets the connection, and
+                # the client sees a broken pipe instead of the 503
+                request.recv(MAX_BODY + 8192)
                 request.sendall(head.encode() + body)
             except OSError:
                 pass

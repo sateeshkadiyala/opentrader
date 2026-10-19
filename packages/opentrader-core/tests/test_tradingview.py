@@ -1,5 +1,6 @@
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
@@ -262,6 +263,10 @@ def test_webhook_caps_slow_clients(tmp_path):
         host, port = server.address
         url = f"http://{host}:{port}/tradingview"
         with socket.create_connection((host, port)):  # connects and sends nothing
+            for _ in range(200):  # wait until the server has accepted it and holds the slot
+                if not server.httpd.slots._value:
+                    break
+                time.sleep(0.01)
             assert post(url, b"{}") == (503, "busy, try again")
         for _ in range(50):  # the idle connection closed, so its slot comes back
             if post(url, b"{}")[0] != 503:
