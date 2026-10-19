@@ -1,19 +1,23 @@
 """The local web UI: `opentrader ui` serves the desk to a browser on this machine.
 
-Pages for the account and positions, the inbox (approve or decline tickets), signals, the
-journal, results and risk limits. Nothing here can do more than the CLI can: approving a
-ticket goes through the same claim, re-check and price-drift guard as a Telegram tap, and
-new signals wait for `opentrader run` like ones from `opentrader signal`.
+Three panes, like a chat app: pages on the left, the open page in the middle, and a chat with
+the agent on the right. The pages cover the account and positions, the inbox (approve or
+decline tickets), signals, the journal, results and risk limits. Nothing here can do more
+than the CLI can: approving a ticket goes through the same claim, re-check and price-drift
+guard as a Telegram tap, new signals wait for `opentrader run` like ones from `opentrader
+signal`, and the chat is `opentrader chat`, with its order prompts as buttons.
 
 It listens on 127.0.0.1 only, and every request needs the session key from the link that
 `opentrader ui` prints, kept in a strict same-site cookie. Requests whose Host header isn't
 this machine are refused, so a web page can't reach the UI by rebinding a domain name to
-127.0.0.1. The pages are plain HTML from the standard library: no new dependencies.
+127.0.0.1. The pages are plain HTML from the standard library, and work without scripts; one
+small script of our own (no others may load) keeps the chat live.
 """
 
 from __future__ import annotations
 
 import hmac
+import json
 import re
 import secrets
 import threading
@@ -34,6 +38,7 @@ from ..journal import Journal, JournalEvent, trade_results
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
+from .chat import ChatState, Entry, WebChat
 
 COOKIE = "opentrader_ui"
 MAX_FORM = 8 * 1024
@@ -57,6 +62,7 @@ class Response:
     status: int
     body: str
     headers: tuple[tuple[str, str], ...] = ()
+    content_type: str = "text/html; charset=utf-8"
 
 
 class WebApp:
@@ -73,10 +79,12 @@ class WebApp:
         limits: Callable[[], dict[str, str]],
         describe: Callable[[JournalEvent], str],
         calendar: MarketCalendar | None = None,
+        chat: WebChat | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
         self.journal = journal
+        self.chat = chat
         self.inbox = Inbox(journal)
         self.signals = SignalQueue(journal)
         self.snapshot = snapshot
@@ -114,7 +122,13 @@ class WebApp:
                 if len(body) > MAX_FORM:
                     return Response(413, "form too large")
                 form = {k: v[-1] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
-                return self._post(url.path, form)
+                resp = self._post(url.path, form)
+                if headers.get("x-opentrader") == "fetch" and resp.status == 303:
+                    # the chat script posts in the background: no page to load, just the note
+                    location = dict(resp.headers).get("Location", "")
+                    note = parse_qs(urlsplit(location).query).get("msg", [""])[-1]
+                    return Response(200, json.dumps({"msg": note}), (), "application/json")
+                return resp
         return Response(405, "method not allowed")
 
     def _local_host(self, host: str) -> bool:
@@ -123,8 +137,8 @@ class WebApp:
             return False
         return not self.port or port == str(self.port)
 
-    def _get(self, path: str, query: dict[str, str]) -> Response:
-        pages: dict[str, Callable[[dict[str, str]], tuple[str, str]]] = {
+    def _pages(self) -> dict[str, Callable[[dict[str, str]], tuple[str, str]]]:
+        return {
             "/": self._dashboard,
             "/inbox": self._inbox,
             "/signals": self._signals,
@@ -132,15 +146,33 @@ class WebApp:
             "/report": self._report,
             "/risk": self._risk,
         }
-        page = pages.get(path)
+
+    def _get(self, path: str, query: dict[str, str]) -> Response:
+        if path == "/app.js":
+            return Response(200, _SCRIPT, (), "text/javascript; charset=utf-8")
+        if path == "/chat/log":
+            if self.chat is None:
+                return Response(404, "{}", (), "application/json")
+            state = self.chat.state()
+            data = {
+                "v": state.version,
+                "busy": state.busy,
+                "model": state.model,
+                "html": _chat_log(state),
+            }
+            return Response(200, json.dumps(data), (), "application/json")
+        page = self._pages().get(path)
         if page is None:
             return Response(404, _page("Not found", "<p>No such page.</p>"))
         title, html = page(query)
         flash = query.get("msg")
         if flash:
             html = f'<p class="flash">{escape(flash)}</p>' + html
-        refresh = path in ("/", "/inbox")
-        return Response(200, _page(title, html, path, refresh))
+        waiting = len(self.inbox.pending(datetime.now(UTC)))
+        chat = _chat_pane(self.chat.state(), path) if self.chat is not None else ""
+        live = path in ("/", "/inbox")
+        side = _side(path, waiting, self.halt_path.exists())
+        return Response(200, _page(title, html, side=side, chat=chat, live=live))
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
         if path in ("/inbox/approve", "/inbox/decline"):
@@ -168,6 +200,15 @@ class WebApp:
             return _back("/", "Trading resumed.")
         if path == "/signals/new":
             return self._new_signal(form)
+        if path.startswith("/chat/") and self.chat is not None:
+            back = form.get("back", "/")
+            back = back if back in self._pages() else "/"
+            if path == "/chat/send":
+                return _back(back, self.chat.send(form.get("text", "")) or "")
+            if path == "/chat/answer":
+                return _back(back, self.chat.answer(form.get("ask", ""), form.get("yes") == "1"))
+            if path == "/chat/new":
+                return _back(back, self.chat.reset())
         return Response(404, _page("Not found", "<p>No such action.</p>"))
 
     def _new_signal(self, form: dict[str, str]) -> Response:
@@ -444,7 +485,7 @@ class WebServer:
                     )
                 data = resp.body.encode()
                 self.send_response(resp.status)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", resp.content_type)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Frame-Options", "DENY")
@@ -452,7 +493,8 @@ class WebServer:
                 self.send_header("Referrer-Policy", "same-origin")
                 self.send_header(
                     "Content-Security-Policy",
-                    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+                    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; "
+                    "connect-src 'self'; form-action 'self'; base-uri 'none'",
                 )
                 for name, value in resp.headers:
                     self.send_header(name, value)
@@ -497,20 +539,30 @@ _LOCKED = (
 
 _CSS = """
 :root { --bg: #fbfbfa; --fg: #1d1d1b; --muted: #6b6b66; --line: #e2e1dc; --card: #ffffff;
-  --accent: #2459c7; --good: #1f7a3d; --bad: #b3261e; }
+  --side: #f3f2ee; --hover: #e9e8e2; --accent: #2459c7; --good: #1f7a3d; --bad: #b3261e; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #161615; --fg: #ecebe6; --muted: #a09f99; --line: #34332f; --card: #1f1f1d;
-    --accent: #7ea2f0; --good: #6cc28b; --bad: #f08a80; } }
+  :root { --bg: #1a1a19; --fg: #ecebe6; --muted: #a09f99; --line: #34332f; --card: #21211f;
+    --side: #151514; --hover: #2c2c29; --accent: #7ea2f0; --good: #6cc28b; --bad: #f08a80; } }
 * { box-sizing: border-box; }
+html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg);
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-header { display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap;
-  padding: 14px 20px; border-bottom: 1px solid var(--line); }
-header strong { font-size: 16px; }
-nav a { margin-right: 14px; color: var(--muted); text-decoration: none; }
-nav a.here { color: var(--fg); font-weight: 600; }
-main { max-width: 1040px; margin: 0 auto; padding: 16px 20px 48px; }
-h1 { font-size: 22px; margin: 8px 0 12px; } h2 { font-size: 16px; margin: 24px 0 8px; }
+.app { display: grid; grid-template-columns: 210px minmax(0, 1fr) 400px; height: 100vh; }
+.app.solo { grid-template-columns: minmax(0, 1fr); }
+.side { background: var(--side); border-right: 1px solid var(--line); padding: 16px 10px;
+  display: flex; flex-direction: column; gap: 18px; overflow-y: auto; }
+.brand { padding: 0 10px; } .brand strong { display: block; font-size: 17px; }
+.side nav { display: flex; flex-direction: column; gap: 2px; }
+.side nav a { display: flex; justify-content: space-between; align-items: center;
+  padding: 7px 10px; border-radius: 7px; color: var(--fg); text-decoration: none; }
+.side nav a:hover { background: var(--hover); }
+.side nav a.here { background: var(--hover); font-weight: 600; }
+.badge { background: var(--accent); color: var(--card); border-radius: 10px; padding: 0 7px;
+  font-size: 12px; font-weight: 600; }
+.status { margin-top: auto; padding: 0 10px; font-size: 13px; }
+.center { overflow-y: auto; padding: 20px 28px 48px; min-width: 0; }
+.center .inner { max-width: 1000px; margin: 0 auto; }
+h1 { font-size: 22px; margin: 4px 0 12px; } h2 { font-size: 16px; margin: 24px 0 8px; }
 a { color: var(--accent); }
 .table { overflow-x: auto; background: var(--card); border: 1px solid var(--line);
   border-radius: 8px; }
@@ -518,8 +570,7 @@ table { width: 100%; border-collapse: collapse; }
 tr:last-child td { border-bottom: none; }
 th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line);
   font-variant-numeric: tabular-nums; vertical-align: top; }
-th { white-space: nowrap; }
-th { color: var(--muted); font-weight: 500; font-size: 13px; }
+th { white-space: nowrap; color: var(--muted); font-weight: 500; font-size: 13px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
   padding: 12px 14px; margin: 10px 0; }
 .card .order { font-weight: 600; } .muted { color: var(--muted); font-size: 13px; }
@@ -527,15 +578,46 @@ th { color: var(--muted); font-weight: 500; font-size: 13px; }
 .good { color: var(--good); } .bad { color: var(--bad); }
 button { font: inherit; padding: 5px 14px; border-radius: 6px; border: 1px solid var(--line);
   background: var(--card); color: var(--fg); cursor: pointer; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--card); }
 button.danger { color: var(--bad); border-color: var(--bad); }
+button.small { padding: 2px 10px; font-size: 13px; }
 form.inline { display: inline; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px;
   align-items: end; }
 label { display: flex; flex-direction: column; font-size: 13px; color: var(--muted); gap: 3px; }
-input, select { font: inherit; padding: 5px 8px; border-radius: 6px;
+input, select, textarea { font: inherit; padding: 5px 8px; border-radius: 6px;
   border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
 code { font-size: 13px; }
+.chat { background: var(--card); border-left: 1px solid var(--line); display: flex;
+  flex-direction: column; min-height: 0; min-width: 0; }
+.chat-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px;
+  border-bottom: 1px solid var(--line); }
+.chat-head .model { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.log { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column;
+  gap: 10px; }
+.msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.you { align-self: flex-end; background: var(--hover); padding: 8px 12px;
+  border-radius: 14px; max-width: 88%; }
+.tool { color: var(--muted); font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere; }
+.note { color: var(--muted); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ask { margin: 0; } .ask pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px;
+  font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+.ask form { display: inline; }
+.compose { border-top: 1px solid var(--line); padding: 10px; display: flex; gap: 8px;
+  align-items: flex-end; }
+.compose textarea { flex: 1; resize: vertical; min-height: 42px; max-height: 200px; }
+@media (max-width: 1150px) { .app { grid-template-columns: 180px minmax(0, 1fr) 340px; } }
+@media (max-width: 860px) {
+  .app { display: block; height: auto; }
+  .side { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px;
+    border-right: none; border-bottom: 1px solid var(--line); padding: 10px 6px; }
+  .side nav { flex-direction: row; flex-wrap: wrap; }
+  .status { margin: 0; }
+  .center { overflow: visible; padding: 16px; }
+  .chat { border-left: none; border-top: 1px solid var(--line); height: 85vh; } }
 """
 
 _NAV = [
@@ -547,20 +629,176 @@ _NAV = [
     ("/risk", "Risk"),
 ]
 
+# Our one script: send chat messages and answers in the background, poll the chat while the
+# agent works, and refresh the desk and inbox now and then. Every page works without it.
+_SCRIPT = r"""(() => {
+  const log = document.getElementById("log");
+  const form = document.getElementById("compose");
+  const center = document.querySelector(".center");
+  const headers = {"X-Opentrader": "fetch"};
+  let version = log ? log.dataset.v : null;
+  let busy = log ? log.dataset.busy === "1" : false;
+  let timer = null;
 
-def _page(title: str, body: str, here: str = "", refresh: bool = False) -> str:
-    nav = "".join(
-        f'<a href="{href}"{" class=here" if href == here else ""}>{name}</a>' for href, name in _NAV
-    )
-    meta = '<meta http-equiv="refresh" content="30">' if refresh else ""
+  const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+  const toBottom = () => { log.scrollTop = log.scrollHeight; };
+
+  async function refreshCenter() {
+    if (!center || center.contains(document.activeElement)) return;
+    try {
+      const r = await fetch(location.pathname + location.search, {headers});
+      if (!r.ok) return;
+      const doc = new DOMParser().parseFromString(await r.text(), "text/html");
+      const fresh = doc.querySelector(".center");
+      if (fresh) center.innerHTML = fresh.innerHTML;
+    } catch (e) {}
+  }
+
+  async function poll() {
+    clearTimeout(timer);
+    try {
+      const r = await fetch("/chat/log", {headers});
+      if (r.ok) {
+        const s = await r.json();
+        if (String(s.v) !== version) {
+          const follow = nearBottom();
+          log.innerHTML = s.html;
+          version = String(s.v);
+          if (follow) toBottom();
+          if (s.model) document.querySelector(".chat-head .model").textContent = s.model;
+        }
+        const settled = busy && !s.busy;
+        busy = s.busy;
+        form.querySelector("button").disabled = busy;
+        if (settled) refreshCenter();
+      }
+    } catch (e) {}
+    timer = setTimeout(poll, busy ? 1000 : 5000);
+  }
+
+  async function post(action, data) {
+    try {
+      await fetch(action, {method: "POST", headers, body: new URLSearchParams(data)});
+    } catch (e) {}
+    poll();
+  }
+
+  if (log && form) {
+    const box = form.querySelector("textarea");
+    toBottom();
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = box.value.trim();
+      if (!text || busy) return;
+      box.value = "";
+      busy = true;
+      form.querySelector("button").disabled = true;
+      post("/chat/send", {text, back: "/"}).then(toBottom);
+    });
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+    });
+    log.addEventListener("submit", (e) => {
+      const f = e.target;
+      if (!f.matches("form.answer")) return;
+      e.preventDefault();
+      const data = new FormData(f);
+      if (e.submitter && e.submitter.name) data.set(e.submitter.name, e.submitter.value);
+      f.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+      post("/chat/answer", data).then(refreshCenter);
+    });
+    poll();
+  }
+  if (center && center.dataset.live === "1") setInterval(refreshCenter, 30000);
+})();
+"""
+
+
+def _page(title: str, body: str, *, side: str = "", chat: str = "", live: bool = False) -> str:
+    solo = "" if side else " solo"
+    script = '<script src="/app.js"></script>' if chat else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"{meta}<title>{escape(title)} · opentrader</title><style>{_CSS}</style></head>"
-        f"<body><header><strong>opentrader</strong><nav>{nav}</nav>"
-        '<span class="muted">paper trading</span></header>'
-        f"<main><h1>{escape(title)}</h1>{body}</main></body></html>"
+        f"<title>{escape(title)} · opentrader</title><style>{_CSS}</style></head>"
+        f'<body><div class="app{solo}">{side}'
+        f'<main class="center" data-live="{int(live)}"><div class="inner">'
+        f"<h1>{escape(title)}</h1>{body}</div></main>{chat}</div>{script}</body></html>"
     )
+
+
+def _side(here: str, waiting: int, halted: bool) -> str:
+    links = []
+    for href, name in _NAV:
+        badge = f'<span class="badge">{waiting}</span>' if href == "/inbox" and waiting else ""
+        cls = ' class="here"' if href == here else ""
+        links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')
+    status = (
+        '<span class="bad">Trading halted</span>'
+        if halted
+        else '<span class="muted">Trading allowed</span>'
+    )
+    return (
+        '<aside class="side"><div class="brand"><strong>opentrader</strong>'
+        '<span class="muted">paper trading</span></div>'
+        f'<nav>{"".join(links)}</nav><div class="status">{status}</div></aside>'
+    )
+
+
+def _chat_pane(state: ChatState, back: str) -> str:
+    model = escape(state.model) if state.model else "connects on your first message"
+    back_field = f'<input type="hidden" name="back" value="{escape(back)}">'
+    disabled = " disabled" if state.busy else ""
+    return f"""
+<section class="chat" aria-label="Chat with the agent">
+  <div class="chat-head"><strong>Agent</strong><span class="model muted">{model}</span>
+    <form method="post" action="/chat/new">{back_field}<button class="small">New chat</button>
+    </form></div>
+  <div class="log" id="log" data-v="{state.version}" data-busy="{int(state.busy)}">{
+        _chat_log(state)
+    }</div>
+  <form method="post" action="/chat/send" class="compose" id="compose">{back_field}
+    <textarea name="text" rows="2" maxlength="4000" required
+      placeholder="Ask about a stock, your positions, or a trade"></textarea>
+    <button class="primary"{disabled}>Send</button>
+  </form>
+</section>"""
+
+
+def _chat_log(state: ChatState) -> str:
+    if not state.entries:
+        return (
+            '<p class="muted">Ask the agent about a stock, your positions or a trade idea. '
+            "Every order it proposes shows up here as a ticket and waits for your Approve, as "
+            "in <code>opentrader chat</code>.</p>"
+        )
+    parts = [_chat_entry(e) for e in state.entries]
+    if state.busy:
+        parts.append('<div class="tool">Working...</div>')
+    return "".join(parts)
+
+
+def _chat_entry(e: Entry) -> str:
+    text = escape(e.text)
+    if e.role == "you":
+        return f'<div class="msg you">{text}</div>'
+    if e.role == "agent":
+        return f'<div class="msg">{text}</div>'
+    if e.role == "tool":
+        return f'<div class="tool">· {text}</div>'
+    if e.role == "error":
+        return f'<div class="note bad">{text}</div>'
+    if e.role == "ask":
+        if e.answer is not None:
+            done = escape(e.answer)
+            cls = "good" if e.answer == "Approved" else "muted"
+            return f'<div class="card ask"><pre>{text}</pre><span class="{cls}">{done}</span></div>'
+        ask = escape(e.ask_id or "")
+        return f"""<div class="card ask"><pre>{text}</pre>
+<form method="post" action="/chat/answer" class="answer"><input type="hidden" name="ask"
+  value="{ask}"><button class="primary" name="yes" value="1">Approve</button>
+  <button name="yes" value="0">Decline</button></form></div>"""
+    return f'<div class="note">{text}</div>'
 
 
 def _table(head: list[str], rows: list[list[str]]) -> str:
@@ -685,4 +923,5 @@ def _cookie(header: str) -> str:
 
 
 def _back(path: str, message: str) -> Response:
-    return Response(303, "", (("Location", f"{path}?msg={quote(message)}"),))
+    location = f"{path}?msg={quote(message)}" if message else path
+    return Response(303, "", (("Location", location),))

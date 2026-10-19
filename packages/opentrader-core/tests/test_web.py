@@ -212,3 +212,193 @@ def test_prices_from_the_form_are_checked(value, tmp_path):
     post(web, "/signals/new", f"symbol=NVDA&stop={value}")
     queued = SignalQueue(journal).unhandled()
     assert queued == [] or queued[0].stop is None
+
+
+# -- the chat pane ----------------------------------------------------------------------------
+
+CSV = "date,open,high,low,close,volume\n2026-10-14,10,11,9,10.5,100\n"
+
+
+def wait_for(predicate, timeout=5.0):
+    import time
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def ui(monkeypatch, tmp_path, turns):
+    """The real `opentrader ui` app on CSV data and the paper simulator, with a scripted model."""
+    from opentrader.models import AssistantTurn  # noqa: F401 (turns are built by callers)
+
+    class Gateway:
+        def complete(self, **kwargs):
+            return turns.pop(0)
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    captured = []
+    monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
+    (tmp_path / "ABC.csv").write_text(CSV)
+    journal = tmp_path / "journal.db"
+    argv = ["ui", "--model", "fake:model", "--data", "csv", "--data-dir", str(tmp_path)]
+    cli.main([*argv, "--paper-state", "", "--journal", str(journal)])
+    web = cli.build_ui(captured[0], str(journal))
+    web.key, web.port = "k3y", 8700
+    return web, Journal(journal)
+
+
+def order_turns(answer="Bought 4 ABC."):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4, "rationale": "test"}
+    return [
+        AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)),
+        AssistantTurn(answer),
+    ]
+
+
+def asks(web):
+    return [e for e in web.chat.state().entries if e.role == "ask"]
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_chat_in_the_browser_places_an_approved_order(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, order_turns())
+    page = get(web, "/").body
+    assert 'id="compose"' in page and "connects on your first message" in page
+    assert post(web, "/chat/send", "text=buy+4+abc&back=/inbox").status == 303
+    assert wait_for(lambda: asks(web))
+    [ask] = asks(web)
+    assert "BUY 4 ABC market, about $42.00 at 10.5" in ask.text
+    assert ask.text.startswith("Order ticket")  # no terminal indent
+    assert "Approve" in get(web, "/").body
+    resp = post(web, "/chat/answer", f"ask={ask.ask_id}&yes=1", **{"x-opentrader": "fetch"})
+    assert resp.content_type == "application/json" and "Approved" in resp.body
+    web.chat.join(5)
+    state = web.chat.state()
+    assert not state.busy and state.model == "fake:model"
+    assert [e.role for e in state.entries][-1] == "agent"
+    assert state.entries[-1].text == "Bought 4 ABC." and asks(web)[0].answer == "Approved"
+    assert any(e.role == "tool" and "propose_order" in e.text for e in state.entries)
+    kinds = [e.kind for e in journal.events()]
+    assert "fill" in kinds and "model_turn" in kinds
+    starts = [e.payload for e in journal.events(kind="session_start")]
+    assert starts[-1]["source"] == "web"
+    # a second click on the same ticket does nothing
+    assert "already answered" in dict(post(web, "/chat/answer", f"ask={ask.ask_id}&yes=1").headers)[
+        "Location"
+    ].replace("%20", " ")
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_chat_decline_and_no_answer_place_nothing(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, order_turns("Okay, not buying."))
+    post(web, "/chat/send", "text=buy+4+abc")
+    assert wait_for(lambda: asks(web))
+    post(web, "/chat/answer", f"ask={asks(web)[0].ask_id}&yes=0")
+    web.chat.join(5)
+    assert asks(web)[0].answer == "Declined"
+    assert "fill" not in [e.kind for e in journal.events()]
+
+    web, journal = ui(monkeypatch, tmp_path, order_turns("Okay."))
+    web.chat._wait = 0.05
+    post(web, "/chat/send", "text=buy+4+abc")
+    web.chat.join(5)
+    assert asks(web)[0].answer == "No answer; declined"
+    assert "fill" not in [e.kind for e in journal.events()]
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_chat_log_polls_and_escapes(monkeypatch, tmp_path):
+    from opentrader.models import AssistantTurn
+
+    web, _ = ui(monkeypatch, tmp_path, [AssistantTurn("<script>alert(1)</script> fine")])
+    post(web, "/chat/send", "text=%3Cimg+src%3Dx%3E")
+    web.chat.join(5)
+    resp = get(web, "/chat/log")
+    data = __import__("json").loads(resp.body)
+    assert not data["busy"] and data["v"] > 0 and data["model"] == "fake:model"
+    assert "<script>" not in data["html"] and "&lt;script&gt;" in data["html"]
+    assert "<img" not in data["html"] and "&lt;img src=x&gt;" in data["html"]
+    assert "<script>alert" not in get(web, "/").body
+
+
+def test_chat_one_message_at_a_time_and_new_chat():
+    from opentrader.surfaces.chat import WebChat
+
+    release = __import__("threading").Event()
+
+    class Desk:
+        model = "m"
+        gate = None
+        session = None
+
+        class engine:  # noqa: N801
+            @staticmethod
+            def run(session, text):
+                release.wait(5)
+                from opentrader.runtime.engine import TurnResult
+
+                return TurnResult("done", (), 1, "answered")
+
+    chat = WebChat(lambda c: Desk, str)
+    assert chat.send("   ") == "Type a message first."
+    assert chat.send("hi") is None
+    assert "still working" in chat.send("again")
+    assert "Wait for the agent" in chat.reset()
+    release.set()
+    chat.join(5)
+    assert [e.text for e in chat.state().entries] == ["hi", "done"]
+    assert chat.reset() == "New chat started." and chat.state().entries == ()
+
+
+def test_chat_shows_setup_errors_and_tries_again():
+    from opentrader.surfaces.chat import WebChat
+
+    calls = []
+
+    def start(chat):
+        calls.append(1)
+        raise RuntimeError("risk settings in risk.toml: bad")
+
+    chat = WebChat(start, str)
+    chat.send("hi")
+    chat.join(5)
+    assert (
+        chat.state().entries[-1].role == "error"
+        and "risk settings" in chat.state().entries[-1].text
+    )
+    chat.send("hi again")
+    chat.join(5)
+    assert len(calls) == 2
+
+
+def test_the_script_is_served_and_allowed(tmp_path):
+    web, _, _ = app(tmp_path)
+    resp = get(web, "/app.js")
+    assert resp.status == 200 and resp.content_type.startswith("text/javascript")
+    assert get(web, "/app.js", cookie=False).status == 401
+    server = WebServer(web, port=0)
+    server.start()
+    try:
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        with opener.open(server.login_url, timeout=5) as r:
+            csp = r.headers["Content-Security-Policy"]
+        assert "script-src 'self'" in csp and "'unsafe-inline'" not in csp.split("script-src")[1]
+    finally:
+        server.stop()
+
+
+def test_chat_back_link_stays_on_this_site(tmp_path):
+    from opentrader.surfaces.chat import WebChat
+
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str)
+    for back in ("https://evil.example/", "//evil.example", "/nope"):
+        resp = post(web, "/chat/new", f"back={back}")
+        assert dict(resp.headers)["Location"].startswith("/?msg=")
+    assert dict(post(web, "/chat/new", "back=/inbox").headers)["Location"].startswith("/inbox?")

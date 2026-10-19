@@ -11,6 +11,7 @@ import json
 import math
 import os
 import sys
+import textwrap
 import time as clock
 import uuid
 from collections.abc import Callable
@@ -319,6 +320,9 @@ def build_desk(
     queue: Callable[[Ticket], None] | None = None,
     source: str = "agent",
     on_event: EventHandler = render,
+    ask: Callable[[Ticket], bool] = ask_ticket,
+    approver: Callable[[ToolSpec, ToolCall], bool] = ask_approval,
+    on_auto_approve: Callable[[Ticket, StandingRule], None] = show_auto_approval,
 ) -> Desk:
     """A chat session, or with `queue` an unattended one whose tickets go to the inbox."""
     try:
@@ -361,9 +365,9 @@ def build_desk(
             data,
             journal,
             limits,
-            ask_ticket if queue is None else None,
+            ask if queue is None else None,
             standing=standing,
-            on_auto_approve=show_auto_approval,
+            on_auto_approve=on_auto_approve,
             halt_path=halt_path(),
             playbook=playbook_name,
             queue=queue,
@@ -388,7 +392,7 @@ def build_desk(
         AisuiteGateway(),
         registry,
         # Unattended, nobody can answer a prompt, so other trade tools (cancel) are refused.
-        TierPolicy(approver=ask_approval if queue is None else None, gate_approved=GATE_APPROVED),
+        TierPolicy(approver=approver if queue is None else None, gate_approved=GATE_APPROVED),
         token_budget=token_budget,
         on_event=journaling(journal, model, on_event),
     )
@@ -1857,14 +1861,11 @@ def ui_snapshot(args: argparse.Namespace) -> Any:
     return Snapshot(account, positions, quotes, orders)
 
 
-def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
-    from .surfaces.web import WebApp, WebServer
+def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
+    """The web UI's pages and chat, without the server."""
+    from .surfaces.chat import WebChat
+    from .surfaces.web import WebApp
 
-    if not journal_path or journal_path == ":memory:":
-        print(
-            "error: the UI reads the journal; set --journal or OPENTRADER_JOURNAL", file=sys.stderr
-        )
-        return 2
     journal = Journal(journal_path, check_same_thread=False)
     inbox = Inbox(journal)
     risk = _path(args.risk)
@@ -1872,14 +1873,46 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
     def limits() -> dict[str, str]:
         return RiskLimits.load(Path(risk) if risk else None).describe()
 
-    app = WebApp(
+    def start_chat(chat: WebChat) -> Desk:
+        # its own connection: the chat runs in its own thread while pages read the journal
+        return build_desk(
+            model=args.model,
+            playbook_name=args.playbook,
+            data_ref=args.data,
+            data_dir=args.data_dir,
+            paper_state=_path(args.paper_state),
+            risk_config=risk,
+            journal=Journal(journal_path, check_same_thread=False),
+            keeps_journal=True,
+            broker_ref=args.broker,
+            token_budget=args.token_budget,
+            source="web",
+            on_event=chat.on_event,
+            ask=chat.ask_ticket,
+            approver=chat.ask_tool,
+            on_auto_approve=chat.on_auto_approve,
+        )
+
+    return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args),
         place=tap_placer(args, journal, inbox),
         halt_path=halt_path(),
         limits=limits,
         describe=summarize,
+        chat=WebChat(start_chat, lambda ticket: textwrap.dedent(format_ticket(ticket))),
     )
+
+
+def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
+    from .surfaces.web import WebServer
+
+    if not journal_path or journal_path == ":memory:":
+        print(
+            "error: the UI reads the journal; set --journal or OPENTRADER_JOURNAL", file=sys.stderr
+        )
+        return 2
+    app = build_ui(args, journal_path)
     try:
         server = WebServer(app, args.port)
     except OSError as exc:
@@ -2090,6 +2123,16 @@ def main(argv: list[str] | None = None) -> int:
     parse_cmd.add_argument("text", help="the message, in quotes")
     ui_cmd = sub.add_parser("ui", help="open the desk in your browser (this machine only)")
     desk_flags(ui_cmd)
+    ui_cmd.add_argument(
+        "--model", help="model for the chat pane (default: as for `opentrader chat`)"
+    )
+    ui_cmd.add_argument("--playbook", default=os.environ.get("OPENTRADER_PLAYBOOK") or None)
+    ui_cmd.add_argument(
+        "--token-budget",
+        type=_whole_number,
+        default=os.environ.get("OPENTRADER_TOKEN_BUDGET") or DEFAULT_TOKEN_BUDGET,
+        help="tokens one chat may use before you start a new one; 0 for no limit",
+    )
     ui_cmd.add_argument("--journal", default=journal_default)
     ui_cmd.add_argument("--port", type=_whole_number, default=8700, help="default 8700")
     ui_cmd.add_argument("--no-browser", action="store_true", help="print the link only")
