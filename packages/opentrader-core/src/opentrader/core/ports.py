@@ -6,14 +6,24 @@ its `ConnectorDescriptor`, and the connector registry turns port methods into ag
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal, Protocol, runtime_checkable
 
 from .approval import ApprovedOrder
-from .models import Account, Bar, Instrument, Order, OrderStatus, Position, Quote, Signal, Timeframe
+from .models import (
+    Account,
+    Bar,
+    ChatMessage,
+    Instrument,
+    Order,
+    OrderStatus,
+    Position,
+    Quote,
+    Timeframe,
+)
 
 
 class Port(StrEnum):
@@ -54,12 +64,13 @@ class BrokerPort(Protocol):
     def cancel(self, order_id: str) -> Order: ...
 
 
-SignalHandler = Callable[[Signal], Awaitable[None]]
-
-
 @runtime_checkable
 class SignalSource(Protocol):
-    def subscribe(self, handler: SignalHandler) -> None: ...
+    """A chat connector's feed. `opentrader run` polls it on every pass."""
+
+    def poll(self) -> list[ChatMessage]:
+        """Messages that arrived since the last poll, oldest first. Must not block for long."""
+        ...
 
 
 @dataclass(frozen=True)

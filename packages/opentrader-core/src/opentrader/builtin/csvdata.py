@@ -64,7 +64,9 @@ class CsvConnector:
         description="Daily bars from local CSV files.",
     )
 
-    def validate(self, credentials: Mapping[str, str], mode: Mode) -> ValidationResult:
+    def validate(
+        self, credentials: Mapping[str, str], mode: Mode, **context: Any
+    ) -> ValidationResult:
         directory = Path(credentials.get("directory", "")).expanduser()
         if not directory.is_dir():
             return ValidationResult(ok=False, error=f"{directory} is not a folder")

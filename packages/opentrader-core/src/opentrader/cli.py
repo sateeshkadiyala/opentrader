@@ -1,7 +1,7 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
 `rules`, `playbooks`, `skills`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
-commands, plus `signal`, `alerts`, `run`, `jobs` and `inbox` for work done while nobody is
-watching."""
+commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs` and `inbox` for work done
+while nobody is watching."""
 
 from __future__ import annotations
 
@@ -77,6 +77,7 @@ from .triggers import (
     WebhookServer,
     manual_signal,
     message_template,
+    parse_call,
 )
 from .triggers.tradingview import WEBHOOK_PATH
 
@@ -490,6 +491,8 @@ def _ask(field: AuthField) -> str:
 
 def _usage(parsed: ConnectorRef, connector: Any) -> str:
     ports = connector.descriptor.ports
+    if Port.SIGNALS in ports:
+        return f"`opentrader chats {parsed}` to find chat ids, then a [[sources]] entry for it"
     flag = "--broker" if Port.BROKER in ports else "--data"
     return f"opentrader chat {flag} {parsed}"
 
@@ -516,7 +519,7 @@ def connect(ref: str, check: bool = True) -> int:
         return 1
     print(f"Connecting {desc.title} as {parsed}.")
     if desc.docs_url:
-        print(f"Get your paper account keys from {desc.docs_url}")
+        print(f"Get these from {desc.docs_url}")
     print("Values go to your OS keychain, not a file. The agent never sees them.")
     values: dict[str, str] = {}
     try:
@@ -532,7 +535,7 @@ def connect(ref: str, check: bool = True) -> int:
         return 1
     if check:
         try:
-            result = connector.validate(values, "paper")
+            result = connector.validate(values, "paper", account=parsed.account or "default")
         except Exception as exc:
             result = None
             error = f"{type(exc).__name__}: {exc}"
@@ -569,6 +572,10 @@ def disconnect(ref: str) -> int:
         print(f"Removed {len(removed)} saved values for {parsed} from the OS keychain.")
     else:
         print(f"Nothing was saved for {parsed} in the OS keychain.")
+    forget = getattr(connector, "forget", None)  # state a connector keeps outside the keychain
+    if forget is not None:
+        for line in forget(parsed.account or "default"):
+            print(line)
     return 0
 
 
@@ -617,7 +624,10 @@ def check_connector(connectors: ConnectorRegistry, ref: str) -> bool:
         print(f"  run `opentrader connect {parsed}` or set {names}")
         return False
     try:
-        result = connector.validate(creds, "paper")
+        # a check never asks for anything (a login code, say); connect is where that happens
+        result = connector.validate(
+            creds, "paper", account=parsed.account or "default", interactive=False
+        )
     except Exception as exc:
         print(f"  check: failed, {type(exc).__name__}: {exc}")
         return False
@@ -1303,13 +1313,27 @@ def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"{stamp}  {origin}: asking {desk.model}", flush=True)
         return Agent(desk.engine, desk.session)
 
-    automation = Automation(journal, config, make_agent)
+    feeds = open_feeds(config)
+    if feeds is None:
+        return 2
+
+    def call_arrived(signal: Any) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        side = signal.side.value if signal.side else "idea"
+        who = f" from {signal.author}" if signal.author else ""
+        print(
+            f"{stamp}  {signal.source}: {side} {signal.instrument.symbol}{who} queued", flush=True
+        )
+
+    automation = Automation(journal, config, make_agent, feeds=feeds, on_signal=call_arrived)
     server = None
     if args.webhook is not None:
         server = start_webhook(journal_path or "", args.webhook)
         if server is None:
             return 2
     jobs = ", ".join(j.name for j in config.jobs) or "none"
+    for source, _feed in feeds:
+        print(f"reading {len(source.chats)} chat(s) from {source.ref}")
     print(f"opentrader run · signals and jobs ({jobs}) · tickets go to the inbox · Ctrl-C stops")
     waiting = len(automation.signals.unhandled())
     if waiting:
@@ -1353,6 +1377,9 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
     print(f"automation from {path}")
     print(f"  signals go to the {s.signal_playbook or 'default'} playbook")
     print(f"  unapproved tickets expire after {int(s.inbox_ttl.total_seconds() // 60)} minutes")
+    for source in config.sources:
+        who = f", only {', '.join(sorted(source.authors))}" if source.authors else ""
+        print(f"  reads {', '.join(sorted(source.chats))} from {source.ref}{who}")
     if not config.jobs:
         print("  no jobs")
         return 0
@@ -1465,6 +1492,53 @@ def start_webhook(journal_path: str, address: tuple[str, int]) -> WebhookServer 
     if host not in ("127.0.0.1", "localhost", "::1"):
         print("warning: listening beyond this computer; only alerts with a valid secret count")
     return server
+
+
+def open_feeds(config: AutomationConfig) -> list[tuple[Any, Any]] | None:
+    connectors = connector_registry()
+    feeds = []
+    for source in config.sources:
+        try:
+            feeds.append((source, _open(connectors, source.ref, {}, chats=sorted(source.chats))))
+        except Exception as exc:
+            print(f"error: can't open {source.ref}: {exc}", file=sys.stderr)
+            return None
+    return feeds
+
+
+def list_chats(ref: str) -> int:
+    """The chat ids a signal connector can read, to copy into automation.toml."""
+    try:
+        feed = _open(connector_registry(), ref, {}, chats=[])
+        found = feed.chats()
+    except Exception as exc:
+        print(f"error: {ref}: {exc}", file=sys.stderr)
+        return 1
+    if not found:
+        print(f"{ref} sees no chats yet")
+        if ref.startswith("telegram:"):
+            print("add the bot to a group (or send it a message), then try again")
+        return 0
+    print(f"chats {ref} can read (put the ids in a [[sources]] entry's chats):")
+    for chat_id, title in found:
+        print(f"  {chat_id:>16}  {title}")
+    return 0
+
+
+def show_parse(text: str) -> int:
+    """How a chat message would be read: the call found in it, or why it would be skipped."""
+    call = parse_call(text)
+    if call is None:
+        print("no trade call found: needs one side (buy, sell, long, short) and one ticker,")
+        print("and no option contract; this message would be skipped")
+        return 1
+    print(f"{call.side.value} {call.symbol}")
+    for label, value in (("entry", call.entry), ("stop", call.stop)):
+        if value is not None:
+            print(f"  {label} {value}")
+    if call.targets:
+        print("  targets " + ", ".join(str(t) for t in call.targets))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1646,6 +1720,10 @@ def main(argv: list[str] | None = None) -> int:
     alert_revoke.add_argument("name")
     for cmd in (alert_add, alert_revoke):
         cmd.add_argument("--journal", default=argparse.SUPPRESS)
+    chats_cmd = sub.add_parser("chats", help="list the chats a Telegram or Discord connector sees")
+    chats_cmd.add_argument("ref", help="such as telegram-user:me or discord:main")
+    parse_cmd = sub.add_parser("parse", help="show how a chat message would be read as a call")
+    parse_cmd.add_argument("text", help="the message, in quotes")
     jobs_cmd = sub.add_parser("jobs", help="list scheduled jobs from the automation file")
     jobs_cmd.add_argument("--config", default=str(automation_path()))
     jobs_cmd.add_argument("--journal", default=journal_default)
@@ -1724,6 +1802,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "journal":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         return show_journal(path, args.limit, args.ticket, args.all)
+    if args.command == "chats":
+        return list_chats(args.ref)
+    if args.command == "parse":
+        return show_parse(args.text)
     if args.command in ("signal", "alerts", "run", "jobs", "inbox"):
         path = _path(args.journal)
         if args.command == "alerts":

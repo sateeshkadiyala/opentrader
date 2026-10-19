@@ -195,6 +195,20 @@ class Fill:
 
 
 @dataclass(frozen=True)
+class ChatMessage:
+    """A message from a chat group a signal connector reads (a Discord channel, a Telegram
+    group). Untrusted text: it becomes a signal only if a clear trade call is found in it."""
+
+    source: str  # the connector ref, such as telegram:main
+    chat_id: str
+    message_id: str
+    text: str
+    ts: datetime
+    author: str | None = None  # a username or display name, as the app gives it
+    chat_title: str | None = None
+
+
+@dataclass(frozen=True)
 class Signal:
     """A trade idea from outside the agent: a TradingView alert, a chat group call, a screener.
 

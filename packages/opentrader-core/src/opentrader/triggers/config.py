@@ -10,6 +10,11 @@ ttl_minutes = 120           # an unapproved ticket expires after this long
 [run]
 token_budget = 200000       # per signal or job, so one runaway run can't spend a fortune
 
+[[sources]]                 # chat groups to read trade calls from
+ref = "telegram:main"       # a connector added with `opentrader connect`
+chats = ["-1001234567890"]  # only these chats or channels are read
+authors = ["@caller"]       # optional: only these people's messages
+
 [[jobs]]
 name = "morning-review"
 at = "09:45"                # New York time
@@ -64,12 +69,28 @@ class Job:
 
 
 @dataclass(frozen=True)
+class Source:
+    ref: str
+    chats: frozenset[str]
+    authors: frozenset[str] = frozenset()  # empty reads everyone in the chats
+
+    def accepts(self, chat_id: str, author: str | None) -> bool:
+        if chat_id not in self.chats:
+            return False
+        if not self.authors:
+            return True
+        name = (author or "").lower()
+        return name in self.authors or name.lstrip("@") in self.authors
+
+
+@dataclass(frozen=True)
 class AutomationConfig:
     signal_playbook: str | None = None
     signal_model: str | None = None
     inbox_ttl: timedelta = timedelta(hours=2)
     token_budget: int = 200_000
     jobs: tuple[Job, ...] = field(default_factory=tuple)
+    sources: tuple[Source, ...] = field(default_factory=tuple)
 
     @classmethod
     def load(cls, path: Path | None) -> AutomationConfig:
@@ -80,7 +101,7 @@ class AutomationConfig:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AutomationConfig:
-        unknown = set(data) - {"signals", "inbox", "run", "jobs"}
+        unknown = set(data) - {"signals", "inbox", "run", "jobs", "sources"}
         if unknown:
             raise ValueError(f"unknown sections: {', '.join(sorted(unknown))}")
         signals = _table(data, "signals", {"playbook", "model"})
@@ -92,12 +113,17 @@ class AutomationConfig:
         names = [j.name for j in jobs]
         if len(names) != len(set(names)):
             raise ValueError("job names must be unique")
+        sources = tuple(_source(s) for s in data.get("sources", []))
+        refs = [s.ref for s in sources]
+        if len(refs) != len(set(refs)):
+            raise ValueError("list each source once, with all its chats")
         return cls(
             signal_playbook=_text(signals, "playbook"),
             signal_model=_text(signals, "model"),
             inbox_ttl=timedelta(minutes=ttl),
             token_budget=int(budget),
             jobs=jobs,
+            sources=sources,
         )
 
 
@@ -145,3 +171,25 @@ def _job(raw: Any) -> Job:
     if days not in ("market", "weekdays", "daily"):
         raise ValueError(f"job {name}: days must be market, weekdays or daily")
     return Job(name.strip(), at, prompt.strip(), days, _text(raw, "playbook"), _text(raw, "model"))
+
+
+def _source(raw: Any) -> Source:
+    if not isinstance(raw, Mapping):
+        raise ValueError("each [[sources]] entry must be a table")
+    unknown = set(raw) - {"ref", "chats", "authors"}
+    if unknown:
+        raise ValueError(f"unknown source settings: {', '.join(sorted(unknown))}")
+    ref = raw.get("ref")
+    if not isinstance(ref, str) or ":" not in ref:
+        raise ValueError("every source needs a ref such as telegram:main")
+    chats = _names(raw.get("chats"), f"source {ref}: chats")
+    if not chats:
+        raise ValueError(f"source {ref} needs the chats to read, so it never reads them all")
+    authors = _names(raw.get("authors", []), f"source {ref}: authors")
+    return Source(ref, frozenset(chats), frozenset(a.lower().lstrip("@") for a in authors))
+
+
+def _names(value: Any, what: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str | int) for v in value):
+        raise ValueError(f"{what} must be a list of names or ids")
+    return [str(v).strip() for v in value if str(v).strip()]

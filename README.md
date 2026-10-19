@@ -288,6 +288,55 @@ ignored. Only a hash of each secret is kept, and the message text reaches the mo
 untrusted data. `opentrader alerts` lists the alerts, and `opentrader alerts revoke
 nvda-breakout` turns one off; adding it again gives it a new secret.
 
+## Discord and Telegram groups
+
+`opentrader run` can also read trade calls from chat groups. Three connectors do it:
+
+| Connector | Reads | You need |
+| --- | --- | --- |
+| `telegram-user` | any Telegram group or channel you are in, as you | an API ID and hash from [my.telegram.org](https://my.telegram.org/apps) |
+| `telegram` | groups your bot is in, or calls you forward to it | a bot token from @BotFather |
+| `discord` | server channels your bot can see | a bot from the [developer portal](https://discord.com/developers/applications) with the Message Content intent on, invited to the server |
+
+Discord has no "your account" option: reading Discord with your own login breaks its terms
+and can get the account banned.
+
+Connect one, find the chats it can read, and list the ones you want in automation.toml:
+
+```shell
+uv run opentrader connect telegram-user:me     # asks for the API ID and hash, then logs in
+uv run opentrader chats telegram-user:me       # your groups and channels, with their ids
+```
+
+```toml
+[[sources]]
+ref = "telegram-user:me"
+chats = ["-1001234567890"]    # only these chats are read
+authors = ["@caller"]         # optional: only the group's caller, not the chatter
+```
+
+Then `uv run opentrader run` reads them on every pass.
+
+`connect telegram-user` logs in once with your phone number and the code Telegram sends,
+plus your two-step password if you have one. The login is kept in
+`~/.opentrader/telegram/<account>.session`, which only you can read. It is a login to your
+Telegram account, so keep it private. `opentrader disconnect telegram-user:me` deletes it.
+opentrader only reads from Telegram; it never sends a message.
+
+A message becomes a signal only if it holds one clear call: one side (buy, long, sell, short)
+and one ticker, written as `$NVDA` or `NVDA`, with any entry, stop and targets it gives.
+Option contracts and anything vaguer are skipped, and skipped messages are never stored or
+shown to the model. The parser is plain pattern matching, so a message can't talk its way
+past it. Try one with `opentrader parse`:
+
+```shell
+uv run opentrader parse "BUY NVDA @ 215 SL 208 TP 230/240"
+```
+
+The first read of a chat only notes where it is, so old calls are not replayed. The message
+text reaches the agent as untrusted data, the agent decides whether the call is worth a
+trade, and any order waits in the inbox like any other signal's.
+
 ## Other commands
 
 | Command | What it does |
@@ -300,6 +349,8 @@ nvda-breakout` turns one off; adding it again gives it a new secret.
 | `opentrader inbox` | Tickets from unattended runs; `approve` and `decline` them, `--all` for history |
 | `opentrader signal` / `run` / `jobs` | Hand over a trade idea, run signals and jobs unattended, list jobs |
 | `opentrader alerts` | TradingView alerts that can send signals; `add` and `revoke` change them |
+| `opentrader chats <ref>` | The chats a Telegram or Discord connector can read, with their ids |
+| `opentrader parse "<message>"` | How a chat message would be read as a trade call |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |

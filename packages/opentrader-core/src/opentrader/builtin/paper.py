@@ -356,7 +356,9 @@ class PaperConnector:
         description="Simulated fills against live quotes. No money moves.",
     )
 
-    def validate(self, credentials: Mapping[str, str], mode: Mode) -> ValidationResult:
+    def validate(
+        self, credentials: Mapping[str, str], mode: Mode, **context: Any
+    ) -> ValidationResult:
         return ValidationResult(ok=mode == "paper", identity="paper account")
 
     def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> PaperBroker:
