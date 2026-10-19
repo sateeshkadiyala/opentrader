@@ -41,6 +41,7 @@ from ..triggers.signals import SignalQueue, manual_signal
 from .charts import price_chart, sparkline
 from .chat import ChatState, ChatSummary, Entry, WebChat
 from .markdown import render as markdown
+from .runner import SignalRunner
 
 COOKIE = "opentrader_ui"
 MAX_FORM = 8 * 1024
@@ -96,6 +97,7 @@ class WebApp:
         close: Callable[[str], str] | None = None,
         models: Sequence[str] = (),
         playbooks: Sequence[str] = (),
+        runner: SignalRunner | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
@@ -106,6 +108,7 @@ class WebApp:
         self.close = close
         self.models = models
         self.playbooks = playbooks
+        self.runner = runner
         self.inbox = Inbox(journal)
         self.signals = SignalQueue(journal)
         self.snapshot = snapshot
@@ -167,6 +170,7 @@ class WebApp:
             "/report": self._report,
             "/risk": self._risk,
             "/symbol": self._symbol,
+            "/activity": self._activity,
         }
 
     def _safe_back(self, back: str) -> str:
@@ -207,8 +211,9 @@ class WebApp:
             state = self.chat.state()
             chats = self.chat.chats()
             chat = _chat_pane(state, here, self.models, self.playbooks)
-        live = path in ("/", "/inbox")
-        side = _side(path, waiting, self.halt_path.exists(), chats, self.chat, here)
+        live = path in ("/", "/inbox", "/activity")
+        loop = self.runner.state().summary if self.runner is not None else None
+        side = _side(path, waiting, self.halt_path.exists(), chats, self.chat, here, loop)
         return Response(200, _page(title, html, side=side, chat=chat, live=live))
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
@@ -238,6 +243,9 @@ class WebApp:
         if path == "/signals/new":
             return self._new_signal(form)
         back = self._safe_back(form.get("back", "/"))
+        if path in ("/signals/start", "/signals/stop") and self.runner is not None:
+            done = self.runner.start() if path == "/signals/start" else self.runner.stop()
+            return _back("/activity", done)
         if path == "/orders/cancel" and self.cancel is not None:
             return _back(back, self.cancel(form.get("order", "")[:100]))
         if path == "/positions/close" and self.close is not None:
@@ -291,7 +299,7 @@ class WebApp:
         )
         self.signals.submit(signal)
         return _back(
-            "/signals", f"Queued {side.value} {symbol}. `opentrader run` hands it to the agent."
+            "/signals", f"Queued {side.value} {symbol}. The signal loop hands it to the agent."
         )
 
     # -- pages ---------------------------------------------------------------------------
@@ -488,6 +496,34 @@ class WebApp:
         )
         return symbol, "\n".join(parts)
 
+    def _activity(self, query: dict[str, str]) -> tuple[str, str]:
+        if self.runner is None:
+            return "Activity", _empty(
+                "The signal loop is off in this UI (--no-signals). Run `opentrader run` in a "
+                "terminal to turn signals into inbox tickets."
+            )
+        state = self.runner.state()
+        if state.running:
+            since = (
+                state.started.astimezone(MARKET_TZ).strftime("%b %d %H:%M") if state.started else ""
+            )
+            head = (
+                f'<div class="bar"><span><span class="dot good"></span>The signal loop is '
+                f"running (since {since} New York time). It reads your signal sources, hands "
+                "each signal to the agent and puts its orders in the inbox.</span>"
+                '<form method="post" action="/signals/stop" class="switch">'
+                "<button>Stop the loop</button></form></div>"
+            )
+        else:
+            head = (
+                f'<div class="bar"><span><span class="dot muted"></span>The signal loop is '
+                f"{escape(state.summary)}.</span>"
+                '<form method="post" action="/signals/start" class="switch">'
+                '<button class="primary">Start the loop</button></form></div>'
+            )
+        lines = "\n".join(state.lines[-200:]) or "Nothing yet."
+        return "Activity", head + f'<pre class="console">{escape(lines)}</pre>'
+
     def _inbox(self, query: dict[str, str]) -> tuple[str, str]:
         now = datetime.now(UTC)
         items = self.inbox.items(now)
@@ -530,7 +566,7 @@ class WebApp:
             plan = " ".join(f"{k} {s[k]}" for k in ("entry", "stop") if s.get(k) is not None) + (
                 f" targets {', '.join(map(str, s['targets']))}" if s.get("targets") else ""
             )
-            outcome = "waiting for `opentrader run`"
+            outcome = "waiting for the signal loop"
             if done:
                 tickets = ", ".join(done.get("tickets") or [])
                 outcome = f"tickets {tickets}" if tickets else str(done.get("outcome", ""))[:120]
@@ -773,7 +809,12 @@ body { margin: 0; background: var(--bg); color: var(--fg);
 .chats form { margin: 0; }
 .chats button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status { margin-top: auto; padding: 8px 10px 0; font-size: 12.5px; color: var(--muted);
-  border-top: 1px solid var(--line); }
+  border-top: 1px solid var(--line); line-height: 1.8; }
+.status .loop { color: var(--muted); text-decoration: none; }
+.status .loop:hover { color: var(--fg); }
+.console { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px 14px; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; overflow-y: auto; }
 /* center: the open page */
 .center { overflow-y: auto; padding: 26px 32px 56px; min-width: 0; }
 .center .inner { max-width: 1040px; margin: 0 auto; }
@@ -933,6 +974,7 @@ _NAV = [
     ("/", "Desk"),
     ("/inbox", "Inbox"),
     ("/signals", "Signals"),
+    ("/activity", "Activity"),
     ("/journal", "Journal"),
     ("/report", "Results"),
     ("/risk", "Risk"),
@@ -1085,6 +1127,7 @@ def _side(
     chats: Sequence[ChatSummary] = (),
     chat: WebChat | None = None,
     back: str = "/",
+    loop: str | None = None,
 ) -> str:
     links = []
     for href, name in _NAV:
@@ -1096,6 +1139,13 @@ def _side(
         if halted
         else '<span class="good">●</span> Trading allowed'
     )
+    if loop is not None:
+        tone = "good" if loop == "running" else "bad"
+        word = "running" if loop == "running" else ("off" if loop == "off" else "stopped")
+        status += (
+            f'<br><a href="/activity" class="loop" title="{escape(loop)}">'
+            f'<span class="{tone}">●</span> Signal loop {word}</a>'
+        )
     search = (
         '<form method="get" action="/symbol" class="search"><input name="s" '
         'placeholder="Symbol" maxlength="10" aria-label="Open a symbol" '

@@ -712,3 +712,76 @@ def test_close_and_cancel_on_the_paper_broker(monkeypatch, tmp_path):
     assert approvals[-1]["approved_by"] == "web:local"
     assert web.close("ABC") == "You don't hold ABC."
     assert web.cancel("nope").startswith("Not cancelled")
+
+
+# -- the signal loop ----------------------------------------------------------------------
+
+
+def test_signal_runner_keeps_output_and_stops():
+    import sys
+
+    from opentrader.surfaces.runner import SignalRunner
+
+    script = (
+        "import time\nprint('reading 1 chat(s)')\nprint('<b>hi</b>', flush=True)\ntime.sleep(30)"
+    )
+    runner = SignalRunner([sys.executable, "-c", script])
+    assert runner.state().summary == "off"
+    assert runner.start() == "Signal loop started."
+    assert runner.start() == "The signal loop is already running."
+    assert wait_for(lambda: "<b>hi</b>" in runner.state().lines)
+    assert runner.state().running and runner.state().summary == "running"
+    assert runner.stop() == "Signal loop stopped."
+    assert not runner.state().running and runner.stop() == "The signal loop isn't running."
+
+    failing = SignalRunner([sys.executable, "-c", "import sys; print('error: busy'); sys.exit(2)"])
+    failing.start()
+    assert wait_for(lambda: failing.state().exit_code == 2)
+    assert wait_for(lambda: failing.state().summary == "stopped: error: busy")
+
+
+def test_activity_page_and_sidebar(tmp_path):
+    import sys
+
+    from opentrader.surfaces.runner import SignalRunner
+
+    web, _, _ = app(tmp_path)
+    assert "signal loop is off in this UI" in get(web, "/activity").body
+    web.runner = SignalRunner([sys.executable, "-c", "print('<script>x</script>')"])
+    page = get(web, "/activity").body
+    assert "Start the loop" in page and "Signal loop off" in page
+    resp = post(web, "/signals/start", "")
+    assert dict(resp.headers)["Location"].startswith("/activity?msg=Signal%20loop%20started")
+    assert wait_for(lambda: web.runner.state().exit_code == 0)
+    page = get(web, "/activity").body
+    assert "&lt;script&gt;x&lt;/script&gt;" in page and "<script>x" not in page
+    assert "Signal loop stopped" in page
+
+
+def test_ui_starts_run_with_its_own_settings(monkeypatch, tmp_path):
+    captured = []
+    monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
+    journal = str(tmp_path / "j.db")
+    cli.main(["ui", "--journal", journal, "--model", "ollama:qwen3.5", "--every", "60"])
+    web = cli.build_ui(captured[0], journal)
+    command = web.runner.command
+    assert command[1:4] == ["-m", "opentrader", "run"]
+    assert command[command.index("--journal") + 1] == journal
+    assert command[command.index("--model") + 1] == "ollama:qwen3.5"
+    assert command[-2:] == ["--every", "60"]
+    cli.main(["ui", "--journal", journal, "--no-signals"])
+    assert cli.build_ui(captured[-1], journal).runner is None
+
+
+def test_one_signal_loop_per_journal(tmp_path, capsys):
+    journal = str(tmp_path / "j.db")
+    first = cli.run_lock(journal)
+    assert first not in (None, True)
+    assert cli.run_lock(journal) is None
+    assert cli.main(["run", "--journal", journal, "--once"]) == 2
+    assert "already handling signals" in capsys.readouterr().err
+    first.close()
+    second = cli.run_lock(journal)
+    assert second is not None
+    second.close()
+    assert cli.run_lock(":memory:") is True
