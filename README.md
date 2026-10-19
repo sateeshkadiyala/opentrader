@@ -373,6 +373,35 @@ results. It comes from the broker and the journal, not the model. `uv run opentr
 shows it now, and `--send` sends it. Set `approvals = false` under `[notify]` to get tickets
 without buttons.
 
+## Web UI
+
+`opentrader ui` opens the desk in your browser, laid out like a chat app: pages on the left,
+the open page in the middle, and a chat with the agent on the right. The pages show the
+account, positions with P&L, open orders, the inbox with Approve and Decline buttons, signals
+(and a form to queue one), the journal, the report and the risk limits. It reads the same
+journal as `opentrader run`, so run both side by side and approve tickets from the browser:
+
+```shell
+export OPENTRADER_JOURNAL=~/.opentrader/journal.db
+uv run opentrader ui --broker alpaca:paper --model ollama:qwen3.5   # opens 127.0.0.1:8700
+```
+
+The chat pane is `opentrader chat` in the browser, and takes the same `--model`,
+`--playbook` and `--token-budget`. When the agent proposes an order, the ticket appears in
+the chat with Approve and Decline, and the agent waits for your click. No answer in 10
+minutes counts as Decline. Standing rules apply as in the terminal. "New chat" starts over.
+
+Approve in the browser does what `opentrader inbox approve` does: it runs every risk check
+again on fresh prices, and refuses when the price moved more than 2% from the ticket. A
+ticket can't be placed twice, even if you approve it in the browser, the terminal and
+Telegram at once. The Halt button is the kill switch.
+
+The UI is for your own machine only. It listens on 127.0.0.1, and only the login link printed
+at start (a new key each run) opens it; it then keeps a cookie for that tab. It refuses
+requests for any other host name and form posts from other sites, and pages load no scripts but
+its own small one, which keeps the chat live.
+Use `--port` to change the port and `--no-browser` to just print the link.
+
 ## Other commands
 
 | Command | What it does |
@@ -387,6 +416,7 @@ without buttons.
 | `opentrader alerts` | TradingView alerts that can send signals; `add` and `revoke` change them |
 | `opentrader chats <ref>` | The chats a Telegram or Discord connector can read, with their ids |
 | `opentrader parse "<message>"` | How a chat message would be read as a trade call |
+| `opentrader ui` | The desk in your browser: account, inbox approvals, signals, journal, report and risk |
 | `opentrader brief` | The morning brief now: market, account, positions, inbox and recent results; `--send` sends it |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
