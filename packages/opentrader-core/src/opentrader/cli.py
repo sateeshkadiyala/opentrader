@@ -1002,6 +1002,21 @@ def summarize(event: JournalEvent) -> str:
         return f"{p['quantity']} at {p['price']}"
     if event.kind == "tool_run":
         return f"{p['name']} {'ok' if p['ok'] else 'failed: ' + str(p['error'])}"
+    if event.kind == "signal":
+        sig = p["signal"]
+        side = sig.get("side") or "idea"
+        return f"{side} {sig['instrument']['symbol']} from {sig.get('source', '?')}"
+    if event.kind == "signal_handled":
+        tickets = ", ".join(p.get("tickets") or [])
+        return f"{p['signal_id']}: " + (f"tickets {tickets}" if tickets else str(p["outcome"])[:80])
+    if event.kind == "queued":
+        return f"waiting in the inbox (from {p.get('origin', '?')})"
+    if event.kind == "inbox_added":
+        return f"in the inbox until {str(p.get('expires_at', ''))[:16].replace('T', ' ')} UTC"
+    if event.kind == "inbox_resolved":
+        return f"{p['status']} by {p['by']}" + (f": {p['note']}" if p.get("note") else "")
+    if event.kind in ("inbox_claimed", "halted", "resumed"):
+        return f"by {p.get('by', '?')}"
     if event.kind == "model_turn":
         calls = ", ".join(c["name"] for c in p["tool_calls"])
         return f"called {calls}" if calls else (p.get("text") or "")[:80]
@@ -1817,6 +1832,76 @@ def show_parse(text: str) -> int:
     return 0
 
 
+def ui_snapshot(args: argparse.Namespace) -> Any:
+    """The account, positions, quotes and open orders, read fresh for each page: `opentrader
+    run` may be trading in another process."""
+    from .surfaces.web import Snapshot
+
+    data, broker = open_connectors(args.data, args.data_dir, _path(args.paper_state), args.broker)
+    if broker is None:
+        return Snapshot(error=f"{args.broker} could not be opened; see the terminal")
+    try:
+        account, positions = broker.account(), broker.positions()
+        orders = [
+            o for o in broker.orders() if o.status.value in ("pending", "open", "partially_filled")
+        ]
+    except Exception as exc:
+        return Snapshot(error=f"{type(exc).__name__}: {exc}")
+    quotes = {}
+    for position in positions:
+        try:
+            if data is not None:
+                quotes[position.instrument.symbol] = data.quote(position.instrument)
+        except Exception:
+            pass  # the page shows the position without today's price
+    return Snapshot(account, positions, quotes, orders)
+
+
+def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
+    from .surfaces.web import WebApp, WebServer
+
+    if not journal_path or journal_path == ":memory:":
+        print(
+            "error: the UI reads the journal; set --journal or OPENTRADER_JOURNAL", file=sys.stderr
+        )
+        return 2
+    journal = Journal(journal_path, check_same_thread=False)
+    inbox = Inbox(journal)
+    risk = _path(args.risk)
+
+    def limits() -> dict[str, str]:
+        return RiskLimits.load(Path(risk) if risk else None).describe()
+
+    app = WebApp(
+        journal,
+        snapshot=lambda: ui_snapshot(args),
+        place=tap_placer(args, journal, inbox),
+        halt_path=halt_path(),
+        limits=limits,
+        describe=summarize,
+    )
+    try:
+        server = WebServer(app, args.port)
+    except OSError as exc:
+        print(f"error: can't listen on 127.0.0.1:{args.port}: {exc}", file=sys.stderr)
+        return 2
+    server.start()
+    print(f"opentrader UI at {server.login_url}")
+    print("the link carries this session's key; only this machine can open it · Ctrl-C stops")
+    if not args.no_browser:
+        import webbrowser
+
+        webbrowser.open(server.login_url)
+    try:
+        while True:
+            clock.sleep(3600)
+    except KeyboardInterrupt:
+        print("\nstopped")
+        return 0
+    finally:
+        server.stop()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="opentrader")
     parser.add_argument("--version", action="version", version=f"opentrader {__version__}")
@@ -2003,6 +2088,11 @@ def main(argv: list[str] | None = None) -> int:
     chats_cmd.add_argument("ref", help="such as telegram-user:me or discord:main")
     parse_cmd = sub.add_parser("parse", help="show how a chat message would be read as a call")
     parse_cmd.add_argument("text", help="the message, in quotes")
+    ui_cmd = sub.add_parser("ui", help="open the desk in your browser (this machine only)")
+    desk_flags(ui_cmd)
+    ui_cmd.add_argument("--journal", default=journal_default)
+    ui_cmd.add_argument("--port", type=_whole_number, default=8700, help="default 8700")
+    ui_cmd.add_argument("--no-browser", action="store_true", help="print the link only")
     brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
     desk_flags(brief_cmd)
     brief_cmd.add_argument("--journal", default=journal_default)
@@ -2090,8 +2180,10 @@ def main(argv: list[str] | None = None) -> int:
         return list_chats(args.ref)
     if args.command == "parse":
         return show_parse(args.text)
-    if args.command in ("signal", "alerts", "run", "jobs", "inbox", "brief"):
+    if args.command in ("signal", "alerts", "run", "jobs", "inbox", "brief", "ui"):
         path = _path(args.journal)
+        if args.command == "ui":
+            return serve_ui(args, path)
         if args.command == "brief":
             return show_brief(args, path)
         if args.command == "alerts":
