@@ -566,20 +566,24 @@ def disconnect(ref: str) -> int:
     if found is None:
         return 2
     parsed, connector = found
+    status = 0
     try:
         removed = forget_credentials(connector.descriptor, parsed.account)
     except KeychainUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
-    if removed:
-        print(f"Removed {len(removed)} saved values for {parsed} from the OS keychain.")
+        status = 1
     else:
-        print(f"Nothing was saved for {parsed} in the OS keychain.")
-    forget = getattr(connector, "forget", None)  # state a connector keeps outside the keychain
+        if removed:
+            print(f"Removed {len(removed)} saved values for {parsed} from the OS keychain.")
+        else:
+            print(f"Nothing was saved for {parsed} in the OS keychain.")
+    # state a connector keeps outside the keychain, such as a login file: removed even when
+    # the keys came from the environment and there is no keychain
+    forget = getattr(connector, "forget", None)
     if forget is not None:
         for line in forget(parsed.account or "default"):
             print(line)
-    return 0
+    return status
 
 
 def _ports(connector: Any) -> str:

@@ -97,8 +97,12 @@ class Automation:
             except Exception as exc:  # a chat app being down must not stop the run
                 failures.append(RunOutcome(f"source:{source.ref}", (), "", _error(exc)))
                 continue
+            # some chats failed while others were read: keep what was read, report the rest
+            errors = getattr(feed, "last_errors", None)
+            if errors:
+                failures.append(RunOutcome(f"source:{source.ref}", (), "", "; ".join(errors)))
             for message in messages:
-                if not source.accepts(message.chat_id, message.author):
+                if not source.accepts(message.chat_id, message.author_handle):
                     continue
                 call = parse_call(message.text)
                 if call is None:

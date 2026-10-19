@@ -1,7 +1,9 @@
 import json
+import os
 import stat
+import sys
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
@@ -12,10 +14,12 @@ from opentrader_telegram import (
     session_path,
 )
 
+from opentrader import cli
 from opentrader.connectors import ConnectorRegistry, check_ports
 from opentrader.core import Action, Notification, Notifier, ReplyChannel
 
 TOKEN = "123:SECRET-token"
+OPENED = datetime.fromtimestamp(1_760_886_000, UTC)  # when the test feeds open
 
 
 def update(uid, chat_id=-100, text="BUY NVDA @ 215", kind="message", **extra):
@@ -48,8 +52,8 @@ class FakeBotApi:
         return httpx.Response(404, json={"ok": False, "description": "Not Found"})
 
 
-def bot(api):
-    connector = TelegramBotConnector(transport=httpx.MockTransport(api))
+def bot(api, opened=OPENED):
+    connector = TelegramBotConnector(transport=httpx.MockTransport(api), clock=lambda: opened)
     return connector, connector.open({"bot_token": TOKEN}, "paper", account="main")
 
 
@@ -63,15 +67,41 @@ def test_bot_feed_reads_messages_and_channel_posts_once():
         update(3, forward_origin={"type": "user", "sender_user": {"username": "guru"}}),
     ]
     api.updates[1]["channel_post"].pop("from")
+    api.updates[1]["channel_post"]["sender_chat"] = {"id": -100, "title": "Calls"}
     first = feed.poll()
     assert [(m.chat_id, m.message_id, m.text, m.author) for m in first] == [
         ("-100", "10", "BUY NVDA @ 215", "@caller"),
         ("-100", "20", "SELL TSLA", "Desk"),
         ("-100", "30", "BUY NVDA @ 215", "@guru"),  # a forward keeps its original author
     ]
+    # but only who posted it here passes an authors filter: the forwarder, and the channel
+    assert [m.author_handle for m in first] == ["caller", "-100", "caller"]
     assert first[0].source == "telegram:main" and first[0].chat_title == "Calls"
     assert first[0].ts == datetime.fromtimestamp(1_760_886_000, UTC)
     assert feed.poll() == [] and api.offsets[-1] == 4  # confirmed, not read again
+
+
+def test_bot_handles_are_usernames_or_ids_never_display_names():
+    api = FakeBotApi()
+    _, feed = bot(api)
+    api.updates = [
+        update(1, **{"from": {"id": 7, "first_name": "BigCaller"}}),
+        update(2, **{"from": {"id": 8, "username": "BigCaller"}}),
+        update(3, forward_origin={"type": "hidden_user", "sender_user_name": "bigcaller"}),
+    ]
+    assert [(m.author, m.author_handle) for m in feed.poll()] == [
+        ("BigCaller", "7"),
+        ("@BigCaller", "bigcaller"),
+        ("@caller", "caller"),  # a hidden forward: whoever forwarded it
+    ]
+
+
+def test_bot_feed_skips_the_backlog_from_before_it_opened():
+    api = FakeBotApi()
+    _, feed = bot(api, opened=datetime.fromtimestamp(1_760_886_000 + 3600, UTC))
+    api.updates = [update(1), update(2, date=1_760_886_000 + 3590)]  # an hour old, and new
+    assert [m.message_id for m in feed.poll()] == ["20"]
+    assert api.offsets[-1] == 0 and feed.poll() == [] and api.offsets[-1] == 3
 
 
 def test_bot_chats_and_validate():
@@ -115,6 +145,7 @@ class FakeClient:
     def __init__(self, authorized=True):
         self.authorized = authorized
         self.history = {}
+        self.broken = set()
         self.started = None
         self.connected = False
 
@@ -137,9 +168,11 @@ class FakeClient:
     def get_entity(self, ref):
         return SimpleNamespace(id=ref, title="Paid Calls" if ref == -1001 else None)
 
-    def get_messages(self, entity, limit, min_id=0):
+    def get_messages(self, entity, limit, min_id=0, reverse=False):
+        if entity.id in self.broken:
+            raise ConnectionError(f"can't read {entity.id}")
         found = [m for m in self.history.get(entity.id, []) if m.id > min_id]
-        return sorted(found, key=lambda m: -m.id)[:limit]
+        return sorted(found, key=lambda m: m.id if reverse else -m.id)[:limit]
 
     def get_dialogs(self, limit):
         return [
@@ -148,10 +181,14 @@ class FakeClient:
         ]
 
 
-def message(mid, text, username="caller"):
-    sender = SimpleNamespace(username=username)
+def message(mid, text, username="caller", sender_id=7, **sender):
+    sender = SimpleNamespace(username=username, id=sender_id, **sender)
     return SimpleNamespace(
-        id=mid, message=text, date=datetime(2026, 10, 19, 15, mid), sender=sender
+        id=mid,
+        message=text,
+        date=datetime(2026, 10, 19, 15, mid % 60),
+        sender=sender,
+        sender_id=sender_id,
     )
 
 
@@ -186,9 +223,49 @@ def test_user_feed_reads_only_new_messages(home):
         "3",
         "@guru",
     )
-    assert new.chat_title == "Paid Calls" and new.ts.tzinfo is UTC
+    assert new.chat_title == "Paid Calls" and new.ts.tzinfo is UTC and new.author_handle == "guru"
     assert feed.poll() == []
     assert feed.chats() == [("-1001", "Paid Calls")]  # groups and channels, not people
+
+
+def test_user_feed_reads_a_burst_oldest_first_without_skipping(home):
+    client = FakeClient()
+    feed = user_connector(client).open(CREDS, "paper", account="me", chats=["-1001"])
+    feed.poll()
+    client.history[-1001] = [message(i, f"BUY NVDA @ {200 + i}") for i in range(1, 121)]
+    ids = [m.message_id for m in feed.poll() + feed.poll() + feed.poll()]
+    assert ids == [str(i) for i in range(1, 121)] and feed.poll() == []
+
+
+def test_user_feed_handles_are_usernames_or_ids(home):
+    client = FakeClient()
+    feed = user_connector(client).open(CREDS, "paper", account="me", chats=["-1001"])
+    feed.poll()
+    client.history[-1001] = [
+        message(1, "BUY NVDA", username=None, sender_id=42, first_name="BigCaller"),
+        message(2, "BUY NVDA", username="BigCaller"),
+    ]
+    assert [(m.author, m.author_handle) for m in feed.poll()] == [
+        ("BigCaller", "42"),
+        ("@BigCaller", "bigcaller"),
+    ]
+
+
+def test_one_unreadable_chat_does_not_hold_up_the_others(home):
+    client = FakeClient()
+    feed = user_connector(client).open(CREDS, "paper", account="me", chats=["-1001", "-1002"])
+    feed.poll()
+    client.history[-1001] = [message(1, "BUY NVDA @ 215")]
+    client.broken.add(-1002)
+    [got] = feed.poll()
+    assert got.message_id == "1" and feed.last_errors == [
+        "chat -1002: ConnectionError: can't read -1002"
+    ]
+    with pytest.raises(TelegramError, match="chat -1002"):  # nothing read at all: an error
+        feed.poll()
+    client.broken.clear()
+    client.history[-1002] = [message(5, "BUY AMD @ 150")]
+    assert [m.message_id for m in feed.poll()] == ["5"] and feed.last_errors == []
 
 
 def test_user_login_happens_at_connect_and_stays_private(home):
@@ -207,6 +284,51 @@ def test_user_login_happens_at_connect_and_stays_private(home):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert connector.forget("me") == [f"Deleted the Telegram login at {path}."]
     assert not path.exists() and connector.forget("me") == []
+
+
+def test_session_file_is_private_from_the_start(home, monkeypatch):
+    seen = {}
+
+    class Client:
+        def __init__(self, path, api_id, api_hash):
+            seen["mode"] = stat.S_IMODE(os.stat(path).st_mode)
+
+    telethon = ModuleType("telethon")
+    telethon.sync = ModuleType("telethon.sync")
+    telethon.sync.TelegramClient = Client
+    monkeypatch.setitem(sys.modules, "telethon", telethon)
+    monkeypatch.setitem(sys.modules, "telethon.sync", telethon.sync)
+    old = os.umask(0o022)
+    try:
+        TelegramUserConnector()._client_factory(CREDS, "me")
+    finally:
+        os.umask(old)
+    assert seen["mode"] == 0o600
+
+
+def test_a_failed_login_still_locks_the_session_file(home):
+    client = FakeClient(authorized=False)
+    path = session_path("me")
+    path.parent.mkdir(parents=True)
+    path.write_text("half a login")
+    path.chmod(0o644)
+
+    def interrupted(**kwargs):
+        raise KeyboardInterrupt  # not an Exception: Ctrl-C at the code prompt
+
+    client.start = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        user_connector(client).validate(CREDS, "paper", account="me")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_disconnect_deletes_the_login_without_a_keychain(home, monkeypatch, capsys):
+    monkeypatch.setattr("opentrader.connectors.credentials._keyring", lambda: None)
+    path = session_path("me")
+    path.parent.mkdir(parents=True)
+    path.write_text("session")
+    assert cli.main(["disconnect", "telegram-user:me"]) == 1  # the keychain error still shows
+    assert not path.exists() and "Deleted the Telegram login" in capsys.readouterr().out
 
 
 def test_bot_updates_shape_is_json_safe():
@@ -253,7 +375,7 @@ def tap(uid, data="approve:t-1", sender=555, chat=555, text="Ticket t-1\n\nBUY 4
 
 
 def notifier(api):
-    connector = TelegramBotConnector(transport=httpx.MockTransport(api))
+    connector = TelegramBotConnector(transport=httpx.MockTransport(api), clock=lambda: OPENED)
     return connector.open({"bot_token": TOKEN}, "paper", account="main", notify_chat="555")
 
 

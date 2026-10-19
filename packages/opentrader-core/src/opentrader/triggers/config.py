@@ -13,7 +13,7 @@ token_budget = 200000       # per signal or job, so one runaway run can't spend 
 [[sources]]                 # chat groups to read trade calls from
 ref = "telegram:main"       # a connector added with `opentrader connect`
 chats = ["-1001234567890"]  # only these chats or channels are read
-authors = ["@caller"]       # optional: only these people's messages
+authors = ["@caller"]       # optional: only these usernames or numeric user ids
 
 [notify]                    # tickets and the morning brief, sent to you on Telegram
 ref = "telegram:main"       # a Telegram bot connector
@@ -80,15 +80,16 @@ class Job:
 class Source:
     ref: str
     chats: frozenset[str]
-    authors: frozenset[str] = frozenset()  # empty reads everyone in the chats
+    authors: frozenset[str] = frozenset()  # usernames or user ids; empty reads everyone
 
-    def accepts(self, chat_id: str, author: str | None) -> bool:
+    def accepts(self, chat_id: str, author_handle: str | None) -> bool:
+        """`author_handle` is the poster's username or id as the app gives it, never a
+        display name: anyone can call themselves "BigCaller"."""
         if chat_id not in self.chats:
             return False
         if not self.authors:
             return True
-        name = (author or "").lower()
-        return name in self.authors or name.lstrip("@") in self.authors
+        return (author_handle or "").lower().lstrip("@") in self.authors
 
 
 @dataclass(frozen=True)

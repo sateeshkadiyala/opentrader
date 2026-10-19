@@ -23,7 +23,7 @@ import getpass
 import json
 import os
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +34,10 @@ from opentrader.core import ChatMessage, Notification, Port, Reply, SendResult
 
 API = "https://api.telegram.org"
 TIMEOUT = 15.0
-HISTORY_LIMIT = 50  # newest messages read per chat per poll
+HISTORY_LIMIT = 50  # messages read per chat per poll, oldest first
 BUFFER_LIMIT = 500  # messages kept for a feed nobody reads, when the bot only notifies
 UPDATES = ["message", "channel_post", "callback_query"]
+START_GRACE = timedelta(seconds=60)  # messages sent this long before the feed opened
 
 
 class TelegramError(Exception):
@@ -56,8 +57,12 @@ class TelegramBotFeed:
         source: str,
         transport: httpx.BaseTransport | None = None,
         notify_chat: str | None = None,
+        started: datetime | None = None,
     ) -> None:
         self._token = token
+        # Telegram keeps up to a day of updates for a bot; messages from before the feed
+        # opened are old calls, not new ones, so poll() leaves them out.
+        self._since = (started or datetime.now(UTC)) - START_GRACE
         self.source = source
         self.notify_chat = notify_chat
         self._http = httpx.Client(base_url=API, timeout=TIMEOUT, transport=transport)
@@ -71,7 +76,7 @@ class TelegramBotFeed:
     def poll(self) -> list[ChatMessage]:
         self._fetch()
         messages, self._messages = self._messages, []
-        return messages
+        return [m for m in messages if m.ts >= self._since]
 
     def replies(self) -> list[Reply]:
         self._fetch()
@@ -194,6 +199,7 @@ class TelegramBotFeed:
             datetime.fromtimestamp(int(msg["date"]), UTC),
             _bot_author(msg),
             _chat_title(chat),
+            _bot_handle(msg),
         )
 
     def _call(self, method: str, params: dict[str, Any], post: bool = False) -> Any:
@@ -222,8 +228,8 @@ def _chat_title(chat: Mapping[str, Any]) -> str:
 
 
 def _bot_author(msg: Mapping[str, Any]) -> str | None:
-    """Who wrote it. For a message forwarded to the bot, the original author, so an
-    `authors` list can still pick out the group's caller."""
+    """Who wrote it, for display. For a forward, the original author; an `authors` list
+    goes by `_bot_handle`, the account that posted it here."""
     origin = msg.get("forward_origin") or {}
     user = origin.get("sender_user") or msg.get("from") or {}
     if user.get("username"):
@@ -238,6 +244,20 @@ def _bot_author(msg: Mapping[str, Any]) -> str | None:
         if name:
             return str(name)
     return None
+
+
+def _bot_handle(msg: Mapping[str, Any]) -> str | None:
+    """The account that posted the message in this chat: for a forward, whoever forwarded
+    it, not the original author, which anyone can forward."""
+    # sender_chat: a channel post, or a message sent as a channel or an anonymous admin
+    poster = msg.get("sender_chat") or msg.get("from") or {}
+    return _handle(poster.get("username"), poster.get("id"))
+
+
+def _handle(username: Any, user_id: Any) -> str | None:
+    if username:
+        return str(username).lower().lstrip("@")
+    return str(user_id) if user_id is not None else None
 
 
 class TelegramBotConnector:
@@ -257,8 +277,13 @@ class TelegramBotConnector:
         docs_url="https://core.telegram.org/bots/tutorial",
     )
 
-    def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        transport: httpx.BaseTransport | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
         self._transport = transport  # tests inject a fake Telegram here
+        self._clock = clock
 
     def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> TelegramBotFeed:
         account = context.get("account") or "default"
@@ -268,6 +293,7 @@ class TelegramBotConnector:
             f"telegram:{account}",
             self._transport,
             str(notify_chat) if notify_chat else None,
+            self._clock(),
         )
 
     def validate(
@@ -292,6 +318,10 @@ def _client(credentials: Mapping[str, str], account: str) -> Any:
 
     path = session_path(account)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Telethon would create the file with the umask (often world-readable) and keep it so
+    # if the login fails; create it private first.
+    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    path.chmod(0o600)
     client = TelegramClient(str(path), int(credentials["api_id"]), credentials["api_hash"])
     return client
 
@@ -314,32 +344,52 @@ class TelegramUserFeed:
         self._entities: dict[str, Any] = {}
         self._titles: dict[str, str] = {}
         self._last: dict[str, int] = {}
+        self.last_errors: list[str] = []  # chats the last poll could not read
 
     def poll(self) -> list[ChatMessage]:
+        """New messages from every chat that could be read. When some chats fail, the others'
+        messages are still returned and `last_errors` names the failures; when nothing
+        could be read, it raises."""
         out: list[ChatMessage] = []
+        errors: list[str] = []
+        self.last_errors = []
         for chat in self._wanted:
-            entity = self._entity(chat)
-            last = self._last.get(chat)
-            if last is None:
-                newest = self._client.get_messages(entity, limit=1)
-                self._last[chat] = newest[0].id if newest else 0
-                continue
-            batch = self._client.get_messages(entity, min_id=last, limit=HISTORY_LIMIT)
-            for msg in sorted(batch, key=lambda m: m.id):
-                self._last[chat] = max(self._last[chat], msg.id)
-                text = getattr(msg, "message", None) or ""
-                if text:
-                    out.append(
-                        ChatMessage(
-                            self.source,
-                            chat,
-                            str(msg.id),
-                            text,
-                            _aware(msg.date),
-                            _user_author(msg),
-                            self._titles.get(chat),
-                        )
+            try:
+                out += self._poll_chat(chat)
+            except Exception as exc:  # one bad chat must not hold up the others
+                errors.append(f"chat {chat}: {type(exc).__name__}: {exc}")
+        if errors and not out:
+            raise TelegramError("; ".join(errors))
+        self.last_errors = errors
+        return out
+
+    def _poll_chat(self, chat: str) -> list[ChatMessage]:
+        entity = self._entity(chat)
+        last = self._last.get(chat)
+        if last is None:
+            newest = self._client.get_messages(entity, limit=1)
+            self._last[chat] = newest[0].id if newest else 0
+            return []
+        # oldest first, so a burst of more than HISTORY_LIMIT is read over the next polls
+        batch = self._client.get_messages(entity, min_id=last, limit=HISTORY_LIMIT, reverse=True)
+        out = []
+        for msg in sorted(batch, key=lambda m: m.id):
+            last = max(last, msg.id)
+            text = getattr(msg, "message", None) or ""
+            if text:
+                out.append(
+                    ChatMessage(
+                        self.source,
+                        chat,
+                        str(msg.id),
+                        text,
+                        _aware(msg.date),
+                        _user_author(msg),
+                        self._titles.get(chat),
+                        _user_handle(msg),
                     )
+                )
+        self._last[chat] = last  # only once the whole batch is read
         return out
 
     def chats(self) -> list[tuple[str, str]]:
@@ -372,6 +422,17 @@ def _user_author(msg: Any) -> str | None:
             if getattr(sender, attr, None):
                 return str(getattr(sender, attr))
     return getattr(msg, "post_author", None)
+
+
+def _user_handle(msg: Any) -> str | None:
+    """The account that posted it (for a forward, the forwarder), never a display name or
+    a channel post's signature."""
+    sender = getattr(msg, "sender", None)
+    username = getattr(sender, "username", None) if sender is not None else None
+    sender_id = getattr(msg, "sender_id", None)
+    if sender_id is None and sender is not None:
+        sender_id = getattr(sender, "id", None)
+    return _handle(username, sender_id)
 
 
 class TelegramUserConnector:
@@ -443,9 +504,10 @@ class TelegramUserConnector:
             )
             me = client.get_me()
             client.disconnect()
-            _lock_down(account)
         except Exception as exc:
             return ValidationResult(ok=False, error=f"{type(exc).__name__}: {exc}")
+        finally:
+            _lock_down(account)  # a failed or interrupted login leaves a file too
         name = f"@{me.username}" if getattr(me, "username", None) else str(me.first_name)
         return ValidationResult(ok=True, identity=f"Telegram account {name}")
 
