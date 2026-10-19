@@ -1382,6 +1382,19 @@ def progress(kind: str, data: Any) -> None:
 
 
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
+    if args.webhook is not None and args.once:
+        print(
+            "error: --webhook listens while `opentrader run` keeps going; drop --once",
+            file=sys.stderr,
+        )
+        return 2
+    if args.webhook is not None and journal_path in (None, "", ":memory:"):
+        print(
+            "error: --webhook needs the journal in a file, where `opentrader alerts add` "
+            "keeps the alerts; set --journal or OPENTRADER_JOURNAL to a file",
+            file=sys.stderr,
+        )
+        return 2
     journal = _need_journal(journal_path)
     if journal is None:
         return 2
@@ -1631,12 +1644,18 @@ def revoke_alert(journal_path: str | None, name: str) -> int:
 
 def _listen_address(value: str) -> tuple[str, int]:
     host, _, port = value.rpartition(":")
+    if ":" in host or "[" in host or "]" in host:
+        raise argparse.ArgumentTypeError(
+            "only IPv4 hosts such as 127.0.0.1 or 0.0.0.0 work, not IPv6"
+        )
     try:
         number = int(port)
     except ValueError:
         raise argparse.ArgumentTypeError("use PORT or HOST:PORT, such as 8765") from None
-    if not 0 <= number < 65536:  # 0 picks any free port
-        raise argparse.ArgumentTypeError("the port must be between 1 and 65535")
+    if not 0 <= number < 65536:
+        raise argparse.ArgumentTypeError(
+            "the port must be between 0 and 65535 (0 picks any free port)"
+        )
     return host or "127.0.0.1", number
 
 
