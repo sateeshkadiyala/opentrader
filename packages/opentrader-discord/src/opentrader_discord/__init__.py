@@ -49,35 +49,55 @@ class DiscordFeed:
         )
         self._last: dict[str, str] = {}
         self._titles: dict[str, str] = {}
+        self.last_errors: list[str] = []  # channels the last poll could not read
 
     def poll(self) -> list[ChatMessage]:
+        """New messages from every channel that could be read. When some channels fail, the
+        others' messages are still returned and `last_errors` names the failures; when
+        nothing could be read, it raises."""
         out: list[ChatMessage] = []
+        errors: list[str] = []
+        self.last_errors = []
         for channel in self._channels:
-            if channel not in self._last:
-                info = self._get(f"/channels/{channel}")
-                self._titles[channel] = "#" + str(info.get("name") or channel)
-                newest = self._get(f"/channels/{channel}/messages", {"limit": 1})
-                self._last[channel] = newest[0]["id"] if newest else "0"
-                continue
-            batch = self._get(
-                f"/channels/{channel}/messages",
-                {"after": self._last[channel], "limit": HISTORY_LIMIT},
-            )
-            for msg in sorted(batch, key=lambda m: int(m["id"])):  # Discord sends newest first
-                self._last[channel] = msg["id"]
-                text = _text(msg)
-                if text:
-                    out.append(
-                        ChatMessage(
-                            self.source,
-                            channel,
-                            str(msg["id"]),
-                            text,
-                            datetime.fromisoformat(msg["timestamp"]),
-                            _author(msg),
-                            self._titles.get(channel),
-                        )
+            try:
+                out += self._poll_channel(channel)
+            except Exception as exc:  # one bad channel must not hold up the others
+                errors.append(f"channel {channel}: {exc}")
+        if errors and not out:
+            raise DiscordError("; ".join(errors))
+        self.last_errors = errors
+        return out
+
+    def _poll_channel(self, channel: str) -> list[ChatMessage]:
+        if channel not in self._last:
+            info = self._get(f"/channels/{channel}")
+            self._titles[channel] = "#" + str(info.get("name") or channel)
+            newest = self._get(f"/channels/{channel}/messages", {"limit": 1})
+            self._last[channel] = newest[0]["id"] if newest else "0"
+            return []
+        batch = self._get(
+            f"/channels/{channel}/messages",
+            {"after": self._last[channel], "limit": HISTORY_LIMIT},
+        )
+        out = []
+        last = self._last[channel]
+        for msg in sorted(batch, key=lambda m: int(m["id"])):  # Discord sends newest first
+            last = msg["id"]
+            text = _text(msg)
+            if text:
+                out.append(
+                    ChatMessage(
+                        self.source,
+                        channel,
+                        str(msg["id"]),
+                        text,
+                        datetime.fromisoformat(msg["timestamp"]),
+                        _author(msg),
+                        self._titles.get(channel),
+                        _handle(msg),
                     )
+                )
+        self._last[channel] = last  # only once the whole batch is read
         return out
 
     def chats(self) -> list[tuple[str, str]]:
@@ -135,6 +155,17 @@ def _author(msg: Mapping[str, Any]) -> str | None:
     user = msg.get("author") or {}
     name = user.get("username")
     return f"@{name}" if name else None
+
+
+def _handle(msg: Mapping[str, Any]) -> str | None:
+    """The poster's username, or their id: Discord usernames are unique, but a bot's name
+    (one with a discriminator) is not, and a webhook can post under any name."""
+    user = msg.get("author") or {}
+    if msg.get("webhook_id") or not user:
+        return None
+    if user.get("username") and str(user.get("discriminator") or "0") == "0":
+        return str(user["username"]).lower()
+    return str(user["id"]) if user.get("id") else None
 
 
 class DiscordConnector:

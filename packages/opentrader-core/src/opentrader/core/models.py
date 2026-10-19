@@ -206,6 +206,9 @@ class ChatMessage:
     ts: datetime
     author: str | None = None  # a username or display name, as the app gives it
     chat_title: str | None = None
+    # Who posted it, as the app vouches for it: their username, lower case and without @, or
+    # their numeric id when they have none. Never a display name, which anyone can copy.
+    author_handle: str | None = None
 
 
 @dataclass(frozen=True)
