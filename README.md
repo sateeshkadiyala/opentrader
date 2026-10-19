@@ -388,8 +388,18 @@ uv run opentrader ui --broker alpaca:paper --model ollama:qwen3.5   # opens 127.
 
 The chat pane is `opentrader chat` in the browser, and takes the same `--model`,
 `--playbook` and `--token-budget`. When the agent proposes an order, the ticket appears in
-the chat with Approve and Decline, and the agent waits for your click. No answer in 10
-minutes counts as Decline. Standing rules apply as in the terminal. "New chat" starts over.
+the chat as a card (price, cost, stop, target, dollars at risk) with Approve and Decline, and
+the agent waits for your click. No answer in 10 minutes counts as Decline, and Stop ends the
+agent's turn. Standing rules apply as in the terminal. Chats are saved in
+`~/.opentrader/chats` (readable by you only) and listed in the sidebar, so you can pick one
+up again after a restart; the model and playbook can be changed from the chat's header.
+
+The desk shows equity with its curve, today's P&L, the open risk at your stops (and any
+position without one) and buying power. Type a symbol in the sidebar, or click one, to see
+its chart with your average cost and stops, your position and orders, and its history in the
+journal. Cancel on an open order and Close on a position go through the same risk checks as
+everything else; Close asks first, and cancels the position's own stop and target before
+selling so they can't sell the same shares again.
 
 Approve in the browser does what `opentrader inbox approve` does: it runs every risk check
 again on fresh prices, and refuses when the price moved more than 2% from the ticket. A

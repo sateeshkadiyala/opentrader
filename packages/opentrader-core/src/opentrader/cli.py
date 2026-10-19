@@ -38,7 +38,7 @@ from .connectors import (
 )
 from .connectors.credentials import env_names
 from .connectors.tools import broker_tools, market_data_tools
-from .core.models import Instrument, Side
+from .core.models import Instrument, OrderIntent, Side, Timeframe
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
     GATE_APPROVED,
@@ -1863,8 +1863,8 @@ def ui_snapshot(args: argparse.Namespace) -> Any:
 
 def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     """The web UI's pages and chat, without the server."""
-    from .surfaces.chat import WebChat
-    from .surfaces.web import WebApp
+    from .surfaces.chat import ChatStore, WebChat
+    from .surfaces.web import SymbolData, WebApp
 
     journal = Journal(journal_path, check_same_thread=False)
     inbox = Inbox(journal)
@@ -1876,8 +1876,8 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     def start_chat(chat: WebChat) -> Desk:
         # its own connection: the chat runs in its own thread while pages read the journal
         return build_desk(
-            model=args.model,
-            playbook_name=args.playbook,
+            model=chat.model or args.model,
+            playbook_name=chat.playbook,
             data_ref=args.data,
             data_dir=args.data_dir,
             paper_state=_path(args.paper_state),
@@ -1893,6 +1893,100 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             on_auto_approve=chat.on_auto_approve,
         )
 
+    def trade_gate() -> OrderGate:
+        """A gate for the user's own clicks: the click is the approval, rules don't apply."""
+        desk = build_desk(
+            model=None,
+            playbook_name=None,
+            data_ref=args.data,
+            data_dir=args.data_dir,
+            paper_state=_path(args.paper_state),
+            risk_config=risk,
+            journal=journal,
+            keeps_journal=True,
+            broker_ref=args.broker,
+            token_budget=0,
+            source="web",
+            ask=lambda ticket: True,
+        )
+        if desk.gate is None:
+            raise SetupError(f"{args.broker} or its market data could not be opened")
+        desk.gate.standing = None
+        desk.gate.approved_by = "web:local"
+        return desk.gate
+
+    def cancel(order_id: str) -> str:
+        try:
+            order = trade_gate().cancel(order_id)
+        except Exception as exc:
+            return f"Not cancelled: {type(exc).__name__}: {exc}"
+        return f"Order {order.order_id} is {order.status.value}."
+
+    def close(symbol: str) -> str:
+        try:
+            gate = trade_gate()
+            position = next(
+                (p for p in gate.broker.positions() if p.instrument.symbol == symbol), None
+            )
+            if position is None or not position.quantity:
+                return f"You don't hold {symbol}."
+            # the position's own exits (its stop and target) would sell the same shares again;
+            # orders to buy more are a separate decision and stay
+            exit_side = Side.SELL if position.quantity > 0 else Side.BUY
+            cancelled = []
+            for order in gate.broker.orders():
+                still_open = order.status.value in ("pending", "open", "partially_filled")
+                mine = order.intent.instrument.symbol == symbol and order.intent.side == exit_side
+                if still_open and mine:
+                    cancelled.append(gate.cancel(order.order_id).order_id)
+            intent = OrderIntent(
+                position.account_ref,
+                position.instrument,
+                exit_side,
+                abs(position.quantity),
+                rationale="closed from the web UI",
+                source="user",
+            )
+            result = gate.propose(intent)
+        except Exception as exc:
+            return f"Not closed: {type(exc).__name__}: {exc}"
+        note = (
+            f" Cancelled its {len(cancelled)} exit order{'s' * (len(cancelled) != 1)} first."
+            if cancelled
+            else ""
+        )
+        if result.outcome == "submitted" and result.order is not None:
+            order = result.order
+            return f"Closing {symbol}: order {order.order_id} is {order.status.value}.{note}"
+        bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
+        return f"Not closed: {result.message}.{bare}"
+
+    def symbol_data(symbol: str) -> SymbolData:
+        data, _ = open_connectors(args.data, args.data_dir, _path(args.paper_state), args.broker)
+        if data is None:
+            return SymbolData(error="no market data connector")
+        instrument = Instrument(symbol)
+        quote = None
+        bars: list[Any] = []
+        errors = []
+        try:
+            quote = data.quote(instrument)
+        except Exception as exc:
+            errors.append(f"no quote ({type(exc).__name__})")
+        try:
+            end = datetime.now(UTC)
+            bars = data.bars(instrument, Timeframe.D1, end - timedelta(days=200), end)
+        except Exception as exc:
+            errors.append(f"no price history ({type(exc).__name__})")
+        return SymbolData(quote, bars, "; ".join(errors) or None)
+
+    store = ChatStore(home() / "chats")
+    models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
+    for summary in store.list():
+        saved = store.load(summary.chat_id) or {}
+        if saved.get("model"):
+            models.append(saved["model"])
+    lib = load_library(home())
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args),
@@ -1900,7 +1994,18 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         halt_path=halt_path(),
         limits=limits,
         describe=summarize,
-        chat=WebChat(start_chat, lambda ticket: textwrap.dedent(format_ticket(ticket))),
+        chat=WebChat(
+            start_chat,
+            lambda ticket: textwrap.dedent(format_ticket(ticket)),
+            store=store,
+            model=args.model,
+            playbook=args.playbook,
+        ),
+        symbol_data=symbol_data,
+        cancel=cancel,
+        close=close,
+        models=list(dict.fromkeys(models)),
+        playbooks=sorted(lib.playbooks),
     )
 
 
