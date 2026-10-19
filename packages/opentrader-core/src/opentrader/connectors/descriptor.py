@@ -63,8 +63,11 @@ class Connector(Protocol):
 
     descriptor: ConnectorDescriptor
 
-    def validate(self, credentials: Mapping[str, str], mode: Mode) -> ValidationResult:
-        """Make one real read call to confirm the credentials work."""
+    def validate(
+        self, credentials: Mapping[str, str], mode: Mode, **context: Any
+    ) -> ValidationResult:
+        """Make one real read call to confirm the credentials work. `context` carries the
+        account label (`account`) for connectors that keep state per account."""
         ...
 
     def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> Any:

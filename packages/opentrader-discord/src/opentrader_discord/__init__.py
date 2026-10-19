@@ -1,0 +1,176 @@
+"""Discord for opentrader: trade calls from server channels, as signals.
+
+Reads through a bot you create in the Discord developer portal and invite to the server, over
+the REST API: each poll asks every listed channel for messages after the last one seen. The
+first poll of a channel only notes where it is, so old calls are not replayed. The bot needs
+the Message Content intent turned on in the portal, and permission to view the channels and
+read their history. It never sends anything.
+
+Only bots: reading Discord with your own account's token breaks Discord's terms and can get
+the account banned, so this connector does not offer it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any
+
+import httpx
+
+from opentrader.connectors import AuthField, ConnectorDescriptor, Mode, ValidationResult
+from opentrader.core import ChatMessage, Port
+
+API = "https://discord.com/api/v10"
+TIMEOUT = 15.0
+HISTORY_LIMIT = 50
+TEXT_CHANNELS = {0, 5}  # text and announcement channels
+
+
+class DiscordError(Exception):
+    pass
+
+
+class DiscordFeed:
+    def __init__(
+        self,
+        token: str,
+        source: str,
+        channels: list[str],
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.source = source
+        self._channels = channels
+        self._http = httpx.Client(
+            base_url=API,
+            timeout=TIMEOUT,
+            transport=transport,
+            headers={"Authorization": f"Bot {token}", "User-Agent": "opentrader"},
+        )
+        self._last: dict[str, str] = {}
+        self._titles: dict[str, str] = {}
+
+    def poll(self) -> list[ChatMessage]:
+        out: list[ChatMessage] = []
+        for channel in self._channels:
+            if channel not in self._last:
+                info = self._get(f"/channels/{channel}")
+                self._titles[channel] = "#" + str(info.get("name") or channel)
+                newest = self._get(f"/channels/{channel}/messages", {"limit": 1})
+                self._last[channel] = newest[0]["id"] if newest else "0"
+                continue
+            batch = self._get(
+                f"/channels/{channel}/messages",
+                {"after": self._last[channel], "limit": HISTORY_LIMIT},
+            )
+            for msg in sorted(batch, key=lambda m: int(m["id"])):  # Discord sends newest first
+                self._last[channel] = msg["id"]
+                text = _text(msg)
+                if text:
+                    out.append(
+                        ChatMessage(
+                            self.source,
+                            channel,
+                            str(msg["id"]),
+                            text,
+                            datetime.fromisoformat(msg["timestamp"]),
+                            _author(msg),
+                            self._titles.get(channel),
+                        )
+                    )
+        return out
+
+    def chats(self) -> list[tuple[str, str]]:
+        """Text channels in the servers the bot is in, to find the ids for the config."""
+        found = []
+        for guild in self._get("/users/@me/guilds"):
+            for ch in self._get(f"/guilds/{guild['id']}/channels"):
+                if ch.get("type") in TEXT_CHANNELS:
+                    found.append((str(ch["id"]), f"{guild.get('name', '?')} #{ch.get('name')}"))
+        return found
+
+    def identity(self) -> str:
+        me = self._get("/users/@me")
+        return f"Discord bot {me.get('username', '?')}"
+
+    def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        try:
+            resp = self._http.get(path, params=params)
+        except httpx.HTTPError as exc:
+            raise DiscordError(f"can't reach Discord ({type(exc).__name__})") from None
+        if resp.status_code == 429:
+            wait = resp.json().get("retry_after", "?") if _is_json(resp) else "?"
+            raise DiscordError(f"Discord is rate limiting; retry after {wait}s")
+        if resp.status_code in (401, 403):
+            raise DiscordError(
+                "Discord refused the bot"
+                + (
+                    " (check its token)"
+                    if resp.status_code == 401
+                    else " (it can't see that channel or read its history)"
+                )
+            )
+        if resp.status_code == 404:
+            raise DiscordError(f"Discord has nothing at {path}; check the channel id")
+        if resp.status_code >= 400:
+            raise DiscordError(f"Discord answered {resp.status_code}")
+        return resp.json()
+
+
+def _is_json(resp: httpx.Response) -> bool:
+    return resp.headers.get("content-type", "").startswith("application/json")
+
+
+def _text(msg: Mapping[str, Any]) -> str:
+    """The message and its embeds: signal bots often post the call as an embed."""
+    parts = [str(msg.get("content") or "")]
+    for embed in msg.get("embeds") or ():
+        parts += [str(embed.get(k) or "") for k in ("title", "description")]
+        for f in embed.get("fields") or ():
+            parts.append(f"{f.get('name', '')}: {f.get('value', '')}")
+    return "\n".join(p for p in parts if p.strip())
+
+
+def _author(msg: Mapping[str, Any]) -> str | None:
+    user = msg.get("author") or {}
+    name = user.get("username")
+    return f"@{name}" if name else None
+
+
+class DiscordConnector:
+    descriptor = ConnectorDescriptor(
+        id="discord",
+        title="Discord (bot)",
+        ports=frozenset({Port.SIGNALS}),
+        auth_fields=(
+            AuthField(
+                "bot_token",
+                "Bot token from the developer portal",
+                secret=True,
+                env=("DISCORD_BOT_TOKEN",),
+            ),
+        ),
+        description="Trade calls from server channels your bot can read.",
+        docs_url="https://discord.com/developers/applications",
+    )
+
+    def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
+        self._transport = transport  # tests inject a fake Discord here
+
+    def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> DiscordFeed:
+        account = context.get("account") or "default"
+        channels = [str(c) for c in context.get("chats") or ()]
+        return DiscordFeed(
+            credentials["bot_token"], f"discord:{account}", channels, self._transport
+        )
+
+    def validate(
+        self, credentials: Mapping[str, str], mode: Mode, **context: Any
+    ) -> ValidationResult:
+        try:
+            return ValidationResult(ok=True, identity=self.open(credentials, mode).identity())
+        except Exception as exc:
+            return ValidationResult(ok=False, error=f"{type(exc).__name__}: {exc}")
+
+
+__all__ = ["DiscordConnector", "DiscordError", "DiscordFeed"]

@@ -1,0 +1,7 @@
+# opentrader-discord
+
+Discord channels as trade signals for [opentrader](https://github.com/sateeshkadiyala/opentrader),
+read through a bot over the REST API. Create the bot in the
+[developer portal](https://discord.com/developers/applications), turn on its Message Content
+intent, invite it to the server with permission to view the channels and read their history,
+then `opentrader connect discord:main`. It only reads.

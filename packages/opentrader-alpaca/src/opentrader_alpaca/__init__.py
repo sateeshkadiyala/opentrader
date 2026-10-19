@@ -489,7 +489,9 @@ class AlpacaConnector:
             transport=self._transport,
         )
 
-    def validate(self, credentials: Mapping[str, str], mode: Mode) -> ValidationResult:
+    def validate(
+        self, credentials: Mapping[str, str], mode: Mode, **context: Any
+    ) -> ValidationResult:
         try:
             adapter = self.open(credentials, mode)
             raw = adapter._request(adapter._trading, "GET", "/v2/account")

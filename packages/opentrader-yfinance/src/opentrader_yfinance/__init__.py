@@ -98,7 +98,9 @@ class YFinanceConnector:
         docs_url="https://github.com/ranaroussi/yfinance",
     )
 
-    def validate(self, credentials: Mapping[str, str], mode: Mode) -> ValidationResult:
+    def validate(
+        self, credentials: Mapping[str, str], mode: Mode, **context: Any
+    ) -> ValidationResult:
         try:
             YFinanceMarketData().quote(Instrument("SPY"))
         except Exception as exc:
