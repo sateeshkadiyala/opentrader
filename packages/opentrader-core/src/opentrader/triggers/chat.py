@@ -32,7 +32,12 @@ class ParsedCall:
 
 
 # A price: 1,850 or 1850.50 or .50. Not part of a longer number, so "215" is never read as "21".
-_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?![.,]?\d)"
+# 1,850 and 12,500 are thousands; 230,240 is two prices (a call's targets, say), since a
+# six-figure share price is far rarer than a comma-separated list
+_AMOUNT = (
+    r"(?<![\d.])(?:\d{1,2}(?:,\d{3})+(?:\.\d+)?|\d{3}(?:,\d{3}){2,}(?:\.\d+)?"
+    r"|\d+(?:\.\d+)?|\.\d+)(?!\.?\d)"
+)
 _UNIT = r"\s?(?:%|x\b)"  # "stop 2%", "target 2x": not prices
 _NUM = r"\$?(" + _AMOUNT + r")(" + _UNIT + r")?"
 # "215-217": a range, read as its low end for a buy and its high end for a sell

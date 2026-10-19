@@ -18,6 +18,7 @@ CSV = "date,open,high,low,close,volume\n2026-10-14,10,11,9,10.5,100\n"
     ("text", "expected"),
     [
         ("BUY NVDA @ 215 SL 208 TP 230 240", ("NVDA", Side.BUY, "215", "208", ["230", "240"])),
+        ("BUY NVDA @ 215 SL 208 targets 230,240", ("NVDA", Side.BUY, "215", "208", ["230", "240"])),
         (
             "$nvda long above 215.50, stop 208, targets 230/240",
             ("NVDA", Side.BUY, "215.50", "208", ["230", "240"]),
