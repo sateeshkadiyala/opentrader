@@ -14,12 +14,22 @@ tiers = { search_news = "read", get_filings = "read" }
 url = "https://example.com/mcp"     # streamable HTTP instead of a command
 headers = { Authorization = "Bearer ${CHARTS_TOKEN}" }
 tiers = { "*" = "read" }            # every tool of this server
+
+[servers.robinhood]
+url = "https://agent.robinhood.com/mcp/trading"
+oauth = true                        # sign in once with `opentrader mcp login robinhood`
+read_only = true                    # only tools the server marks read-only
 ```
 
 A tool the user has not given a tier is a trade-tier tool: it asks before every call and
 never runs unattended. A secret `${NAME}` is read from `OPENTRADER_MCP_<SERVER>_<NAME>`, then
 `NAME` in the environment, then the OS keychain (`opentrader mcp secret <server> <NAME>`). It
 goes to the server process or its HTTP headers only; tool results and errors have it masked.
+
+An `oauth = true` server signs in through the browser (`opentrader mcp login <server>`); its
+tokens are kept in the OS keychain and refreshed on their own. A `read_only = true` server shows
+the agent only the tools the server marks read-only, and those run without asking unless a tier
+says otherwise; the rest stay hidden however they are tiered.
 
 Each server runs as one long-lived task on a private event loop thread, so the MCP SDK's
 context managers open and close in the same task, and any thread (the terminal chat, the web
@@ -31,9 +41,11 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import logging
 import os
 import re
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
@@ -48,6 +60,10 @@ from ..tools.registry import Tier
 from ..tools.registry import tool as mark_tier
 from .credentials import KEYRING_SERVICE, _keyring_get
 
+# the SDK logs a traceback when a sign-in is needed; the bridge reports it in one line
+logging.getLogger("mcp.client.auth").addHandler(logging.NullHandler())
+logging.getLogger("mcp.client.auth").propagate = False
+
 SERVER_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 SECRET_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 TOOL_NAME_LIMIT = 64
@@ -55,6 +71,8 @@ MAX_RESULT_CHARS = 20_000
 MAX_DESCRIPTION_CHARS = 1_000
 CONNECT_TIMEOUT = 30.0
 DEFAULT_CALL_TIMEOUT = 60.0
+DEFAULT_OAUTH_PORT = 8769
+LOGIN_TIMEOUT = 300.0
 MAX_CALL_TIMEOUT = 600.0
 MASK = "***"
 
@@ -65,6 +83,10 @@ class McpConfigError(ValueError):
 
 class McpToolError(RuntimeError):
     """The server ran the tool and reported an error, or could not be reached."""
+
+
+class McpLoginRequired(RuntimeError):
+    """An oauth server has no usable sign-in; the user runs `opentrader mcp login`."""
 
 
 @dataclass(frozen=True)
@@ -79,14 +101,25 @@ class McpServerConfig:
     tools: frozenset[str] | None = None  # None: every tool the server lists
     tiers: Mapping[str, Tier] = field(default_factory=dict)  # tool name or "*"
     timeout: float = DEFAULT_CALL_TIMEOUT
+    oauth: bool = False
+    oauth_port: int = DEFAULT_OAUTH_PORT
+    read_only: bool = False
 
     @property
     def transport(self) -> str:
         return "stdio" if self.command else "http"
 
-    def tier_for(self, tool: str) -> Tier:
-        """The user's tier for this tool; trade (ask every time) until they set one."""
-        return self.tiers.get(tool) or self.tiers.get("*") or Tier.TRADE
+    def tier_for(self, tool: str, read_only_hint: bool = False) -> Tier:
+        """The user's tier for this tool; trade (ask every time) until they set one, except
+        that a read_only server's read-only tools run as read."""
+        default = Tier.READ if self.read_only and read_only_hint else Tier.TRADE
+        return self.tiers.get(tool) or self.tiers.get("*") or default
+
+    def shows(self, tool: str, read_only_hint: bool) -> bool:
+        """Whether the agent gets this tool: on the allow list, and read-only if required."""
+        if self.tools is not None and tool not in self.tools:
+            return False
+        return read_only_hint or not self.read_only
 
     def secret_names(self) -> list[str]:
         found: list[str] = []
@@ -104,7 +137,10 @@ class McpServerConfig:
                 f"{where}: names are 1-24 lowercase letters, digits, - or _, starting with a "
                 "letter or digit"
             )
-        known = {"command", "args", "env", "cwd", "url", "headers", "tools", "tiers", "timeout"}
+        known = {
+            "command", "args", "env", "cwd", "url", "headers", "tools", "tiers", "timeout",
+            "oauth", "oauth_port", "read_only",
+        }  # fmt: skip
         unknown = sorted(set(raw) - known)
         if unknown:
             raise McpConfigError(f"{where}: unknown setting(s) {', '.join(unknown)}")
@@ -150,6 +186,18 @@ class McpServerConfig:
         cwd = raw.get("cwd")
         if cwd is not None and not isinstance(cwd, str):
             raise McpConfigError(f"{where}: cwd must be a string")
+        oauth, read_only = raw.get("oauth", False), raw.get("read_only", False)
+        if not isinstance(oauth, bool) or not isinstance(read_only, bool):
+            raise McpConfigError(f"{where}: oauth and read_only are true or false")
+        if oauth and not url:
+            raise McpConfigError(f"{where}: oauth is for url servers")
+        if oauth and any(k.lower() == "authorization" for k in headers):
+            raise McpConfigError(f"{where}: use oauth or an Authorization header, not both")
+        port = raw.get("oauth_port", DEFAULT_OAUTH_PORT)
+        if "oauth_port" in raw and not oauth:
+            raise McpConfigError(f"{where}: oauth_port is for oauth servers")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+            raise McpConfigError(f"{where}: oauth_port must be 1024 to 65535")
         return cls(
             name=name,
             command=command,
@@ -161,6 +209,9 @@ class McpServerConfig:
             tools=frozenset(tools) if tools is not None else None,
             tiers=tiers,
             timeout=float(timeout),
+            oauth=oauth,
+            oauth_port=port,
+            read_only=read_only,
         )
 
 
@@ -261,6 +312,217 @@ def masker(secrets: Mapping[str, str]) -> Callable[[str], str]:
     return mask
 
 
+# --- sign-in (oauth) -------------------------------------------------------------------
+
+
+def oauth_keychain_user(server: str) -> str:
+    return f"mcp:{server}:oauth"
+
+
+class KeychainOAuthStore:
+    """An oauth server's tokens and client registration, as one JSON entry in the keychain."""
+
+    def __init__(self, backend: Any | None = None) -> None:
+        self._backend = backend
+
+    def _keychain(self) -> Any:
+        from .credentials import require_keychain
+
+        return require_keychain(self._backend)
+
+    def get(self, server: str) -> str | None:
+        try:
+            return self._keychain().get_password(KEYRING_SERVICE, oauth_keychain_user(server))
+        except Exception:  # no keychain, or a locked one: not signed in
+            return None
+
+    def set(self, server: str, value: str) -> None:
+        self._keychain().set_password(KEYRING_SERVICE, oauth_keychain_user(server), value)
+
+    def delete(self, server: str) -> bool:
+        try:
+            self._keychain().delete_password(KEYRING_SERVICE, oauth_keychain_user(server))
+        except Exception:
+            return False
+        return True
+
+
+class _TokenStorage:
+    """The MCP SDK's TokenStorage over one store entry. Tokens are kept with the time they
+    expire, so a later run refreshes an expired one instead of asking to sign in again."""
+
+    def __init__(self, store: Any, server: str, redirect_uri: str) -> None:
+        self.store, self.server, self.redirect_uri = store, server, redirect_uri
+        self.expires_at: float | None = None
+
+    def _read(self) -> dict[str, Any]:
+        raw = self.store.get(self.server)
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def _write(self, **changes: Any) -> None:
+        self.store.set(self.server, json.dumps({**self._read(), **changes}))
+
+    async def get_tokens(self) -> Any:
+        from mcp.shared.auth import OAuthToken
+
+        data = self._read()
+        if not data.get("tokens"):
+            return None
+        self.expires_at = data.get("expires_at")
+        try:
+            return OAuthToken.model_validate(data["tokens"])
+        except ValueError:
+            return None
+
+    async def set_tokens(self, tokens: Any) -> None:
+        expires_at = time.time() + tokens.expires_in if tokens.expires_in else None
+        self.expires_at = expires_at
+        self._write(tokens=tokens.model_dump(mode="json"), expires_at=expires_at)
+
+    async def get_client_info(self) -> Any:
+        from mcp.shared.auth import OAuthClientInformationFull
+
+        client = self._read().get("client")
+        if not client:
+            return None
+        try:
+            info = OAuthClientInformationFull.model_validate(client)
+        except ValueError:
+            return None
+        # registered for another callback port: register again
+        if [str(u) for u in info.redirect_uris or ()] != [self.redirect_uri]:
+            return None
+        return info
+
+    async def set_client_info(self, client_info: Any) -> None:
+        self._write(client=client_info.model_dump(mode="json"))
+
+
+class _Callback:
+    """The one-shot local page the browser is sent back to after signing in."""
+
+    PAGE = (
+        "<!doctype html><meta charset=utf-8><title>opentrader</title>"
+        "<p style='font:16px system-ui;margin:3em'>{}</p>"
+    )
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self._server: asyncio.Server | None = None
+        self._result: asyncio.Future[tuple[str, str | None]] | None = None
+
+    async def start(self) -> None:
+        if self._server is not None:
+            return
+        self._result = asyncio.get_running_loop().create_future()
+        try:
+            self._server = await asyncio.start_server(self._handle, "127.0.0.1", self.port)
+        except OSError:
+            raise McpLoginRequired(
+                f"port {self.port} is in use; set oauth_port to another port for this server"
+            ) from None
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        try:
+            line = (await asyncio.wait_for(reader.readline(), 10)).decode("latin-1")
+            parts = line.split()
+            target = urlsplit(parts[1]) if len(parts) >= 2 else None
+            if target is None or target.path != "/callback":
+                status, text = "404 Not Found", "Not found."
+            else:
+                query = {k: v[0] for k, v in parse_qs(target.query).items()}
+                if self._result is not None and not self._result.done():
+                    if query.get("code"):
+                        self._result.set_result((query["code"], query.get("state")))
+                    else:
+                        reason = query.get("error_description") or query.get("error") or "unknown"
+                        self._result.set_exception(
+                            McpLoginRequired(f"sign-in was not completed: {reason[:200]}")
+                        )
+                status, text = (
+                    "200 OK",
+                    "Signed in. You can close this tab and go back to opentrader.",
+                )
+                if not query.get("code"):
+                    text = "Sign-in was not completed. Go back to opentrader to try again."
+            body = self.PAGE.format(text).encode()
+            writer.write(
+                f"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+        except Exception:  # a stray or broken request: ignore it
+            pass
+        finally:
+            writer.close()
+
+    async def wait(self, timeout: float) -> tuple[str, str | None]:
+        if self._result is None:
+            raise McpLoginRequired("sign-in was not started")
+        try:
+            return await asyncio.wait_for(self._result, timeout)
+        except TimeoutError:
+            raise McpLoginRequired(f"no sign-in within {timeout:.0f}s") from None
+        finally:
+            if self._server is not None:
+                self._server.close()
+                self._server = None
+
+
+def _oauth_provider(
+    config: McpServerConfig, store: Any, login: Callable[[str], None] | None
+) -> Any:
+    """httpx auth that signs in to an oauth server. Without `login` (a chat, the UI, the
+    signal loop) it only uses and refreshes saved tokens, and asks for `mcp login` when there
+    are none; it never opens a browser on its own."""
+    from mcp.client.auth import OAuthClientProvider
+    from mcp.shared.auth import OAuthClientMetadata
+
+    redirect = f"http://127.0.0.1:{config.oauth_port}/callback"
+    storage = _TokenStorage(store, config.name, redirect)
+    callback = _Callback(config.oauth_port)
+
+    async def redirect_handler(url: str) -> None:
+        if login is None:
+            raise McpLoginRequired(
+                f"not signed in to {config.name}; run `opentrader mcp login {config.name}`"
+            )
+        await callback.start()
+        login(url)
+
+    async def callback_handler() -> tuple[str, str | None]:
+        return await callback.wait(LOGIN_TIMEOUT)
+
+    class Provider(OAuthClientProvider):
+        async def _initialize(self) -> None:
+            await super()._initialize()
+            # the SDK does not keep expiry across runs; without it an expired token would
+            # look valid, fail with 401 and ask to sign in instead of being refreshed
+            self.context.token_expiry_time = storage.expires_at
+
+    return Provider(
+        server_url=config.url or "",
+        client_metadata=OAuthClientMetadata(
+            client_name="opentrader",
+            redirect_uris=[redirect],
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"],
+            token_endpoint_auth_method="none",
+        ),
+        storage=storage,
+        redirect_handler=redirect_handler,
+        callback_handler=callback_handler,
+        timeout=LOGIN_TIMEOUT,
+    )
+
+
 # --- results ---------------------------------------------------------------------------
 
 
@@ -352,8 +614,14 @@ class McpBridge:
         keyring_get: Lookup | None = None,
         log_dir: Path | None = None,
         connect_timeout: float = CONNECT_TIMEOUT,
+        oauth_store: Any | None = None,
+        login: Callable[[str], None] | None = None,
     ) -> None:
+        """`login` is given only by `opentrader mcp login`: it is shown the sign-in page's
+        address. Everywhere else an oauth server without saved tokens is reported as off."""
         self.states = {s.name: ServerState(s) for s in servers}
+        self._oauth_store = oauth_store if oauth_store is not None else KeychainOAuthStore()
+        self._login = login
         self._environ = environ
         self._keyring_get = keyring_get
         self._log_dir = log_dir
@@ -471,7 +739,9 @@ class McpBridge:
         import httpx
         from mcp.client.streamable_http import streamable_http_client
 
+        auth = _oauth_provider(config, self._oauth_store, self._login) if config.oauth else None
         client = httpx.AsyncClient(
+            auth=auth,
             headers=_fill(config.headers, secrets),
             timeout=httpx.Timeout(config.timeout, read=max(config.timeout, 300.0)),
             follow_redirects=False,
@@ -499,13 +769,14 @@ class McpBridge:
             if not state.up:
                 continue
             for info in state.tools:
-                tool = info["name"]
-                if state.config.tools is not None and tool not in state.config.tools:
+                tool, hint = info["name"], info["read_only_hint"]
+                if not state.config.shows(tool, hint):
                     continue
                 full = tool_name(name, tool)
                 if full is None:
                     continue
-                out.append(BridgedTool(self, name, tool, full, info, state.config.tier_for(tool)))
+                tier = state.config.tier_for(tool, hint)
+                out.append(BridgedTool(self, name, tool, full, info, tier))
         return out
 
     def skipped(self) -> dict[str, list[str]]:
@@ -520,6 +791,9 @@ class McpBridge:
         state = self.states.get(server)
         if state is None:
             raise McpToolError(f"no MCP server named {server!r}")
+        hint = next((t["read_only_hint"] for t in state.tools if t["name"] == tool), False)
+        if state.tools and not state.config.shows(tool, hint):
+            raise McpToolError(f"{server} {tool} is not one of the tools this server may use")
         if self._loop is None or not state.up:
             raise McpToolError(
                 f"MCP server {server} is not running ({state.error or 'not started'}); "
@@ -592,6 +866,11 @@ def _describe(exc: BaseException) -> str:
     """The innermost useful message of an exception, unwrapping anyio's exception groups."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
+    if isinstance(exc, McpLoginRequired):
+        return str(exc)
+    cause = exc.__cause__ or exc.__context__
+    if cause is not None and isinstance(cause, McpLoginRequired):
+        return str(cause)
     text = str(exc).strip()
     if isinstance(exc, FileNotFoundError) and exc.filename:
         return f"command not found: {exc.filename}"
