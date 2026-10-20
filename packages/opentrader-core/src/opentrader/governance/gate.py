@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..core.approval import Approval, issue
-from ..core.models import Order, OrderIntent, OrderStatus
+from ..core.models import AssetClass, Order, OrderIntent, OrderStatus
 from ..core.ports import BrokerPort, MarketDataPort
 from ..journal import Journal
 from .calendar import MARKET_TZ
@@ -142,11 +142,11 @@ class OrderGate:
             )
         rule = None
         # Signals are untrusted, so a standing rule never approves an order that came from one.
-        # Standing rules are written for shares; an option ticket always asks.
+        # Standing rules are written for shares; an option or crypto ticket always asks.
         if (
             self.standing is not None
             and not intent.source.startswith("signal:")
-            and intent.instrument.option is None
+            and intent.instrument.asset_class is AssetClass.EQUITY
         ):
             rule = self.standing.match(
                 mode=ctx.mode,

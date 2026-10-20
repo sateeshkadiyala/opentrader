@@ -8,6 +8,10 @@ Options: contracts trade by OCC symbol as day orders, with no brackets. Chains a
 quotes come from the options data API; the free plan's feed is "indicative" (delayed and
 derived), the paid one "opra". Alpaca's own options approval level still applies on top of
 opentrader's checks, and Alpaca, not opentrader, handles exercise and assignment.
+
+Crypto: US dollar pairs such as BTC/USD, as GTC market or limit orders around the clock, from
+cash (Alpaca doesn't lend for crypto). Alpaca lists crypto positions as BTCUSD; they are read
+back as BTC/USD. Quotes and bars come from the crypto data API, which needs no paid plan.
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ from opentrader.core import (
     Side,
     Timeframe,
     TimeInForce,
+    crypto_pair,
     parse_occ,
 )
 
@@ -49,6 +54,7 @@ log = logging.getLogger(__name__)
 PAPER_URL = "https://paper-api.alpaca.markets"
 OPTION_FEEDS = {"iex": "indicative", "sip": "opra"}  # the options feed each stock plan gets
 DATA_URL = "https://data.alpaca.markets"
+CRYPTO_DATA = "/v1beta3/crypto/us"
 
 TIMEFRAMES = {
     Timeframe.M1: "1Min",
@@ -238,10 +244,11 @@ class AlpacaAdapter:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("AlpacaAdapter.submit needs an ApprovedOrder from the governance layer")
         intent = order.intent
-        if intent.instrument.asset_class not in (AssetClass.EQUITY, AssetClass.OPTION):
-            raise ValueError("the Alpaca connector trades US stocks and options only")
-        if intent.instrument.option is not None and intent.bracketed:
-            raise ValueError("Alpaca takes no stop-loss or take-profit on options")
+        asset = intent.instrument.asset_class
+        if asset not in (AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO):
+            raise ValueError("the Alpaca connector trades US stocks, options and crypto only")
+        if asset is not AssetClass.EQUITY and intent.bracketed:
+            raise ValueError(f"Alpaca takes no stop-loss or take-profit on {asset.value}")
         client_id = f"ot-{uuid.uuid4().hex[:20]}"
         body: dict[str, Any] = {
             "symbol": intent.instrument.symbol,
@@ -253,6 +260,8 @@ class AlpacaAdapter:
         }
         if intent.instrument.option is not None:
             body["time_in_force"] = "day"  # the only time in force Alpaca takes for options
+        elif asset is AssetClass.CRYPTO and intent.time_in_force is not TimeInForce.IOC:
+            body["time_in_force"] = "gtc"  # crypto takes gtc or ioc
         if intent.limit_price is not None:
             body["limit_price"] = str(intent.limit_price)
         if intent.stop_price is not None:
@@ -302,6 +311,8 @@ class AlpacaAdapter:
         symbol = instrument.symbol
         if instrument.option is not None:
             return self._option_quote(instrument)
+        if instrument.asset_class is AssetClass.CRYPTO:
+            return self._crypto_quote(instrument)
         try:
             snap = self._request(
                 self._data, "GET", f"/v2/stocks/{symbol}/snapshot", params={"feed": self.feed}
@@ -321,25 +332,30 @@ class AlpacaAdapter:
     def bars(
         self, instrument: Instrument, timeframe: Timeframe, start: datetime, end: datetime
     ) -> list[Bar]:
+        crypto = instrument.asset_class is AssetClass.CRYPTO
+        path = f"{CRYPTO_DATA}/bars" if crypto else f"/v2/stocks/{instrument.symbol}/bars"
         params: dict[str, Any] = {
             "timeframe": TIMEFRAMES[timeframe],
             "start": _rfc3339(start),
             "end": _rfc3339(end),
             "limit": 10000,
-            "adjustment": "raw",
-            "feed": self.feed,
         }
+        if crypto:
+            params["symbols"] = instrument.symbol
+        else:
+            params.update(adjustment="raw", feed=self.feed)
         bars: list[Bar] = []
         while True:
             try:
-                page = self._request(
-                    self._data, "GET", f"/v2/stocks/{instrument.symbol}/bars", params=params
-                )
+                page = self._request(self._data, "GET", path, params=params)
             except AlpacaError as exc:
                 if exc.status in (400, 404, 422):
                     raise LookupError(f"no Alpaca bars for {instrument.symbol}: {exc}") from None
                 raise
-            for b in page.get("bars") or []:
+            rows = page.get("bars") or []
+            if crypto:  # keyed by symbol, as the crypto API serves several at once
+                rows = rows.get(instrument.symbol) or [] if isinstance(rows, dict) else []
+            for b in rows:
                 values = [_dec(b.get(k)) for k in ("o", "h", "l", "c")]
                 ts = _when(b.get("t"))
                 if ts is None or any(v is None for v in values):
@@ -352,6 +368,25 @@ class AlpacaAdapter:
             if not token:
                 return sorted(bars, key=lambda bar: bar.ts)
             params["page_token"] = token
+
+    def _crypto_quote(self, instrument: Instrument) -> Quote:
+        symbol = instrument.symbol
+        try:
+            page = self._request(
+                self._data, "GET", f"{CRYPTO_DATA}/snapshots", params={"symbols": symbol}
+            )
+        except AlpacaError as exc:
+            if exc.status in (400, 404, 422):
+                raise LookupError(f"no Alpaca data for {symbol}: {exc}") from None
+            raise
+        snap = ((page or {}).get("snapshots") or {}).get(symbol) or {}
+        q = snap.get("latestQuote") or {}
+        t = snap.get("latestTrade") or {}
+        bid, ask, last = _price(q.get("bp")), _price(q.get("ap")), _price(t.get("p"))
+        if bid is None and ask is None and last is None:
+            raise LookupError(f"no price for {symbol} from Alpaca")
+        ts = _when(q.get("t")) or _when(t.get("t")) or datetime.now(UTC)
+        return Quote(instrument, bid=bid, ask=ask, last=last, ts=ts)
 
     # -- options -----------------------------------------------------------------------
     @property
@@ -454,7 +489,10 @@ class AlpacaAdapter:
         if asset == "us_equity":
             return Instrument(symbol, AssetClass.EQUITY)
         if asset == "crypto":
-            return Instrument(symbol, AssetClass.CRYPTO)
+            # Orders say BTC/USD, positions BTCUSD. Only US dollar pairs are read.
+            if "/" not in symbol and symbol.endswith("USD"):
+                symbol = f"{symbol[:-3]}/USD"
+            return Instrument(crypto_pair(symbol), AssetClass.CRYPTO)
         if asset == "us_option":
             return Instrument(symbol, AssetClass.OPTION, option=_occ(symbol))
         raise ValueError(f"unknown Alpaca asset class {asset!r}")
@@ -557,7 +595,7 @@ class AlpacaConnector:
         id="alpaca",
         title="Alpaca",
         ports=frozenset({Port.BROKER, Port.MARKET_DATA}),
-        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
+        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO}),
         modes=frozenset({"paper"}),  # live trading is not enabled in phase 1
         auth_fields=(
             AuthField("key_id", "API key ID", env=("APCA_API_KEY_ID",)),
@@ -569,8 +607,8 @@ class AlpacaConnector:
                 help="iex (free, default) or sip (paid plans)",
             ),
         ),
-        description="US stocks and options: paper account, positions, orders, quotes, bars and "
-        "option chains.",
+        description="US stocks, options and crypto: paper account, positions, orders, quotes, "
+        "bars and option chains.",
         docs_url="https://docs.alpaca.markets/",
     )
 

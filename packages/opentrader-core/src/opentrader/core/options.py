@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
+from .crypto import crypto_pair, is_crypto_symbol
 from .models import AssetClass, Instrument, OptionDetails, OptionRight
 
 OCC_SYMBOL = re.compile(r"^([A-Z][A-Z0-9.]{0,5})(\d{6})([CP])(\d{8})$")
@@ -49,10 +50,13 @@ def is_option_symbol(symbol: str) -> bool:
 
 
 def resolve_instrument(symbol: str) -> Instrument:
-    """A ticker is a US stock; an OCC symbol is that option contract."""
+    """A ticker is a US stock, an OCC symbol that option contract, and BTC/USD (or BTC-USD)
+    that crypto pair."""
     symbol = symbol.strip().upper()
     if is_option_symbol(symbol):
         return Instrument(symbol, AssetClass.OPTION, option=parse_occ(symbol))
+    if is_crypto_symbol(symbol):
+        return Instrument(crypto_pair(symbol), AssetClass.CRYPTO)
     return Instrument(symbol, AssetClass.EQUITY)
 
 

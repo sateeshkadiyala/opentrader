@@ -9,6 +9,9 @@ Listings nest the legs under their parent, as Alpaca does with `nested=true`.
 
 Option contracts are prices keyed by OCC symbol: they cost 100 times their price, can be sold
 short (Alpaca's own options level is not modeled), and have chains and snapshots.
+
+Crypto pairs are prices keyed like "BTC/USD": GTC or IOC market and limit orders only, no
+short selling, positions listed as BTCUSD, and quotes and bars from the crypto data paths.
 """
 
 from __future__ import annotations
@@ -22,6 +25,16 @@ from typing import Any
 import httpx
 
 from opentrader.core import is_option_symbol, parse_occ
+
+
+def _crypto(symbol: str) -> bool:
+    return "/" in symbol
+
+
+def _asset(symbol: str) -> str:
+    if is_option_symbol(symbol):
+        return "us_option"
+    return "crypto" if _crypto(symbol) else "us_equity"
 
 
 def _mult(symbol: str) -> int:
@@ -67,6 +80,8 @@ class FakeAlpaca:
             return self._option_snapshots(request=request)
         if path == "/v2/options/contracts":
             return self._contracts(request)
+        if request.url.host.startswith("data.") and parts[:3] == ["v1beta3", "crypto", "us"]:
+            return self._crypto_data(parts[3] if len(parts) > 3 else "", request)
         if request.url.host.startswith("data."):
             if len(parts) == 4 and parts[:2] == ["v2", "stocks"] and parts[3] == "snapshot":
                 return self._snapshot(parts[2])
@@ -142,12 +157,12 @@ class FakeAlpaca:
     def _positions(self) -> list[dict[str, Any]]:
         return [
             {
-                "symbol": s,
+                "symbol": s.replace("/", ""),  # Alpaca lists crypto positions as BTCUSD
                 "qty": str(abs(q)),
                 "side": "long" if q > 0 else "short",
                 "avg_entry_price": str(a),
                 "market_value": str(self.prices[s] * q * _mult(s)),
-                "asset_class": "us_option" if is_option_symbol(s) else "us_equity",
+                "asset_class": _asset(s),
             }
             for s, (q, a) in sorted(self.positions.items())
         ]
@@ -156,6 +171,11 @@ class FakeAlpaca:
         symbol, qty = body["symbol"], Decimal(body["qty"])
         if symbol not in self.prices:
             return self._json(422, {"message": f"asset {symbol} not found"})
+        if _crypto(symbol):
+            if body["time_in_force"] not in ("gtc", "ioc"):
+                return self._json(422, {"message": "invalid crypto time_in_force"})
+            if body["type"] not in ("market", "limit", "stop_limit") or body.get("order_class"):
+                return self._json(422, {"message": "invalid crypto order type"})
         held = self.positions.get(symbol, (Decimal(0),))[0]
         if body["side"] == "sell" and qty > held and not is_option_symbol(symbol):
             return self._json(403, {"message": "insufficient qty available for order"})
@@ -166,7 +186,7 @@ class FakeAlpaca:
             "id": str(uuid.uuid4()),
             "client_order_id": body.get("client_order_id") or str(uuid.uuid4()),
             "symbol": symbol,
-            "asset_class": "us_option" if is_option_symbol(symbol) else "us_equity",
+            "asset_class": _asset(symbol),
             "qty": body["qty"],
             "filled_qty": "0",
             "filled_avg_price": None,
@@ -284,6 +304,37 @@ class FakeAlpaca:
         if token is None:  # two pages, to exercise pagination
             return self._json(200, {"bars": bars[:2], "symbol": symbol, "next_page_token": "p2"})
         return self._json(200, {"bars": bars[2:], "symbol": symbol, "next_page_token": None})
+
+    def _crypto_data(self, kind: str, request: httpx.Request) -> httpx.Response:
+        wanted = [s for s in request.url.params.get("symbols", "").split(",") if s]
+        known = [s for s in wanted if s in self.prices and _crypto(s)]
+        stamp = _iso(self.now)
+        if kind == "snapshots":
+            snaps = {}
+            for s in known:
+                p = float(self.prices[s])
+                snaps[s] = {
+                    "latestTrade": {"p": p, "s": 0.5, "t": stamp},
+                    "latestQuote": {"bp": p - 5, "ap": p + 5, "bs": 1, "as": 1, "t": stamp},
+                }
+            return self._json(200, {"snapshots": snaps})
+        if kind == "bars":
+            out = {}
+            for s in known:
+                base = float(self.prices[s])
+                out[s] = [
+                    {
+                        "t": (self.now - timedelta(days=n)).strftime("%Y-%m-%dT00:00:00Z"),
+                        "o": base,
+                        "h": base + 10,
+                        "l": base - 10,
+                        "c": base + 5,
+                        "v": 12.5,
+                    }
+                    for n in range(3, 0, -1)
+                ]
+            return self._json(200, {"bars": out, "next_page_token": None})
+        return self._json(404, {"message": "not found"})
 
     # -- options -----------------------------------------------------------------------
     def _option_snapshot(self, symbol: str) -> dict[str, Any]:
