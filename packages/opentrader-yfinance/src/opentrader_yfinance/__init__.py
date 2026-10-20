@@ -43,6 +43,13 @@ def _finite(value: Any) -> bool:
         return False
 
 
+def _yahoo(instrument: Instrument) -> str:
+    """Yahoo names crypto pairs with a dash: BTC-USD for BTC/USD."""
+    if instrument.asset_class is AssetClass.CRYPTO:
+        return instrument.symbol.replace("/", "-")
+    return instrument.symbol
+
+
 def _default_ticker(symbol: str) -> Any:
     import yfinance
 
@@ -56,7 +63,7 @@ class YFinanceMarketData:
     def quote(self, instrument: Instrument) -> Quote:
         if instrument.option is not None:
             return self._option_quote(instrument)
-        info = self._ticker(instrument.symbol).fast_info
+        info = self._ticker(_yahoo(instrument)).fast_info
         last = info.last_price
         if not _finite(last) or float(last) <= 0:
             raise LookupError(f"no price for {instrument.symbol} from Yahoo Finance")
@@ -67,7 +74,7 @@ class YFinanceMarketData:
     def _last_trade_time(self, instrument: Instrument) -> datetime:
         """When the latest price was set, from the newest one-minute bar. Yahoo's quotes can
         be delayed, so stamping them with the current time would hide how old they are."""
-        frame = self._ticker(instrument.symbol).history(period="5d", interval="1m")
+        frame = self._ticker(_yahoo(instrument)).history(period="5d", interval="1m")
         for ts, row in reversed(list(frame.iterrows())):
             if _finite(row["Close"]):
                 stamp = ts.to_pydatetime()
@@ -77,7 +84,7 @@ class YFinanceMarketData:
     def bars(
         self, instrument: Instrument, timeframe: Timeframe, start: datetime, end: datetime
     ) -> list[Bar]:
-        frame = self._ticker(instrument.symbol).history(
+        frame = self._ticker(_yahoo(instrument)).history(
             start=start, end=end, interval=INTERVALS[timeframe], auto_adjust=False
         )
         bars = []
@@ -168,9 +175,10 @@ class YFinanceConnector:
         id="yfinance",
         title="Yahoo Finance (unofficial)",
         ports=frozenset({Port.MARKET_DATA}),
-        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
+        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO}),
         modes=frozenset({"paper", "live"}),
-        description="Delayed quotes and bars with no API key. Personal and development use only.",
+        description="Delayed quotes and bars for stocks, options and crypto, with no API key. "
+        "Personal and development use only.",
         docs_url="https://github.com/ranaroussi/yfinance",
     )
 

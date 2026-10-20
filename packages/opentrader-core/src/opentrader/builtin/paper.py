@@ -17,6 +17,8 @@ Rules, kept deliberately simple for phase 0:
   past its expiry date settles in cash at its intrinsic value against the stock's price (an
   in-the-money call pays stock minus strike), as one closing order; real exercise and
   assignment deliver shares instead.
+- Crypto (BTC/USD): market and limit orders around the clock, in fractions, with no
+  brackets and no short selling.
 - No fees or slippage.
 State lives in memory, or in a JSON file when `state_path` is given. The file keeps cash,
 positions, orders and fills, so resting orders survive a restart.
@@ -129,8 +131,13 @@ class PaperBroker:
     # -- simulation ------------------------------------------------------------------
     def _reject_reason(self, intent: Any) -> str | None:
         inst = intent.instrument
-        if inst.asset_class not in (AssetClass.EQUITY, AssetClass.OPTION):
+        if inst.asset_class not in (AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO):
             return f"the paper broker doesn't trade {inst.asset_class.value}"
+        if inst.asset_class is AssetClass.CRYPTO:
+            if intent.order_type not in (OrderType.MARKET, OrderType.LIMIT):
+                return "crypto takes market and limit orders only"
+            if intent.bracketed:
+                return "crypto takes no stop-loss or take-profit"
         if intent.order_type is OrderType.STOP and intent.side is Side.BUY:
             return "buy stop orders are not simulated yet"
         if intent.order_type not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
@@ -476,7 +483,7 @@ class PaperConnector:
         id="paper",
         title="Paper broker (simulated)",
         ports=frozenset({Port.BROKER}),
-        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
+        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO}),
         modes=frozenset({"paper"}),
         auth_fields=(
             AuthField(

@@ -128,8 +128,9 @@ quotes, use Alpaca's data (`--data alpaca`) rather than turning the check off.
 Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,
 `max_position_pct` 100, `max_open_positions` 100, `max_orders_per_day` 500,
 `max_daily_loss_pct` 50, `price_band_pct` 20, `max_quote_age_minutes` 240 and
-`max_risk_per_trade_pct` 25, `max_options_pct` 100 and `option_price_band_pct` 50. `opentrader risk` shows the limits in force, the hard caps and
-the next market holidays.
+`max_risk_per_trade_pct` 25, `max_options_pct` 100, `option_price_band_pct` 50 and
+`max_crypto_pct` 100. `opentrader risk` shows the limits in force, the hard caps and the next
+market holidays.
 
 ## Options
 
@@ -169,6 +170,30 @@ Chains come from Yahoo Finance or from Alpaca's options data (the free plan's fe
 delayed). On Alpaca, your account's options level also applies, and Alpaca handles exercise
 and assignment. The paper simulator settles a contract after its expiry date in cash, at its
 intrinsic value against the stock price. Real exercise and assignment deliver shares instead.
+
+## Crypto
+
+Crypto is off until you allow it in `~/.opentrader/risk.toml`:
+
+```toml
+asset_classes = ["equity", "crypto"]
+max_crypto_pct = 10             # all crypto held plus open buys, as % of equity (cap 100)
+```
+
+Then ask for "buy $500 of bitcoin" or "what's ETH doing this week?". Pairs are named
+`BTC/USD` (or `BTC-USD`); a bare `BTC` is a stock ticker (a bitcoin fund), so it stays one.
+Only US dollar pairs trade. It works on the paper simulator and on Alpaca paper, with quotes
+from Yahoo Finance or Alpaca's crypto data, which is free.
+
+- **Any time of day.** Crypto never closes, so `market_hours_only` doesn't apply to it and
+  the quote-age check runs around the clock.
+- **Fractions.** Quantities can be fractions of a coin, such as 0.015. `get_risk_limits`
+  gives `max_quantity` cut to 6 decimals.
+- **Cash only.** Crypto can't be bought on margin or sold short.
+- **Market and limit orders only**, as good-till-canceled orders. Stops and brackets aren't
+  supported for crypto yet. That means an account with `require_stop_loss` (the swing
+  playbook) refuses crypto buys.
+- **You always approve.** Standing rules never approve crypto.
 
 ## Standing approval rules
 

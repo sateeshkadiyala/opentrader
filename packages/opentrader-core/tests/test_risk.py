@@ -56,7 +56,7 @@ def failures(context, limits=None, **overrides):
 def test_ordinary_order_passes_every_check():
     report = RiskEngine(RiskLimits()).check(ctx())
     assert report.passed
-    assert len(report.checks) == 16 and len(report.passed_names) == 16
+    assert len(report.checks) == 17 and len(report.passed_names) == 17
 
 
 def test_kill_switch_from_config_or_halt_file():

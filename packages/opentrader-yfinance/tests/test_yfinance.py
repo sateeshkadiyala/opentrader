@@ -181,3 +181,15 @@ def test_option_chain_and_contract_quotes():
         data.option_chain("AAPL", datetime(2026, 11, 27).date())
     with pytest.raises(LookupError):
         data.quote(resolve_instrument("AAPL261120C00195000"))
+
+
+def test_crypto_pairs_use_yahoo_dash_symbols():
+    from opentrader.core import resolve_instrument
+
+    data, tickers = make()
+    btc = resolve_instrument("BTC/USD")
+    assert data.quote(btc).last == Decimal("231.456789")
+    data.bars(
+        btc, Timeframe.D1, datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 15, tzinfo=UTC)
+    )
+    assert set(tickers) == {"BTC-USD"}

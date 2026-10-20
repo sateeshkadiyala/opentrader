@@ -50,17 +50,21 @@ def trade_tools(
         take_profit: float | None = None,
         rationale: str = "",
     ) -> dict:
-        """Place a stock order at the user's broker. Risk checks run first, then the user
-        approves or declines a ticket in the terminal; an approved order is sent right away.
+        """Place a stock or crypto order at the user's broker. Risk checks run first, then the
+        user approves or declines a ticket in the terminal; an approved order is sent right away.
 
         Give a buy a stop_loss (and a take_profit if there is a target) whenever the user has
         one: the broker places them as soon as the buy fills and keeps them until one fills.
         To protect shares already held, sell with order_type stop and a stop_price.
 
+        Crypto is a pair such as BTC/USD (never a bare BTC, which is a stock ticker): market or
+        limit orders, any time of day, in fractions such as 0.015, with no stop_loss,
+        take_profit or stop orders yet. Crypto can't be sold short.
+
         Args:
-            symbol: Ticker symbol, for example AAPL.
+            symbol: Ticker symbol, for example AAPL, or a crypto pair such as BTC/USD.
             side: buy or sell.
-            quantity: Number of shares.
+            quantity: Number of shares, or of coins for crypto.
             order_type: market, limit, or stop (sells only).
             limit_price: Required for limit orders, omitted otherwise.
             stop_price: Required for stop orders: sell if the price falls to this level.
@@ -74,19 +78,28 @@ def trade_tools(
         if kind not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
             raise ValueError("only market, limit and stop orders can be proposed for now")
         direction = Side(side.lower())
+        inst = instrument(symbol)
+        if inst.asset_class is AssetClass.CRYPTO:
+            if kind is OrderType.STOP or stop_loss is not None or take_profit is not None:
+                raise ValueError(
+                    "crypto takes market and limit orders only; stops and brackets aren't "
+                    "supported for crypto yet"
+                )
         if kind is OrderType.STOP and direction is not Side.SELL:
             raise ValueError("stop orders are for selling shares you hold")
         protective = kind is OrderType.STOP or stop_loss is not None or take_profit is not None
+        # Crypto never closes, so a day order has no day to end with; brokers take GTC.
+        lasting = protective or inst.asset_class is AssetClass.CRYPTO
         intent = OrderIntent(
             account_ref,
-            instrument(symbol),
+            inst,
             direction,
             Decimal(str(quantity)),
             kind,
             limit_price=_price(limit_price),
             stop_price=_price(stop_price),
             # Protective orders must outlive the day, or the position is bare tomorrow.
-            time_in_force=TimeInForce.GTC if protective else TimeInForce.DAY,
+            time_in_force=TimeInForce.GTC if lasting else TimeInForce.DAY,
             rationale=rationale,
             stop_loss=_price(stop_loss),
             take_profit=_price(take_profit),
@@ -146,10 +159,12 @@ def trade_tools(
         a symbol (and the stop-loss, and the limit price for a limit buy) to also get
         max_shares: the largest buy that passes the sizing checks, priced exactly as they will
         price it. Propose at most that many shares; a bigger proposal is blocked. For an option
-        contract (its OCC symbol and limit price) it gives max_contracts instead.
+        contract (its OCC symbol and limit price) it gives max_contracts instead, and for a
+        crypto pair max_quantity in coins.
 
         Args:
-            symbol: Ticker of a planned buy, for example NVDA, or an option contract.
+            symbol: Ticker of a planned buy, for example NVDA, an option contract, or a crypto
+                pair such as BTC/USD.
             stop_loss: The planned buy's stop-loss price.
             limit_price: The planned buy's limit price; leave out for a market buy.
         """
@@ -173,6 +188,13 @@ def trade_tools(
             }
         else:
             out["options"] = "not allowed on this account"
+        if AssetClass.CRYPTO in limits.asset_classes:
+            out["crypto"] = {
+                "max_crypto_value": (equity * limits.max_crypto_pct / 100).quantize(cents),
+                "uses": "cash only, no margin",
+            }
+        else:
+            out["crypto"] = "not allowed on this account"
         if symbol:
             probe = OrderIntent(
                 account_ref,

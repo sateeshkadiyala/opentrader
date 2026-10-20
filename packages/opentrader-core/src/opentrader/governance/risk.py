@@ -20,6 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..core.crypto import floor_quantity
 from ..core.models import (
     Account,
     AssetClass,
@@ -46,6 +47,7 @@ HARD_LIMITS: dict[str, Decimal] = {
     "max_risk_per_trade_pct": Decimal("25"),
     "max_options_pct": Decimal("100"),
     "option_price_band_pct": Decimal("50"),
+    "max_crypto_pct": Decimal("100"),
 }
 
 
@@ -73,6 +75,8 @@ class RiskLimits:
     option_price_band_pct: Decimal = Decimal("20")  # limit distance from the bid/ask midpoint
     allow_covered_options: bool = True  # write covered calls and cash-secured puts
     allow_same_day_expiry: bool = False  # open positions in contracts expiring today
+    # Crypto, once "crypto" is in asset_classes:
+    max_crypto_pct: Decimal = Decimal("10")  # crypto held plus open buys, as % of equity
 
     def __post_init__(self) -> None:
         for name, cap in HARD_LIMITS.items():
@@ -225,6 +229,10 @@ class RiskContext:
     def is_option(self) -> bool:
         return self.intent.instrument.option is not None
 
+    @property
+    def is_crypto(self) -> bool:
+        return self.intent.instrument.asset_class is AssetClass.CRYPTO
+
     def held_quantity(self, symbol: str) -> Decimal:
         held = self.held(symbol)
         return held.quantity if held is not None else Decimal(0)
@@ -293,7 +301,9 @@ def check_account_mode(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 def check_instrument(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     inst = ctx.intent.instrument
     if inst.asset_class not in limits.asset_classes:
-        hint = ' (add "option" to asset_classes in risk.toml)' if ctx.is_option else ""
+        hint = ""
+        if inst.asset_class in (AssetClass.OPTION, AssetClass.CRYPTO):
+            hint = f' (add "{inst.asset_class.value}" to asset_classes in risk.toml)'
         return CheckResult("instrument", False, f"{inst.asset_class.value} is not allowed{hint}")
     symbol = underlying_of(inst)  # an option is allowed or blocked with its stock
     if symbol in limits.blocked_symbols:
@@ -306,6 +316,8 @@ def check_instrument(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 def check_market_hours(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     if not limits.market_hours_only:
         return CheckResult("market_hours", True, "not enforced")
+    if ctx.is_crypto:
+        return CheckResult("market_hours", True, "crypto trades around the clock")
     session = MarketCalendar(limits.market_closed_dates).session(ctx.now)
     return CheckResult("market_hours", session.open, session.reason)
 
@@ -355,7 +367,7 @@ def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     if ctx.quote is None:
         return CheckResult("quote_age", False, f"no quote for {ctx.intent.instrument.symbol}")
     session = MarketCalendar(limits.market_closed_dates).session(ctx.now)
-    if not session.open:
+    if not session.open and not ctx.is_crypto:  # crypto never closes, so its quotes stay fresh
         return CheckResult("quote_age", True, "market closed; not checked")
     ts = ctx.quote.ts if ctx.quote.ts.tzinfo else ctx.quote.ts.replace(tzinfo=UTC)
     minutes = (ctx.now - ts).total_seconds() / 60
@@ -364,7 +376,8 @@ def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
             "quote_age",
             False,
             f"the quote is {minutes:.0f} minutes old; the limit is "
-            f"{limits.max_quote_age_minutes} while the market is open",
+            f"{limits.max_quote_age_minutes}"
+            + ("" if ctx.is_crypto else " while the market is open"),
         )
     return CheckResult("quote_age", True, f"{max(minutes, 0):.0f} minutes old")
 
@@ -401,7 +414,8 @@ def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         )
     if i.stop_loss is None:
         if limits.require_stop_loss:
-            return CheckResult("risk_at_stop", False, "buys need a stop-loss on this account")
+            why = " (crypto can't carry one yet)" if ctx.is_crypto else ""
+            return CheckResult("risk_at_stop", False, f"buys need a stop-loss on this account{why}")
         return CheckResult("risk_at_stop", True, "no stop-loss; not measured")
     if i.stop_loss >= entry:
         return CheckResult(
@@ -458,7 +472,7 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
     caps = {
         "max_order_value": limits.max_order_notional / price,
         "max_position_value": (equity * limits.max_position_pct / 100 - current - pending) / price,
-        "buying_power": ctx.account.buying_power / price,
+        "buying_power": _spendable(ctx) / price,
     }
     stop = ctx.intent.stop_loss
     if ctx.is_option:
@@ -466,14 +480,22 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
         caps["max_options_exposure"] = (
             equity * limits.max_options_pct / 100 - _long_premium(ctx)
         ) / price
+    elif ctx.is_crypto:
+        caps["max_crypto_exposure"] = (
+            equity * limits.max_crypto_pct / 100 - _crypto_exposure(ctx)
+        ) / price
     elif stop is not None:
         if stop >= unit:
             return {"error": f"stop-loss {stop} is not below the price {unit}"}
         caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / (unit - stop)
-    shares = {name: max(int(cap), 0) for name, cap in caps.items()}
+    if ctx.is_crypto:  # coins trade in fractions
+        shares = {name: floor_quantity(cap) for name, cap in caps.items()}
+    else:
+        shares = {name: Decimal(max(int(cap), 0)) for name, cap in caps.items()}
     binding = min(shares, key=lambda name: shares[name])
+    key = "max_contracts" if ctx.is_option else "max_quantity" if ctx.is_crypto else "max_shares"
     out: dict[str, Any] = {
-        "max_contracts" if ctx.is_option else "max_shares": shares[binding],
+        key: shares[binding] if ctx.is_crypto else int(shares[binding]),
         "limited_by": binding,
         "priced_at": unit,
         "priced_from": "your limit price" if ctx.intent.limit_price else "the live quote",
@@ -508,14 +530,41 @@ def _long_premium(ctx: RiskContext) -> Decimal:
     return held + pending
 
 
+def _spendable(ctx: RiskContext) -> Decimal:
+    """Buying power, except that crypto can't be bought on margin: there it is cash."""
+    if ctx.is_crypto:
+        return min(ctx.account.buying_power, ctx.account.cash)
+    return ctx.account.buying_power
+
+
+def _crypto_exposure(ctx: RiskContext) -> Decimal:
+    """Crypto held plus open crypto buys, at market value or limit price."""
+    held = sum(
+        (
+            _value(p)
+            for p in ctx.positions
+            if p.instrument.asset_class is AssetClass.CRYPTO and p.quantity > 0
+        ),
+        Decimal(0),
+    )
+    pending = Decimal(0)
+    for o in ctx.open_buys():
+        if o.intent.instrument.asset_class is not AssetClass.CRYPTO:
+            continue
+        same = o.intent.instrument.symbol == ctx.intent.instrument.symbol
+        price = o.intent.limit_price or (ctx.reference_price if same else None) or Decimal(0)
+        pending += price * (o.intent.quantity - o.filled_quantity)
+    return held + pending
+
+
 def check_buying_power(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     notional = ctx.notional
     if ctx.intent.side is Side.SELL:
         return CheckResult("buying_power", True, "sells free cash")
-    if notional is None or notional > ctx.account.buying_power:
-        return CheckResult(
-            "buying_power", False, f"buying power is {_money(ctx.account.buying_power)}"
-        )
+    spendable = _spendable(ctx)
+    if notional is None or notional > spendable:
+        what = "cash (crypto can't be bought on margin)" if ctx.is_crypto else "buying power"
+        return CheckResult("buying_power", False, f"{what} is {_money(spendable)}")
     return CheckResult("buying_power", True)
 
 
@@ -661,6 +710,31 @@ def check_options_exposure(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     return CheckResult("options_exposure", True, f"long options {pct:.1f}% of equity")
 
 
+def check_crypto(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """Crypto only: no short selling, and all crypto together capped at max_crypto_pct."""
+    if not ctx.is_crypto:
+        return CheckResult("crypto", True, "not crypto")
+    i = ctx.intent
+    held = ctx.held_quantity(i.instrument.symbol)
+    if i.side is Side.SELL:
+        if i.quantity > held:
+            return CheckResult(
+                "crypto", False, f"holding {held.normalize():f}; crypto can't be sold short"
+            )
+        return CheckResult("crypto", True, f"sells {i.quantity.normalize():f} of {held:f}")
+    notional, equity = ctx.notional, ctx.account.equity
+    if notional is None or equity <= 0:
+        return CheckResult("crypto", False, "cannot value the order")
+    pct = (_crypto_exposure(ctx) + notional) / equity * 100
+    if pct > limits.max_crypto_pct:
+        return CheckResult(
+            "crypto",
+            False,
+            f"crypto would be {pct:.1f}% of equity; the limit is {limits.max_crypto_pct}%",
+        )
+    return CheckResult("crypto", True, f"crypto {pct:.1f}% of equity")
+
+
 def check_orders_per_day(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     if ctx.orders_today >= limits.max_orders_per_day:
         return CheckResult(
@@ -715,6 +789,7 @@ BUILTIN_RULES: tuple[RiskRule, ...] = (
     check_position_size,
     check_option,
     check_options_exposure,
+    check_crypto,
     check_open_positions,
     check_orders_per_day,
     check_daily_loss,

@@ -509,3 +509,56 @@ def test_options_orders_and_positions():
     (pos,) = a.positions()
     assert pos.instrument.option is not None and pos.market_value == D(500)
     assert a.account().cash == D(100000) - D(520)
+
+
+# -- crypto ---------------------------------------------------------------------------------
+
+
+def crypto_fake():
+    fake = FakeAlpaca(AAPL=100)
+    fake.prices["BTC/USD"] = D(60000)
+    return fake
+
+
+def test_crypto_quotes_and_bars_use_the_crypto_api():
+    from opentrader.core import resolve_instrument
+
+    a, fake = adapter(crypto_fake())
+    btc = resolve_instrument("BTC/USD")
+    q = a.quote(btc)
+    assert (q.bid, q.ask, q.last) == (D(59995), D(60005), D(60000))
+    bars = a.bars(btc, Timeframe.D1, datetime(2026, 10, 1, tzinfo=UTC), fake.now)
+    assert len(bars) == 3 and bars[-1].close == D(60005)
+    paths = {r.url.path for r in fake.requests}
+    assert {"/v1beta3/crypto/us/snapshots", "/v1beta3/crypto/us/bars"} <= paths
+    assert all("feed" not in r.url.params for r in fake.requests if "crypto" in r.url.path)
+
+
+def test_crypto_orders_are_gtc_fractions_and_positions_read_back_as_pairs():
+    from opentrader.core import AssetClass, resolve_instrument
+
+    a, fake = adapter(crypto_fake())
+    intent = OrderIntent("alpaca:paper", resolve_instrument("btc-usd"), Side.BUY, D("0.015"))
+    order = a.submit(contract_approval(intent))
+    assert order.status is OrderStatus.FILLED
+    body = json.loads(fake.requests[-1].content)
+    assert body["symbol"] == "BTC/USD" and body["qty"] == "0.015"
+    assert body["time_in_force"] == "gtc"  # a day order would be refused
+    (pos,) = a.positions()
+    assert pos.instrument.symbol == "BTC/USD" and pos.instrument.asset_class is AssetClass.CRYPTO
+    assert pos.quantity == D("0.015")
+    listed = [o for o in a.orders() if o.intent.instrument.asset_class is AssetClass.CRYPTO]
+    assert listed and listed[0].intent.instrument.symbol == "BTC/USD"
+    bracket = dataclasses.replace(intent, order_type=OrderType.LIMIT, limit_price=D(60000))
+    bracket = dataclasses.replace(bracket, stop_loss=D(55000))
+    with pytest.raises(ValueError, match="no stop-loss"):
+        a.submit(contract_approval(bracket))
+
+
+def test_non_usd_crypto_positions_are_skipped():
+    for row in ({"symbol": "ETHBTC"}, {"symbol": "BTCUSDT"}):
+        with pytest.raises(ValueError):
+            AlpacaAdapter._instrument({**row, "asset_class": "crypto"})
+    assert AlpacaAdapter._instrument({"symbol": "ETHUSD", "asset_class": "crypto"}).symbol == (
+        "ETH/USD"
+    )
