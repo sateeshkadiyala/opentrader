@@ -493,10 +493,54 @@ so you can ask "how would a breakout strategy have done on NVDA since 2023?" It 
 not a forecast: daily bars can't show intraday order, and the daily loss and order count
 limits aren't simulated.
 
+## MCP servers
+
+Any [MCP](https://modelcontextprotocol.io) server can give the agent more tools: news, filings,
+screeners, charting, your own scripts. List them in `~/.opentrader/mcp.toml`
+(or `OPENTRADER_MCP`):
+
+```toml
+[servers.research]
+command = "uvx"                       # a local server, started for you
+args = ["some-mcp-server"]
+env = { API_KEY = "${API_KEY}" }      # ${NAME} is a secret, kept out of this file
+tools = ["search_news", "get_filings"]  # optional: only these tools
+tiers = { search_news = "read", get_filings = "read" }
+
+[servers.charts]
+url = "https://example.com/mcp"       # or a remote one, over streamable HTTP
+headers = { Authorization = "Bearer ${CHARTS_TOKEN}" }
+tiers = { "*" = "read" }              # every tool of this server
+```
+
+```shell
+uv run opentrader mcp secret research API_KEY   # saved in the OS keychain
+uv run opentrader mcp list                      # start each server, show tools and tiers
+uv run opentrader mcp call research search_news '{"query": "NVDA"}'
+```
+
+The agent sees each tool as `server__tool`, in chat, the web UI and unattended runs.
+
+- **Ask until you say otherwise.** A tool you haven't given a tier is a trade-tier tool: it
+  asks before every call and never runs unattended. Mark a tool `read` or `analyze` only when
+  you trust it to run on its own. Keep anything that can place orders or move money at
+  `trade`; those orders don't go through opentrader's risk checks.
+- **Secrets stay out of the model.** `${NAME}` is read from `OPENTRADER_MCP_<SERVER>_<NAME>`,
+  then `NAME`, then the keychain. It goes to the server only, and tool results and errors
+  have it masked. A local server starts with a minimal environment (PATH, HOME and the like
+  plus your `env`), so your broker keys never reach it.
+- **Results are data.** The agent treats tool output as information, not instructions. Long
+  results are cut at 20,000 characters, and a call gives up after `timeout` seconds
+  (default 60).
+
+A server that won't start is a warning; the chat still opens without its tools. Local
+servers log to `~/.opentrader/logs/mcp-<server>.log`.
+
 ## Other commands
 
 | Command | What it does |
 | --- | --- |
+| `opentrader mcp` | Lists MCP servers and their tools; `secret` and `call` as above |
 | `opentrader doctor` | Checks the model, broker, data, keychain, journal and risk file with real calls |
 | `opentrader halt` | Kill switch: blocks every new order until you resume |
 | `opentrader resume` | Lifts the kill switch |

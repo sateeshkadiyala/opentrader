@@ -50,6 +50,15 @@ from .connectors import (
     store_credentials,
 )
 from .connectors.credentials import env_names
+from .connectors.mcp import (
+    KEYRING_SERVICE,
+    McpBridge,
+    McpConfigError,
+    find_secret,
+    load_mcp_config,
+    secret_keychain_user,
+    shared_bridge,
+)
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, Side, Timeframe
 from .core.options import OptionsDataPort, describe_contract
@@ -114,6 +123,29 @@ def home() -> Path:
 
 def halt_path() -> Path:
     return home() / "HALT"
+
+
+def mcp_path() -> Path:
+    """The MCP bridge's server list (env OPENTRADER_MCP, default ~/.opentrader/mcp.toml)."""
+    return Path(os.environ.get("OPENTRADER_MCP") or home() / "mcp.toml").expanduser()
+
+
+def mcp_tools() -> list[Callable[..., Any]]:
+    """Tools from the servers in mcp.toml. A broken file or a server that will not start is a
+    warning, not a reason to refuse the chat: trading works without them."""
+    path = mcp_path()
+    if not path.exists():
+        return []
+    try:
+        bridge = shared_bridge(path, home() / "logs")
+    except McpConfigError as exc:
+        print(f"warning: MCP bridge off: {exc}", file=sys.stderr)
+        return []
+    if not bridge.warned:
+        bridge.warned = True
+        for name, error in bridge.errors().items():
+            print(f"warning: MCP server {name} is off: {error}", file=sys.stderr)
+    return list(bridge.tools())
 
 
 def build_registry(
@@ -396,6 +428,7 @@ def build_desk(
         )
     if skills:
         registry.register_all(skill_tools(skills))
+    registry.register_all(mcp_tools())
     if playbook is not None and playbook.tools is not None:
         wanted = set(playbook.tools) | ({"load_skill", "read_skill_file"} if skills else set())
         missing = sorted(set(playbook.tools) - set(registry.names()))
@@ -616,6 +649,141 @@ def disconnect(ref: str) -> int:
         for line in forget(parsed.account or "default"):
             print(line)
     return status
+
+
+def _load_mcp() -> list[Any] | None:
+    path = mcp_path()
+    try:
+        servers = load_mcp_config(path)
+    except McpConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+    if not servers:
+        print(f"No MCP servers in {path}. Add one like this:\n")
+        print(MCP_EXAMPLE)
+    return servers
+
+
+MCP_EXAMPLE = """\
+[servers.research]
+command = "uvx"                      # or url = "https://.../mcp"
+args = ["some-mcp-server"]
+env = { API_KEY = "${API_KEY}" }     # then: opentrader mcp secret research API_KEY
+tiers = { search_news = "read" }     # tools without a tier ask before every call"""
+
+
+def list_mcp() -> int:
+    """Start every server in mcp.toml and show its tools and the tier each one runs at."""
+    servers = _load_mcp()
+    if not servers:
+        return 0 if servers is not None else 2
+    print(f"MCP servers in {mcp_path()}")
+    bridge = McpBridge(servers, log_dir=home() / "logs").start()
+    try:
+        skipped = bridge.skipped()
+        failed = 0
+        for name, state in bridge.states.items():
+            where = state.config.command or state.config.url
+            print(f"\n{name} ({state.config.transport}: {where})")
+            if state.error:
+                failed += 1
+                print(f"  off: {state.error}")
+                continue
+            tools = {t.__name__: t for t in bridge.tools() if t.server == name}
+            for info in state.tools:
+                full = f"{name}__{info['name']}"
+                if full in tools:
+                    tier = state.config.tier_for(info["name"])
+                    note = "asks every time" if tier is Tier.TRADE else "runs without asking"
+                    if tier is Tier.TRADE and info["read_only_hint"]:
+                        note += "; the server says it only reads"
+                    print(f"  {full:<40} {tier.value:<8} {note}")
+                elif info["name"] in skipped.get(name, []):
+                    print(f"  {info['name']:<40} skipped: the name has characters tools cannot use")
+                else:
+                    print(f"  {info['name']:<40} not in this server's tools list")
+        print(
+            "\nSet a tool's tier under its server, such as "
+            'tiers = { search_news = "read" }. Tiers: read, analyze, notify, trade.\n'
+            "A tool that can place orders or move money anywhere should stay trade."
+        )
+        return 1 if failed else 0
+    finally:
+        bridge.close()
+
+
+def mcp_secret(server: str, name: str, delete: bool = False) -> int:
+    """Save (or remove) a ${NAME} secret for one MCP server in the OS keychain."""
+    servers = _load_mcp()
+    if servers is None:
+        return 2
+    match = next((s for s in servers if s.name == server), None)
+    if match is None:
+        print(f"error: no server {server!r} in {mcp_path()}", file=sys.stderr)
+        return 2
+    if name not in match.secret_names():
+        listed = ", ".join(match.secret_names()) or "none"
+        print(f"error: {server} does not use ${{{name}}} (its secrets: {listed})", file=sys.stderr)
+        return 2
+    try:
+        keychain = require_keychain()
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}; set it in the environment instead", file=sys.stderr)
+        return 1
+    user = secret_keychain_user(server, name)
+    if delete:
+        try:
+            keychain.delete_password(KEYRING_SERVICE, user)
+        except Exception:
+            print(f"Nothing was saved for {server} {name}.")
+            return 0
+        print(f"Removed {server} {name} from the OS keychain.")
+        return 0
+    value = getpass.getpass(f"{name} for {server} (hidden): ").strip()
+    if not value:
+        print("Nothing entered; nothing saved.")
+        return 1
+    try:
+        keychain.set_password(KEYRING_SERVICE, user, value)
+    except Exception as exc:
+        print(f"error: could not write to the OS keychain: {exc}", file=sys.stderr)
+        return 1
+    print(f"Saved {name} for {server} in the OS keychain.")
+    _, source = find_secret(server, name, os.environ, None)
+    if source:
+        print(f"note: {source} is set in the environment and is used instead.")
+    return 0
+
+
+def mcp_call(server: str, tool_name: str, arguments: str) -> int:
+    """Run one MCP tool by hand, to see what the agent would get."""
+    try:
+        args = json.loads(arguments or "{}")
+    except json.JSONDecodeError as exc:
+        print(f"error: arguments must be a JSON object: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(args, dict):
+        print("error: arguments must be a JSON object", file=sys.stderr)
+        return 2
+    servers = _load_mcp()
+    if servers is None:
+        return 2
+    match = [s for s in servers if s.name == server]
+    if not match:
+        print(f"error: no server {server!r} in {mcp_path()}", file=sys.stderr)
+        return 2
+    bridge = McpBridge(match, log_dir=home() / "logs").start()
+    try:
+        if bridge.errors():
+            print(f"error: {server} is off: {bridge.errors()[server]}", file=sys.stderr)
+            return 1
+        print(bridge.call(server, tool_name, args))
+        return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        bridge.close()
 
 
 def _ports(connector: Any) -> str:
@@ -2431,6 +2599,18 @@ def main(argv: list[str] | None = None) -> int:
         help="check a connector account's credentials with one real call; can repeat",
     )
 
+    mcp_cmd = sub.add_parser("mcp", help="tools from MCP servers listed in mcp.toml")
+    mcp_sub = mcp_cmd.add_subparsers(dest="mcp_command")
+    mcp_sub.add_parser("list", help="start each server and show its tools and their tiers")
+    mcp_secret_cmd = mcp_sub.add_parser("secret", help="save a server's ${NAME} in the keychain")
+    mcp_secret_cmd.add_argument("server")
+    mcp_secret_cmd.add_argument("name", help="the NAME in ${NAME}")
+    mcp_secret_cmd.add_argument("--delete", action="store_true", help="remove it instead")
+    mcp_call_cmd = mcp_sub.add_parser("call", help="run one tool by hand")
+    mcp_call_cmd.add_argument("server")
+    mcp_call_cmd.add_argument("tool", help="the server's own tool name, such as search_news")
+    mcp_call_cmd.add_argument("arguments", nargs="?", default="{}", help="a JSON object")
+
     rules_cmd = sub.add_parser("rules", help="list, add or revoke standing approval rules")
     rules_cmd.add_argument("--journal", default=journal_default)
     rules_cmd.add_argument("--all", action="store_true", help="include revoked and expired rules")
@@ -2662,6 +2842,12 @@ def main(argv: list[str] | None = None) -> int:
         return disconnect(args.ref)
     if args.command == "connectors":
         return check_connectors(args.check) if args.check else list_connectors()
+    if args.command == "mcp":
+        if args.mcp_command == "secret":
+            return mcp_secret(args.server, args.name, args.delete)
+        if args.mcp_command == "call":
+            return mcp_call(args.server, args.tool, args.arguments)
+        return list_mcp()
     if args.command == "rules":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         if args.rules_command == "add":
