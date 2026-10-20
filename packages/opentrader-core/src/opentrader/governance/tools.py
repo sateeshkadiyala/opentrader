@@ -10,6 +10,7 @@ from ..connectors.tools import instrument, to_jsonable
 from ..core.models import AssetClass, OrderIntent, OrderType, Side, TimeInForce
 from ..tools.registry import Tier, tool
 from .gate import OrderGate, ProposalResult
+from .live import LiveAccounts
 
 # Trade tools whose approval happens inside the gate, after the risk checks.
 GATE_APPROVED = frozenset({"propose_order", "propose_option_order"})
@@ -168,7 +169,7 @@ def trade_tools(
             stop_loss: The planned buy's stop-loss price.
             limit_price: The planned buy's limit price; leave out for a market buy.
         """
-        limits = gate.risk.limits
+        limits = gate.limits_for(account_ref)
         equity = gate.broker.account().equity
         cents = Decimal("0.01")
         out: dict[str, Any] = {
@@ -180,6 +181,13 @@ def trade_tools(
             "max_open_positions": limits.max_open_positions,
             "max_orders_per_day": limits.max_orders_per_day,
         }
+        if gate.broker.mode != "paper":
+            on = LiveAccounts(gate.journal).get(account_ref) is not None
+            out["live_account"] = (
+                "real money; every order asks the user"
+                if on
+                else "real money, but live trading is not turned on: orders will be blocked"
+            )
         if AssetClass.OPTION in limits.asset_classes:
             out["options"] = {
                 "max_long_premium": (equity * limits.max_options_pct / 100).quantize(cents),

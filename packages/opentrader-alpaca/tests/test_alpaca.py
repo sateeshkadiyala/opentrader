@@ -170,7 +170,7 @@ def test_zero_prices_mean_no_quote():
         a.quote(AAPL)
 
 
-def test_connector_registers_resolves_credentials_and_refuses_live():
+def test_connector_registers_resolves_credentials_and_opens_live_on_the_live_endpoint():
     fake = FakeAlpaca(AAPL=100)
     reg = ConnectorRegistry()
     reg.register(AlpacaConnector(transport=fake.transport))
@@ -180,8 +180,11 @@ def test_connector_registers_resolves_credentials_and_refuses_live():
     assert broker.account().account_ref == "alpaca:paper"
     # No account label: the default keychain entries, so the default account ref too.
     assert reg.open("alpaca", creds, "paper").account().account_ref == "alpaca:default"
-    with pytest.raises(Exception, match="live"):
-        reg.open("alpaca:live", creds, "live")
+    live = reg.open("alpaca:live", creds, "live", account="live")
+    assert live.mode == "live" and broker.mode == "paper"
+    assert str(live._trading.base_url).startswith("https://api.alpaca.markets")
+    assert str(broker._trading.base_url).startswith("https://paper-api.alpaca.markets")
+    assert live.account().account_number == "PA3FAKE0001"
     with pytest.raises(MissingCredentialsError):
         resolve_credentials(AlpacaConnector.descriptor, "paper", environ={}, keyring_get=None)
 

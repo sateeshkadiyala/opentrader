@@ -1,8 +1,9 @@
 """Alpaca for opentrader: one adapter serving the broker and market data ports.
 
 Talks to Alpaca's REST APIs directly with httpx: the trading API for the account, positions
-and orders, and the market data API for snapshots and bars. Phase 1 is paper only, so the
-connector refuses live mode and always uses the paper trading endpoint.
+and orders, and the market data API for snapshots and bars. `alpaca:paper` (or any other
+account name) uses the paper trading endpoint; `alpaca:live` uses the live one, with its own
+keys, and its orders are blocked until `opentrader live enable alpaca:live`.
 
 Options: contracts trade by OCC symbol as day orders, with no brackets. Chains and contract
 quotes come from the options data API; the free plan's feed is "indicative" (delayed and
@@ -52,6 +53,7 @@ from opentrader.core import (
 log = logging.getLogger(__name__)
 
 PAPER_URL = "https://paper-api.alpaca.markets"
+LIVE_URL = "https://api.alpaca.markets"
 OPTION_FEEDS = {"iex": "indicative", "sip": "opra"}  # the options feed each stock plan gets
 DATA_URL = "https://data.alpaca.markets"
 CRYPTO_DATA = "/v1beta3/crypto/us"
@@ -158,7 +160,9 @@ class AlpacaAdapter:
         data_url: str = DATA_URL,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 15.0,
+        mode: Literal["paper", "live"] = "paper",
     ) -> None:
+        self.mode = mode
         headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
         self._trading = httpx.Client(
             base_url=trading_url, headers=headers, transport=transport, timeout=timeout
@@ -195,6 +199,7 @@ class AlpacaAdapter:
             _dec(a.get("cash")) or Decimal(0),
             _dec(a.get("equity")) or Decimal(0),
             _dec(a.get("buying_power")) or Decimal(0),
+            account_number=a.get("account_number") or None,
         )
 
     def positions(self) -> list[Position]:
@@ -596,7 +601,7 @@ class AlpacaConnector:
         title="Alpaca",
         ports=frozenset({Port.BROKER, Port.MARKET_DATA}),
         asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO}),
-        modes=frozenset({"paper"}),  # live trading is not enabled in phase 1
+        modes=frozenset({"paper", "live"}),  # live: alpaca:live, then `opentrader live enable`
         auth_fields=(
             AuthField("key_id", "API key ID", env=("APCA_API_KEY_ID",)),
             AuthField("secret_key", "API secret key", secret=True, env=("APCA_API_SECRET_KEY",)),
@@ -607,8 +612,8 @@ class AlpacaConnector:
                 help="iex (free, default) or sip (paid plans)",
             ),
         ),
-        description="US stocks, options and crypto: paper account, positions, orders, quotes, "
-        "bars and option chains.",
+        description="US stocks, options and crypto: paper or live account, positions, orders, "
+        "quotes, bars and option chains.",
         docs_url="https://docs.alpaca.markets/",
     )
 
@@ -616,14 +621,14 @@ class AlpacaConnector:
         self._transport = transport  # tests inject a fake Alpaca here
 
     def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> AlpacaAdapter:
-        if mode != "paper":
-            raise ValueError("the Alpaca connector supports paper accounts only for now")
         return AlpacaAdapter(
             credentials["key_id"],
             credentials["secret_key"],
             account_label=context.get("account") or "default",  # the keychain uses the same
             feed=credentials.get("feed") or "iex",
+            trading_url=LIVE_URL if mode == "live" else PAPER_URL,
             transport=self._transport,
+            mode=mode,
         )
 
     def validate(
@@ -637,7 +642,7 @@ class AlpacaConnector:
         if raw.get("trading_blocked") or raw.get("account_blocked"):
             return ValidationResult(ok=False, error="this Alpaca account is blocked from trading")
         return ValidationResult(
-            ok=True, identity=f"Alpaca paper account {raw.get('account_number', '')}".strip()
+            ok=True, identity=f"Alpaca {mode} account {raw.get('account_number', '')}".strip()
         )
 
 

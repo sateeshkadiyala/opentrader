@@ -116,6 +116,7 @@ class Account:
     cash: Decimal
     equity: Decimal
     buying_power: Decimal
+    account_number: str | None = None  # the broker's own number, where it gives one
 
 
 @dataclass(frozen=True)

@@ -187,7 +187,7 @@ def test_playbook_limits_only_tighten():
     )
     assert RiskLimits().tightened({"symbols": ["SPY"]}).symbols == {"SPY"}
     assert RiskLimits(allow_live=True).tightened({"allow_live": False}).allow_live is False
-    assert RiskLimits().tightened({"allow_live": True}).allow_live is False
+    assert RiskLimits(allow_live=False).tightened({"allow_live": True}).allow_live is False
     with pytest.raises(ValueError, match="do not overlap"):
         base.tightened({"symbols": ["TSLA"]})
     with pytest.raises(ValueError, match="unknown risk settings"):

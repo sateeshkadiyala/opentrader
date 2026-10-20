@@ -4,8 +4,9 @@ An open-source agent harness for traders: one AI assistant that works across you
 market data, signal sources and charting tools, with a risk engine and approval gate between
 the model and your money.
 
-Status: early development (phase 1). Paper trading only: the built-in simulator or an
-[Alpaca](https://alpaca.markets) paper account.
+Status: early development. Paper trading by default: the built-in simulator, an
+[Alpaca](https://alpaca.markets) paper account or an Interactive Brokers paper account. Live
+trading is off until you turn it on for one account ([Live trading](#live-trading)).
 
 ## Try it
 
@@ -82,7 +83,38 @@ uv run opentrader chat --broker alpaca:paper     # quotes and bars come from Alp
 `connect` makes one call to Alpaca first and saves nothing if the keys are refused. The secret
 is typed without echo. Instead of the keychain you can export `APCA_API_KEY_ID` and
 `APCA_API_SECRET_KEY`; environment variables win over the keychain. Credentials are passed to
-the connector only; the model never sees them. Live accounts are refused for now.
+the connector only; the model never sees them. For a live account, see
+[Live trading](#live-trading).
+
+## Live trading
+
+Live trading is off for every account until you turn it on for one. With Alpaca:
+
+```shell
+uv run opentrader connect alpaca:live            # your live API keys, kept apart from paper
+uv run opentrader live enable alpaca:live        # shows the account, asks you to type its number
+uv run opentrader chat --broker alpaca:live
+uv run opentrader live                           # accounts live trading is on for
+uv run opentrader live disable alpaca:live       # blocks its orders again
+```
+
+A broker ref whose account is `live` (or starts with `live-`, such as `alpaca:live-ira`) opens
+the broker's real-money account. Until `live enable`, every order there is blocked. After it:
+
+- **Caps of its own.** Each order is at most $1,000 and the account places at most 5 a day,
+  on top of everything in `risk.toml`. Set them with `--max-order` (up to $25,000) and
+  `--max-orders-per-day` (up to 50). The agent sizes trades to them.
+- **Only that account.** The account number the broker reported is saved. If the same ref
+  later signs in to a different account, its orders are blocked.
+- **Every order asks you.** In the terminal you type `live`; in the web UI you tick Real
+  money. Standing rules never approve a live order, unattended runs only queue them, a
+  Telegram tap can't place one, and `inbox approve --yes` doesn't either.
+- **In the journal.** Turning it on and off is recorded with the caps, so use the same
+  journal (`OPENTRADER_JOURNAL`) for `live enable` as for trading. Without one, live orders
+  stay blocked. The model has no tool for any of this.
+
+`allow_live = false` in `risk.toml` or a playbook turns live trading off everywhere, even for
+accounts you turned it on for. Interactive Brokers is still paper only.
 
 ## Interactive Brokers paper trading
 
@@ -630,6 +662,7 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | `opentrader resume` | Lifts the kill switch |
 | `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |
 | `opentrader rules` | Lists standing approval rules; `add` and `revoke` change them |
+| `opentrader live` | Accounts live trading is on for; `enable` and `disable` change them |
 | `opentrader inbox` | Tickets from unattended runs; `approve` and `decline` them, `--all` for history |
 | `opentrader signal` / `run` / `jobs` | Hand over a trade idea, run signals and jobs unattended, list jobs |
 | `opentrader alerts` | TradingView alerts that can send signals; `add` and `revoke` change them |

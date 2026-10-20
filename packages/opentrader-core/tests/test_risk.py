@@ -64,9 +64,20 @@ def test_kill_switch_from_config_or_halt_file():
     assert "kill_switch" in failures(ctx(halted=True))
 
 
-def test_live_account_blocked_unless_enabled():
-    assert "account_mode" in failures(ctx(mode="live"))
-    assert "account_mode" not in failures(ctx(mode="live"), allow_live=True)
+def test_live_account_blocked_unless_turned_on_for_that_account():
+    from opentrader.governance import LiveAccount
+
+    on = LiveAccount("paper:main", "N1", D("1000"), 5, NOON_ET, "user:local")
+    numbered = Account("paper:main", "USD", D(1), D(1), D(1), account_number="N1")
+    assert "not on for paper:main" in failures(ctx(mode="live"))["account_mode"]
+    assert "account_mode" not in failures(ctx(mode="live", live=on, account=numbered))
+    assert (
+        "allow_live"
+        in failures(ctx(mode="live", live=on, account=numbered), allow_live=False)["account_mode"]
+    )
+    other = dataclasses.replace(numbered, account_number="N2")
+    assert "N1" in failures(ctx(mode="live", live=on, account=other))["account_mode"]
+    assert "account_mode" not in failures(ctx(), allow_live=False)  # paper never needs it
 
 
 def test_instrument_allow_and_block_lists():

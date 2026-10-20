@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import __version__
 from .backtest import (
@@ -69,6 +69,7 @@ from .governance import (
     GATE_APPROVED,
     HARD_LIMITS,
     HARD_MAX_AUTO_NOTIONAL,
+    LiveAccounts,
     MarketCalendar,
     OrderGate,
     ProposalResult,
@@ -76,9 +77,13 @@ from .governance import (
     StandingRule,
     StandingRules,
     Ticket,
+    is_live_ref,
     trade_tools,
 )
 from .governance.calendar import MARKET_TZ
+from .governance.live import DEFAULT_MAX_ORDER as DEFAULT_LIVE_MAX_ORDER
+from .governance.live import DEFAULT_MAX_ORDERS_PER_DAY as DEFAULT_LIVE_ORDERS_PER_DAY
+from .governance.live import HARD_MAX_ORDER as HARD_LIVE_MAX_ORDER
 from .journal import Journal, JournalEvent, results_tools, trade_results
 from .journal.results import Summary
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
@@ -181,7 +186,12 @@ def _open(connectors: ConnectorRegistry, ref: str, explicit: dict[str, str], **c
     parsed = ConnectorRef.parse(ref)
     descriptor = connectors.get(parsed.connector).descriptor
     creds = resolve_credentials(descriptor, parsed.account, explicit)
-    return connectors.open(parsed, creds, "paper", account=parsed.account, **context)
+    return connectors.open(parsed, creds, ref_mode(parsed), account=parsed.account, **context)
+
+
+def ref_mode(ref: ConnectorRef) -> Literal["paper", "live"]:
+    """A ref whose account is `live` (or `live-...`) opens the real-money account."""
+    return "live" if is_live_ref(str(ref)) else "paper"
 
 
 def open_connectors(
@@ -190,7 +200,8 @@ def open_connectors(
     paper_state: str | None,
     broker_ref: str = DEFAULT_BROKER,
 ) -> tuple[MarketDataPort | None, BrokerPort | None]:
-    """Open the market data feed and the broker. Phase 1 trades on paper accounts only.
+    """Open the market data feed and the broker. A `:live` broker ref opens a real-money
+    account, whose orders stay blocked until `opentrader live enable` turns it on.
 
     With no data feed named, a broker that also serves market data (Alpaca) is used for both;
     otherwise the default feed is Yahoo Finance.
@@ -272,6 +283,13 @@ def format_ticket(ticket: Ticket) -> str:
 
 def ask_ticket(ticket: Ticket) -> bool:
     print("\n" + format_ticket(ticket))
+    if ticket.mode == "live":
+        print(f"  LIVE ORDER: real money in {ticket.intent.account_ref}.")
+        try:
+            return input("  Type live to place it, anything else to decline: ").strip() == "live"
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
     return _confirm("  Place this order? [y/N] ")
 
 
@@ -574,8 +592,9 @@ def connect(ref: str, check: bool = True) -> int:
         return 2
     parsed, connector = found
     desc = connector.descriptor
-    if "paper" not in desc.modes:
-        print(f"error: {desc.title} has no paper mode; paper accounts only", file=sys.stderr)
+    mode = ref_mode(parsed)
+    if mode not in desc.modes:
+        print(f"error: {desc.title} has no {mode} mode", file=sys.stderr)
         return 2
     if not any(f.required or f.secret for f in desc.auth_fields):
         print(f"{desc.title} needs no keys; use it with: {_usage(parsed, connector)}")
@@ -605,7 +624,7 @@ def connect(ref: str, check: bool = True) -> int:
         return 1
     if check:
         try:
-            result = connector.validate(values, "paper", account=parsed.account or "default")
+            result = connector.validate(values, mode, account=parsed.account or "default")
         except Exception as exc:
             result = None
             error = f"{type(exc).__name__}: {exc}"
@@ -947,7 +966,7 @@ def check_connector(connectors: ConnectorRegistry, ref: str) -> bool:
     try:
         # a check never asks for anything (a login code, say); connect is where that happens
         result = connector.validate(
-            creds, "paper", account=parsed.account or "default", interactive=False
+            creds, ref_mode(parsed), account=parsed.account or "default", interactive=False
         )
     except Exception as exc:
         print(f"  check: failed, {type(exc).__name__}: {exc}")
@@ -1166,6 +1185,85 @@ def show_risk(risk_config: str | None, playbook_name: str | None = None) -> int:
         print("next market holidays")
         for line in upcoming:
             print(f"  {line}")
+    return 0
+
+
+def live_accounts(journal_path: str, args: argparse.Namespace) -> int:
+    """`opentrader live`: list, turn on or turn off live trading for one account."""
+    if not journal_path:
+        print(
+            "error: live trading is turned on in the journal, which is off; set --journal or "
+            "OPENTRADER_JOURNAL",
+            file=sys.stderr,
+        )
+        return 2
+    accounts = LiveAccounts(Journal(journal_path))
+    if args.live_command == "disable":
+        if accounts.disable(args.ref):
+            print(f"Live trading is off for {args.ref}; its orders are blocked again.")
+        else:
+            print(f"Live trading was not on for {args.ref}.")
+        return 0
+    if args.live_command == "enable":
+        return _enable_live(accounts, args)
+    found = accounts.all()
+    if not found:
+        print("Live trading is off for every account; orders on live accounts are blocked.")
+        print("Turn it on for one with: opentrader live enable alpaca:live")
+        return 0
+    for a in found:
+        print(f"  {a.describe()}, since {a.enabled_at:%Y-%m-%d %H:%M} UTC")
+    print("Turn one off with: opentrader live disable <ref>")
+    return 0
+
+
+def _enable_live(accounts: LiveAccounts, args: argparse.Namespace) -> int:
+    ref = args.ref
+    if not is_live_ref(ref):
+        print(
+            f"error: {ref} is not a live account; live refs end in :live, such as alpaca:live",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        max_order = Decimal(str(args.max_order))
+        per_day = int(args.max_orders_per_day)
+    except (InvalidOperation, ValueError):
+        print("error: --max-order and --max-orders-per-day must be numbers", file=sys.stderr)
+        return 2
+    try:
+        broker = _open(connector_registry(), ref, {})
+        account = broker.account()
+    except Exception as exc:
+        print(f"error: could not open {ref}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    if getattr(broker, "mode", "paper") != "live":
+        print(f"error: {ref} opened a paper account; nothing to turn on", file=sys.stderr)
+        return 2
+    number = account.account_number
+    print(f"{ref} is a REAL-MONEY account: {number or 'no account number given'}")
+    print(f"  equity ${account.equity:,.2f}, cash ${account.cash:,.2f}")
+    print("Turning live trading on lets the agent propose orders here. Each order:")
+    print(f"  - is at most ${max_order:,.2f} and one of at most {per_day} a day,")
+    print("    on top of every limit in risk.toml;")
+    print("  - asks you first: type live in the terminal, or tick Real money in the web UI;")
+    print("  - is never approved by a standing rule, an unattended run or a Telegram tap.")
+    expected = number or "live"
+    try:
+        typed = input(f"Type {expected} to turn it on: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        typed = ""
+    if typed != expected:
+        print("Not turned on.")
+        return 1
+    try:
+        found = accounts.enable(ref, number, max_order, per_day)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Live trading is on: {found.describe()}.")
+    print(f"Turn it off with: opentrader live disable {ref}")
     return 0
 
 
@@ -1765,15 +1863,18 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
     except SetupError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    lost: list[str] = []
     if args.yes:
 
         def approve(ticket: Ticket) -> bool:
             print("\n" + format_ticket(ticket))
+            if ticket.mode == "live":
+                lost.append("a live order is never approved by --yes; run it without --yes")
+                return False
             return True
     else:
         approve = ask_ticket
     print(f"checking {item.ticket_id} again with current prices")
-    lost: list[str] = []
     result = place_ticket(inbox, gate, item, "user:local", approve, lost)
     if result is None:
         print(f"error: ticket {item.ticket_id} is being placed elsewhere", file=sys.stderr)
@@ -1831,9 +1932,10 @@ def place_ticket(
 
 def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> PlaceTicket:
     """What an Approve tap does: the same re-check as `inbox approve`, approved by the tap
-    unless the price moved too far from the one the user saw."""
+    unless the price moved too far from the one the user saw. A live ticket is placed only
+    with `live_ok` (the web UI's Real money box), never from a Telegram tap."""
 
-    def place(item: InboxItem, by: str) -> str:
+    def place(item: InboxItem, by: str, live_ok: bool = False) -> str:
         try:
             gate = _inbox_gate(args, journal, item)
         except SetupError as exc:
@@ -1841,6 +1943,13 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
         moved: list[str] = []
 
         def approve(ticket: Ticket) -> bool:
+            if ticket.mode == "live" and not live_ok:
+                # a phone tap is too easy for real money; the web UI asks for a ticked box
+                moved.append(
+                    "it's a live order (real money); approve it in the web UI with Real money "
+                    "ticked, or with `opentrader inbox approve`"
+                )
+                return False
             # market prices, not order prices: a limit ticket's limit never moves
             why = drifted(item.ref_price or item.est_price, ticket.ref_price or ticket.est_price)
             if why:
@@ -1848,7 +1957,10 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
             return why is None
 
         try:
-            result = place_ticket(inbox, gate, item, by, approve, moved)
+            # its own list: a ticket refused here is released for the next try, while one
+            # that expired or was taken elsewhere is not
+            lost: list[str] = []
+            result = place_ticket(inbox, gate, item, by, approve, lost)
         except Exception as exc:  # the broker refused or is down: the ticket stays
             return f"Not placed, the broker said {type(exc).__name__}: {exc}. Still in the inbox."
         if result is None:
@@ -1856,6 +1968,8 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
         if result.outcome == "submitted" and result.order is not None:
             order = result.order
             return f"Placed: order {order.order_id} is {order.status.value}."
+        if lost:
+            return f"Not placed: {lost[0]}."
         if moved:
             return f"Not placed: {moved[0]}. Still in the inbox."
         return f"Not placed, {result.message}. Still in the inbox."
@@ -2476,9 +2590,11 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             return f"Not cancelled: {type(exc).__name__}: {exc}"
         return f"Order {order.order_id} is {order.status.value}."
 
-    def close(symbol: str) -> str:
+    def close(symbol: str, live_ok: bool = False) -> str:
         try:
             gate = trade_gate()
+            if gate.broker.mode == "live" and not live_ok:
+                return "Not closed: this is a live account; tick Real money to close it."
             position = next(
                 (p for p in gate.broker.positions() if p.instrument.symbol == symbol), None
             )
@@ -2754,6 +2870,25 @@ def main(argv: list[str] | None = None) -> int:
     revoke_cmd = rules_sub.add_parser("revoke", help="remove a standing rule")
     revoke_cmd.add_argument("rule_id")
 
+    live_cmd = sub.add_parser("live", help="list, enable or disable live trading per account")
+    live_cmd.add_argument("--journal", default=journal_default)
+    live_sub = live_cmd.add_subparsers(dest="live_command")
+    live_on = live_sub.add_parser("enable", help="turn on live trading for one account")
+    live_on.add_argument("ref", help="the live broker account, such as alpaca:live")
+    live_on.add_argument(
+        "--max-order",
+        default=str(DEFAULT_LIVE_MAX_ORDER),
+        help=f"largest order in dollars (default {DEFAULT_LIVE_MAX_ORDER}, "
+        f"at most {HARD_LIVE_MAX_ORDER})",
+    )
+    live_on.add_argument(
+        "--max-orders-per-day",
+        default=str(DEFAULT_LIVE_ORDERS_PER_DAY),
+        help=f"orders a day (default {DEFAULT_LIVE_ORDERS_PER_DAY})",
+    )
+    live_off = live_sub.add_parser("disable", help="turn live trading off for one account")
+    live_off.add_argument("ref")
+
     sub.add_parser("playbooks", help="list installed playbooks (desk personas)")
     sub.add_parser("skills", help="list installed skills")
 
@@ -2973,6 +3108,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.mcp_command in ("login", "logout"):
             return mcp_login(args.server, logout=args.mcp_command == "logout")
         return list_mcp()
+    if args.command == "live":
+        path = str(Path(args.journal).expanduser()) if args.journal else ""
+        return live_accounts(path, args)
     if args.command == "rules":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         if args.rules_command == "add":
