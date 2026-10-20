@@ -1,0 +1,253 @@
+"""A small in-memory stand-in for ib_async's IB, for tests and offline demos.
+
+It answers the calls the adapter makes with real ib_async objects (Trade, OrderStatus,
+AccountValue, PortfolioItem). Market orders fill at the price; limit orders fill when
+marketable and otherwise stay Submitted; sell stops fill once the price falls to the stop.
+Orders sent with transmit=False wait for the order that transmits them, as TWS does with a
+bracket: the legs stay PreSubmitted until the buy fills, and when one leg fills the other is
+canceled. Resting orders are re-checked whenever trades are listed. Options are prices keyed
+by OCC symbol and cost 100 times their price.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from ib_async import AccountValue, OrderStatus, PortfolioItem, Trade, TradeLogEntry
+
+from opentrader.core import is_option_symbol
+
+
+def _mult(symbol: str) -> int:
+    return 100 if is_option_symbol(symbol) else 1
+
+
+def _key(contract: Any) -> str:
+    if contract.secType == "OPT":
+        return (contract.localSymbol or "").replace(" ", "")
+    return contract.symbol
+
+
+class _Client:
+    def __init__(self, ids: itertools.count) -> None:
+        self._ids = ids
+
+    def getReqId(self) -> int:  # noqa: N802 - ib_async's name
+        return next(self._ids)
+
+
+class FakeIB:
+    def __init__(
+        self,
+        cash: Decimal = Decimal("100000"),
+        accounts: tuple[str, ...] = ("DU1234567",),
+        **prices: float,
+    ) -> None:
+        self.cash = cash
+        self.accounts = list(accounts)
+        self.prices = {s: Decimal(str(p)) for s, p in (prices or {"AAPL": 100}).items()}
+        self.positions: dict[str, tuple[Decimal, Decimal]] = {}  # symbol -> (qty, avg/share)
+        self.contracts: dict[str, Any] = {}
+        self._trades: list[Trade] = []
+        self._waiting: list[Trade] = []  # sent with transmit=False
+        self.connected = False
+        self.refuse = False  # connectAsync fails, as with TWS not running
+        self.taken: set[int] = set()  # client ids another program is connected with
+        self.connects = 0
+        self.client_id = 0
+        self._ids = itertools.count(1)
+        self.client = _Client(self._ids)
+        self._perm = itertools.count(900001)
+
+    # -- connection ----------------------------------------------------------------------
+    async def connectAsync(  # noqa: N802
+        self, host: str = "127.0.0.1", port: int = 7497, clientId: int = 1, timeout: float = 4
+    ) -> FakeIB:
+        await asyncio.sleep(0)
+        if self.refuse:
+            raise ConnectionRefusedError(f"Connect call failed ('{host}', {port})")
+        if clientId in self.taken:  # TWS hangs up and ib_async times out
+            raise TimeoutError()
+        self.connected, self.client_id = True, clientId
+        self.connects += 1
+        return self
+
+    def isConnected(self) -> bool:  # noqa: N802
+        return self.connected
+
+    def disconnect(self) -> None:
+        self.connected = False
+
+    def managedAccounts(self) -> list[str]:  # noqa: N802
+        return list(self.accounts)
+
+    # -- account -------------------------------------------------------------------------
+    def _equity(self) -> Decimal:
+        return self.cash + sum(
+            (self.prices[s] * q * _mult(s) for s, (q, _) in self.positions.items()), Decimal(0)
+        )
+
+    def accountValues(self, account: str = "") -> list[AccountValue]:  # noqa: N802
+        acct = account or self.accounts[0]
+        rows = [
+            ("NetLiquidation", self._equity()),
+            ("TotalCashValue", self.cash),
+            ("BuyingPower", self.cash - self._reserved()),
+        ]
+        out = [AccountValue(acct, tag, str(v), "USD", "") for tag, v in rows]
+        out.append(AccountValue(acct, "NetLiquidation", "1", "BASE", ""))  # ignored
+        return out
+
+    def portfolio(self, account: str = "") -> list[PortfolioItem]:
+        out = []
+        for symbol, (qty, avg) in sorted(self.positions.items()):
+            price = self.prices[symbol]
+            mult = _mult(symbol)
+            out.append(
+                PortfolioItem(
+                    self.contracts[symbol],
+                    float(qty),
+                    float(price),
+                    float(price * qty * mult),
+                    float(avg * mult),  # IBKR's average cost is per contract for options
+                    0.0,
+                    0.0,
+                    account or self.accounts[0],
+                )
+            )
+        return out
+
+    # -- orders --------------------------------------------------------------------------
+    async def qualifyContractsAsync(self, *contracts: Any) -> list[Any]:  # noqa: N802
+        await asyncio.sleep(0)
+        out = []
+        for c in contracts:
+            key = _key(c)
+            if key not in self.prices:
+                out.append(None)
+                continue
+            c.conId = abs(hash(key)) % 10**8
+            if c.secType == "STK":
+                c.primaryExchange = "NASDAQ"
+            self.contracts[key] = c
+            out.append(c)
+        return out
+
+    def trades(self) -> list[Trade]:
+        self._work()
+        return list(self._trades)
+
+    def placeOrder(self, contract: Any, order: Any) -> Trade:  # noqa: N802
+        order.orderId = order.orderId or next(self._ids)
+        order.clientId = self.client_id
+        status = OrderStatus(orderId=order.orderId, status="PendingSubmit")
+        trade = Trade(contract, order, status, [], [TradeLogEntry(self._now(), "PendingSubmit")])
+        self._trades.append(trade)
+        self._waiting.append(trade)
+        if order.transmit:
+            batch, self._waiting = self._waiting, []
+            for t in batch:
+                t.order.permId = next(self._perm)
+                self._accept(t)
+        return trade
+
+    def cancelOrder(self, order: Any) -> None:  # noqa: N802
+        for t in self._trades:
+            if t.order is order and t.orderStatus.status not in OrderStatus.DoneStates:
+                self._set(t, "Cancelled")
+                for child in self._children(t):
+                    if child.orderStatus.status not in OrderStatus.DoneStates:
+                        self._set(child, "Cancelled")
+
+    # -- simulation ----------------------------------------------------------------------
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(UTC)
+
+    def _set(self, trade: Trade, status: str, message: str = "", code: int = 0) -> None:
+        trade.orderStatus.status = status
+        trade.log.append(TradeLogEntry(self._now(), status, message, code))
+
+    def _children(self, trade: Trade) -> list[Trade]:
+        return [
+            t for t in self._trades if t.order.parentId and t.order.parentId == trade.order.orderId
+        ]
+
+    def _reserved(self) -> Decimal:
+        return sum(
+            (
+                Decimal(str(t.order.lmtPrice))
+                * Decimal(str(t.order.totalQuantity))
+                * _mult(_key(t.contract))
+                for t in self._trades
+                if t.order.action == "BUY"
+                and t.order.orderType == "LMT"
+                and t.orderStatus.status in ("Submitted", "PreSubmitted")
+            ),
+            Decimal(0),
+        )
+
+    def _accept(self, trade: Trade) -> None:
+        o = trade.order
+        symbol = _key(trade.contract)
+        qty = Decimal(str(o.totalQuantity))
+        if o.parentId:
+            parent = next((t for t in self._trades if t.order.orderId == o.parentId), None)
+            filled = parent is not None and parent.orderStatus.status == "Filled"
+            self._set(trade, "Submitted" if filled else "PreSubmitted")  # held until it fills
+            return
+        held = self.positions.get(symbol, (Decimal(0), Decimal(0)))[0]
+        if o.action == "SELL" and qty > held:
+            self._set(trade, "Inactive", "Order rejected - no shares to sell short", 201)
+            return
+        price = Decimal(str(o.lmtPrice)) if o.orderType == "LMT" else self.prices[symbol]
+        if o.action == "BUY" and price * qty * _mult(symbol) > self.cash - self._reserved():
+            self._set(trade, "Inactive", "Order rejected - insufficient funds", 201)
+            return
+        self._set(trade, "Submitted")
+        self._try_fill(trade)
+
+    def _try_fill(self, trade: Trade) -> None:
+        o = trade.order
+        symbol = _key(trade.contract)
+        price = self.prices[symbol]
+        if o.orderType == "STP":
+            if price > Decimal(str(o.auxPrice)):
+                return
+        elif o.orderType == "LMT":
+            limit = Decimal(str(o.lmtPrice))
+            if not (price <= limit if o.action == "BUY" else price >= limit):
+                return
+            price = limit
+        qty = Decimal(str(o.totalQuantity))
+        held, avg = self.positions.get(symbol, (Decimal(0), Decimal(0)))
+        change = qty if o.action == "BUY" else -qty
+        self.cash -= change * price * _mult(symbol)
+        new = held + change
+        if not new:
+            self.positions.pop(symbol, None)
+        elif held == 0 or (held > 0) == (change > 0):
+            self.positions[symbol] = (new, (abs(held) * avg + qty * price) / abs(new))
+        else:
+            self.positions[symbol] = (new, avg)
+        trade.orderStatus.filled = float(qty)
+        trade.orderStatus.remaining = 0.0
+        trade.orderStatus.avgFillPrice = float(price)
+        self._set(trade, "Filled")
+        for child in self._children(trade):  # the buy filled: its legs go live
+            if child.orderStatus.status == "PreSubmitted":
+                self._set(child, "Submitted")
+        if o.parentId:  # a leg filled: cancel the other one
+            for t in self._trades:
+                same_parent = t.order.parentId == o.parentId and t is not trade
+                if same_parent and t.orderStatus.status not in OrderStatus.DoneStates:
+                    self._set(t, "Cancelled")
+
+    def _work(self) -> None:
+        for t in list(self._trades):
+            if t.orderStatus.status == "Submitted":
+                self._try_fill(t)

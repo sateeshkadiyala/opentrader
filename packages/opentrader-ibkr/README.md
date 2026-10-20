@@ -1,0 +1,16 @@
+# opentrader-ibkr
+
+[Interactive Brokers](https://www.interactivebrokers.com) for
+[opentrader](https://github.com/sateeshkadiyala/opentrader): a broker (account, positions,
+orders) for US stocks and options, through TWS or IB Gateway running on your machine. Paper
+accounts only for now.
+
+Log IB Gateway in to paper trading, enable the socket API (port 4002 for IB Gateway paper,
+7497 for TWS paper), then:
+
+```shell
+uv run opentrader chat --broker ibkr:paper
+```
+
+Quotes and bars come from opentrader's data feed (Yahoo Finance by default), so no IBKR market
+data subscription is needed.
