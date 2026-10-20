@@ -21,6 +21,17 @@ from .models import (
     Timeframe,
     TimeInForce,
 )
+from .options import (
+    OptionQuote,
+    OptionsDataPort,
+    describe_contract,
+    is_option_symbol,
+    multiplier,
+    occ_symbol,
+    parse_occ,
+    resolve_instrument,
+    underlying_of,
+)
 from .ports import (
     Action,
     BrokerPort,
@@ -51,7 +62,9 @@ __all__ = [
     "Notification",
     "Notifier",
     "OptionDetails",
+    "OptionQuote",
     "OptionRight",
+    "OptionsDataPort",
     "Order",
     "OrderIntent",
     "OrderStatus",
@@ -68,4 +81,11 @@ __all__ = [
     "StreamingMarketDataPort",
     "TimeInForce",
     "Timeframe",
+    "describe_contract",
+    "is_option_symbol",
+    "multiplier",
+    "occ_symbol",
+    "parse_occ",
+    "resolve_instrument",
+    "underlying_of",
 ]

@@ -17,6 +17,7 @@ from opentrader.core import (
     OrderType,
     Side,
     Timeframe,
+    TimeInForce,
 )
 from opentrader.testing import BrokerContract, MarketDataContract, contract_approval
 
@@ -463,3 +464,48 @@ def test_listed_brackets_carry_their_legs_and_the_stop_cancels_the_target():
     assert after[legs[OrderType.STOP].order_id] is OrderStatus.FILLED
     assert after[legs[OrderType.LIMIT].order_id] is OrderStatus.CANCELED
     assert a.positions() == []
+
+
+# -- options -------------------------------------------------------------------------------
+
+CALL = "AAPL261120C00190000"
+
+
+def test_options_chain_quote_and_expirations():
+    from opentrader.core import OptionsDataPort, resolve_instrument
+
+    fake = FakeAlpaca(AAPL=190, **{CALL: 2.5, "AAPL261218P00180000": 3.0})
+    a, _ = adapter(fake)
+    assert isinstance(a, OptionsDataPort)
+    assert [d.isoformat() for d in a.option_expirations("AAPL")] == ["2026-11-20", "2026-12-18"]
+    contracts = [r for r in fake.requests if r.url.path == "/v2/options/contracts"]
+    assert contracts[-1].url.params["expiration_date_gte"]  # not only this week's
+    (q,) = a.option_chain("AAPL", datetime(2026, 11, 20).date())
+    assert q.instrument.symbol == CALL and q.bid == D("2.45") and q.delta == D("0.5")
+    quote = a.quote(resolve_instrument(CALL))
+    assert (quote.bid, quote.ask, quote.last) == (D("2.45"), D("2.55"), D("2.5"))
+    feeds = {r.url.params.get("feed") for r in fake.requests if "options/snapshots" in r.url.path}
+    assert feeds == {"indicative"}
+
+
+def test_options_orders_and_positions():
+    from opentrader.core import resolve_instrument
+
+    fake = FakeAlpaca(AAPL=190, **{CALL: 2.5})
+    a, _ = adapter(fake)
+    intent = OrderIntent(
+        "alpaca:paper",
+        resolve_instrument(CALL),
+        Side.BUY,
+        D(2),
+        OrderType.LIMIT,
+        limit_price=D("2.60"),
+        time_in_force=TimeInForce.GTC,
+    )
+    order = a.submit(contract_approval(intent))
+    assert order.status is OrderStatus.FILLED
+    body = json.loads(fake.requests[-1].content)
+    assert body["symbol"] == CALL and body["time_in_force"] == "day"
+    (pos,) = a.positions()
+    assert pos.instrument.option is not None and pos.market_value == D(500)
+    assert a.account().cash == D(100000) - D(520)

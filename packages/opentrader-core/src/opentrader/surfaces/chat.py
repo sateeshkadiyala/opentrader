@@ -22,6 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..core.options import describe_contract
 from ..governance import StandingRule, Ticket
 from ..models.gateway import ToolCall
 from ..runtime.engine import ToolRun
@@ -126,7 +127,7 @@ def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]
         "ticket": ticket.ticket_id,
         "side": i.side.value.upper(),
         "qty": f"{i.quantity.normalize():f}",
-        "symbol": i.instrument.symbol,
+        "symbol": describe_contract(i.instrument),
         "how": how,
         "account": f"{ticket.mode} account {i.account_ref}",
         "checks": f"All {len(ticket.report.checks)} risk checks passed",

@@ -3,16 +3,20 @@
 Talks to Alpaca's REST APIs directly with httpx: the trading API for the account, positions
 and orders, and the market data API for snapshots and bars. Phase 1 is paper only, so the
 connector refuses live mode and always uses the paper trading endpoint.
+
+Options: contracts trade by OCC symbol as day orders, with no brackets. Chains and contract
+quotes come from the options data API; the free plan's feed is "indicative" (delayed and
+derived), the paid one "opra". Alpaca's own options approval level still applies on top of
+opentrader's checks, and Alpaca, not opentrader, handles exercise and assignment.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import logging
-import re
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -26,7 +30,7 @@ from opentrader.core import (
     Bar,
     Instrument,
     OptionDetails,
-    OptionRight,
+    OptionQuote,
     Order,
     OrderIntent,
     OrderStatus,
@@ -37,12 +41,13 @@ from opentrader.core import (
     Side,
     Timeframe,
     TimeInForce,
+    parse_occ,
 )
 
 log = logging.getLogger(__name__)
 
 PAPER_URL = "https://paper-api.alpaca.markets"
-OCC_SYMBOL = re.compile(r"^([A-Z0-9.]{1,6})(\d{6})([CP])(\d{8})$")
+OPTION_FEEDS = {"iex": "indicative", "sip": "opra"}  # the options feed each stock plan gets
 DATA_URL = "https://data.alpaca.markets"
 
 TIMEFRAMES = {
@@ -107,14 +112,7 @@ def _price(value: Any) -> Decimal | None:
 
 def _occ(symbol: str) -> OptionDetails:
     """Parse an OCC option symbol such as AAPL240119C00190000."""
-    m = OCC_SYMBOL.match(symbol)
-    if not m:
-        raise ValueError(f"{symbol!r} is not an OCC option symbol")
-    root, ymd, right, strike = m.groups()
-    expiry = datetime(2000 + int(ymd[:2]), int(ymd[2:4]), int(ymd[4:]), tzinfo=UTC)
-    return OptionDetails(
-        root, expiry, Decimal(strike) / 1000, OptionRight.CALL if right == "C" else OptionRight.PUT
-    )
+    return parse_occ(symbol)
 
 
 def _when(value: str | None) -> datetime | None:
@@ -240,8 +238,10 @@ class AlpacaAdapter:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("AlpacaAdapter.submit needs an ApprovedOrder from the governance layer")
         intent = order.intent
-        if intent.instrument.asset_class is not AssetClass.EQUITY:
-            raise ValueError("the Alpaca connector trades US equities only for now")
+        if intent.instrument.asset_class not in (AssetClass.EQUITY, AssetClass.OPTION):
+            raise ValueError("the Alpaca connector trades US stocks and options only")
+        if intent.instrument.option is not None and intent.bracketed:
+            raise ValueError("Alpaca takes no stop-loss or take-profit on options")
         client_id = f"ot-{uuid.uuid4().hex[:20]}"
         body: dict[str, Any] = {
             "symbol": intent.instrument.symbol,
@@ -251,6 +251,8 @@ class AlpacaAdapter:
             "time_in_force": intent.time_in_force.value,
             "client_order_id": client_id,
         }
+        if intent.instrument.option is not None:
+            body["time_in_force"] = "day"  # the only time in force Alpaca takes for options
         if intent.limit_price is not None:
             body["limit_price"] = str(intent.limit_price)
         if intent.stop_price is not None:
@@ -298,6 +300,8 @@ class AlpacaAdapter:
     # -- MarketDataPort ----------------------------------------------------------------
     def quote(self, instrument: Instrument) -> Quote:
         symbol = instrument.symbol
+        if instrument.option is not None:
+            return self._option_quote(instrument)
         try:
             snap = self._request(
                 self._data, "GET", f"/v2/stocks/{symbol}/snapshot", params={"feed": self.feed}
@@ -348,6 +352,100 @@ class AlpacaAdapter:
             if not token:
                 return sorted(bars, key=lambda bar: bar.ts)
             params["page_token"] = token
+
+    # -- options -----------------------------------------------------------------------
+    @property
+    def options_feed(self) -> str:
+        return OPTION_FEEDS.get(self.feed, "indicative")
+
+    def option_expirations(self, underlying: str) -> list[date]:
+        today = datetime.now(UTC).date()
+        params: dict[str, Any] = {
+            "underlying_symbols": underlying,
+            "status": "active",
+            # Without dates Alpaca lists only this week's contracts.
+            "expiration_date_gte": today.isoformat(),
+            "expiration_date_lte": (today + timedelta(days=3 * 366)).isoformat(),
+            "limit": 10000,
+        }
+        dates: set[date] = set()
+        for _ in range(50):  # pages; a big chain is a few thousand contracts
+            page = self._request(self._trading, "GET", "/v2/options/contracts", params=params)
+            for c in page.get("option_contracts") or []:
+                try:
+                    dates.add(date.fromisoformat(c["expiration_date"]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            token = page.get("next_page_token")
+            if not token:
+                break
+            params["page_token"] = token
+        return sorted(dates)
+
+    def option_chain(self, underlying: str, expiry: date) -> list[OptionQuote]:
+        params: dict[str, Any] = {
+            "feed": self.options_feed,
+            "expiration_date": expiry.isoformat(),
+            "limit": 1000,
+        }
+        out: list[OptionQuote] = []
+        for _ in range(20):
+            try:
+                page = self._request(
+                    self._data, "GET", f"/v1beta1/options/snapshots/{underlying}", params=params
+                )
+            except AlpacaError as exc:
+                if exc.status in (400, 404, 422):
+                    raise LookupError(f"no Alpaca options for {underlying}: {exc}") from None
+                raise
+            for symbol, snap in (page.get("snapshots") or {}).items():
+                try:
+                    out.append(self._option_snapshot(symbol, snap or {}))
+                except ValueError:
+                    continue
+            token = page.get("next_page_token")
+            if not token:
+                break
+            params["page_token"] = token
+        return sorted(out, key=lambda q: q.instrument.symbol)
+
+    def _option_quote(self, instrument: Instrument) -> Quote:
+        try:
+            page = self._request(
+                self._data,
+                "GET",
+                "/v1beta1/options/snapshots",
+                params={"symbols": instrument.symbol, "feed": self.options_feed},
+            )
+        except AlpacaError as exc:
+            if exc.status in (400, 404, 422):
+                raise LookupError(f"no Alpaca data for {instrument.symbol}: {exc}") from None
+            raise
+        snap = (page.get("snapshots") or {}).get(instrument.symbol)
+        if not snap:
+            raise LookupError(f"no price for {instrument.symbol} from Alpaca")
+        q = self._option_snapshot(instrument.symbol, snap)
+        if q.bid is None and q.ask is None and q.last is None:
+            raise LookupError(f"no price for {instrument.symbol} from Alpaca")
+        return Quote(instrument, q.bid, q.ask, q.last, q.ts or datetime.now(UTC))
+
+    @staticmethod
+    def _option_snapshot(symbol: str, snap: Mapping[str, Any]) -> OptionQuote:
+        q = snap.get("latestQuote") or {}
+        t = snap.get("latestTrade") or {}
+        greeks = snap.get("greeks") or {}
+        daily = snap.get("dailyBar") or {}
+        volume = _dec(daily.get("v"))
+        return OptionQuote(
+            Instrument(symbol, AssetClass.OPTION, option=_occ(symbol)),
+            bid=_price(q.get("bp")),
+            ask=_price(q.get("ap")),
+            last=_price(t.get("p")),
+            volume=int(volume) if volume is not None else None,
+            implied_volatility=_dec(snap.get("impliedVolatility")),
+            delta=_dec(greeks.get("delta")),
+            ts=_when(q.get("t")) or _when(t.get("t")),
+        )
 
     # -- mapping -----------------------------------------------------------------------
     @staticmethod
@@ -459,7 +557,7 @@ class AlpacaConnector:
         id="alpaca",
         title="Alpaca",
         ports=frozenset({Port.BROKER, Port.MARKET_DATA}),
-        asset_classes=frozenset({AssetClass.EQUITY}),
+        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
         modes=frozenset({"paper"}),  # live trading is not enabled in phase 1
         auth_fields=(
             AuthField("key_id", "API key ID", env=("APCA_API_KEY_ID",)),
@@ -471,7 +569,8 @@ class AlpacaConnector:
                 help="iex (free, default) or sip (paid plans)",
             ),
         ),
-        description="US stocks: paper account, positions, orders, quotes and bars.",
+        description="US stocks and options: paper account, positions, orders, quotes, bars and "
+        "option chains.",
         docs_url="https://docs.alpaca.markets/",
     )
 

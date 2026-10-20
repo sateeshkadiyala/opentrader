@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
 from opentrader.connectors import ConnectorDescriptor, Mode, ValidationResult
-from opentrader.core import AssetClass, Bar, Instrument, Port, Quote, Timeframe
+from opentrader.core import (
+    AssetClass,
+    Bar,
+    Instrument,
+    OptionDetails,
+    OptionQuote,
+    OptionRight,
+    Port,
+    Quote,
+    Timeframe,
+    occ_symbol,
+)
 
 INTERVALS = {
     Timeframe.M1: "1m",
@@ -43,6 +54,8 @@ class YFinanceMarketData:
         self._ticker = ticker_factory
 
     def quote(self, instrument: Instrument) -> Quote:
+        if instrument.option is not None:
+            return self._option_quote(instrument)
         info = self._ticker(instrument.symbol).fast_info
         last = info.last_price
         if not _finite(last) or float(last) <= 0:
@@ -86,13 +99,76 @@ class YFinanceMarketData:
             )
         return bars
 
+    # -- options ------------------------------------------------------------------------
+    def option_expirations(self, underlying: str) -> list[date]:
+        return sorted(date.fromisoformat(d) for d in self._ticker(underlying).options or ())
+
+    def option_chain(self, underlying: str, expiry: date) -> list[OptionQuote]:
+        if expiry not in self.option_expirations(underlying):
+            raise LookupError(f"no {underlying} options expire on {expiry}")
+        chain = self._ticker(underlying).option_chain(expiry.isoformat())
+        out = []
+        for frame, right in ((chain.calls, OptionRight.CALL), (chain.puts, OptionRight.PUT)):
+            for _, row in frame.iterrows():
+                if not _finite(row.get("strike")):
+                    continue
+                strike = _dec(row["strike"])
+                # Yahoo's own contract symbol, rebuilt so it is always the OCC form
+                symbol = occ_symbol(underlying, expiry, right, strike)
+                stamp = row.get("lastTradeDate")
+                ts = stamp.to_pydatetime() if hasattr(stamp, "to_pydatetime") else None
+                out.append(
+                    OptionQuote(
+                        Instrument(
+                            symbol,
+                            AssetClass.OPTION,
+                            option=_details(underlying, expiry, strike, right),
+                        ),
+                        bid=_positive(row.get("bid")),
+                        ask=_positive(row.get("ask")),
+                        last=_positive(row.get("lastPrice")),
+                        volume=_count(row.get("volume")),
+                        open_interest=_count(row.get("openInterest")),
+                        implied_volatility=_dec(row["impliedVolatility"])
+                        if _finite(row.get("impliedVolatility"))
+                        else None,
+                        ts=ts if ts is None or ts.tzinfo else ts.replace(tzinfo=UTC),
+                    )
+                )
+        return out
+
+    def _option_quote(self, instrument: Instrument) -> Quote:
+        option = instrument.option
+        assert option is not None
+        for q in self.option_chain(option.underlying, option.expiry.date()):
+            if q.instrument.symbol == instrument.symbol:
+                if q.bid is None and q.ask is None and q.last is None:
+                    break
+                # Yahoo gives no time for an option's bid and ask (they can be 15 minutes
+                # old), only for its last trade, which may be days old on a quiet contract.
+                return Quote(instrument, q.bid, q.ask, q.last, datetime.now(UTC))
+        raise LookupError(f"no price for {instrument.symbol} from Yahoo Finance")
+
+
+def _positive(value: Any) -> Decimal | None:
+    return _dec(value) if _finite(value) and float(value) > 0 else None
+
+
+def _count(value: Any) -> int | None:
+    return int(float(value)) if _finite(value) else None
+
+
+def _details(underlying: str, expiry: date, strike: Decimal, right: OptionRight) -> OptionDetails:
+    midnight = datetime(expiry.year, expiry.month, expiry.day, tzinfo=UTC)
+    return OptionDetails(underlying, midnight, strike, right)
+
 
 class YFinanceConnector:
     descriptor = ConnectorDescriptor(
         id="yfinance",
         title="Yahoo Finance (unofficial)",
         ports=frozenset({Port.MARKET_DATA}),
-        asset_classes=frozenset({AssetClass.EQUITY}),
+        asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
         modes=frozenset({"paper", "live"}),
         description="Delayed quotes and bars with no API key. Personal and development use only.",
         docs_url="https://github.com/ranaroussi/yfinance",

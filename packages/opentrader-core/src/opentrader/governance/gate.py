@@ -142,7 +142,12 @@ class OrderGate:
             )
         rule = None
         # Signals are untrusted, so a standing rule never approves an order that came from one.
-        if self.standing is not None and not intent.source.startswith("signal:"):
+        # Standing rules are written for shares; an option ticket always asks.
+        if (
+            self.standing is not None
+            and not intent.source.startswith("signal:")
+            and intent.instrument.option is None
+        ):
             rule = self.standing.match(
                 mode=ctx.mode,
                 account_ref=account,

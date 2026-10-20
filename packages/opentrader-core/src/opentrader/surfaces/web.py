@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from ..backtest import STRATEGIES, BacktestError, BacktestStore, journal_signals, symbols_from
 from ..core.models import Account, Bar, Order, OrderType, Position, Quote, Side, Signal
+from ..core.options import describe_contract, multiplier, resolve_instrument, underlying_of
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..journal import Journal, JournalEvent, trade_results
 from ..triggers.inbox import Inbox, InboxItem
@@ -1605,7 +1606,7 @@ def _last(p: Position, quote: Quote | None) -> Decimal | None:
     if quote is not None:
         last = quote.last or (quote.bid if p.quantity > 0 else quote.ask)
     if last is None and p.market_value is not None and p.quantity:
-        last = p.market_value / p.quantity
+        last = p.market_value / p.quantity / multiplier(p.instrument)
     return last
 
 
@@ -1637,8 +1638,10 @@ def _open_risk(snap: Snapshot) -> tuple[Decimal, int]:
 
 
 def _symbol_link(symbol: str) -> str:
-    s = escape(symbol)
-    return f'<a class="sym" href="/symbol?s={quote(symbol)}">{s}</a>'
+    """A link to the symbol's page; an option contract links to its stock's page."""
+    inst = resolve_instrument(symbol)
+    s = escape(describe_contract(inst))
+    return f'<a class="sym" href="/symbol?s={quote(underlying_of(inst))}">{s}</a>'
 
 
 def _positions(snap: Snapshot) -> str:
@@ -1648,10 +1651,11 @@ def _positions(snap: Snapshot) -> str:
         last = _last(p, snap.quotes.get(symbol))
         value = pnl = pct = ""
         if last is not None:
-            gain = (last - p.avg_price) * p.quantity
-            cost = abs(p.quantity) * p.avg_price
+            mult = multiplier(p.instrument)
+            gain = (last - p.avg_price) * p.quantity * mult
+            cost = abs(p.quantity) * p.avg_price * mult
             tone = "good" if gain >= 0 else "bad"
-            value = _money(abs(last * p.quantity))
+            value = _money(abs(last * p.quantity * mult))
             pnl = f'<span class="{tone}">{_signed(gain)}</span>'
             pct = f'<span class="{tone}">{gain / cost:+.2%}</span>' if cost else ""
         stops = _stops(snap, symbol, p.quantity > 0)
@@ -1721,7 +1725,9 @@ def _ticket_card(item: InboxItem, now: datetime) -> str:
 def _order_text(item: InboxItem) -> str:
     i = item.intent
     how = f"limit {i.limit_price}" if i.limit_price is not None else i.order_type.value
-    return f"{i.side.value.upper()} {i.quantity.normalize():f} {i.instrument.symbol} {how}"
+    return (
+        f"{i.side.value.upper()} {i.quantity.normalize():f} {describe_contract(i.instrument)} {how}"
+    )
 
 
 def _order_row(o: Order) -> list[str]:

@@ -5,6 +5,10 @@ call. Buys open lots and sells close them first in, first out, per account and s
 with no lot to close (shares bought before opentrader, say) is counted but not scored. A
 trade belongs to the playbook of the ticket that bought it, and when that buy carried a
 stop-loss its result is also given in R: the P&L divided by what the stop put at risk.
+
+Options count per contract (100 shares). A bought option is risked in full, so its R is the
+P&L over the premium paid. An option sold with no long to close (a covered call, a
+cash-secured put) opens a short lot, which a later buy or the contract's expiry closes.
 """
 
 from __future__ import annotations
@@ -33,12 +37,17 @@ class Trade:
     opened_at: datetime
     closed_at: datetime
     playbook: str | None
-    exit: str  # stop, target or sell
+    exit: str  # stop, target, sell, expiry (or buy, closing a short)
     risk: Decimal | None = None  # dollars between the entry and the stop-loss, if one was set
+    multiplier: int = 1  # shares per unit: 100 for an option contract
+    short: bool = False  # sold first (a written option), bought back later
 
     @property
     def pnl(self) -> Decimal:
-        return (self.exit_price - self.entry_price) * self.quantity
+        move = (
+            self.entry_price - self.exit_price if self.short else self.exit_price - self.entry_price
+        )
+        return move * self.quantity * self.multiplier
 
     @property
     def r_multiple(self) -> Decimal | None:
@@ -123,6 +132,8 @@ class _Lot:
     opened_at: datetime
     playbook: str | None
     stop: Decimal | None
+    multiplier: int = 1
+    short: bool = False
 
 
 def trade_results(
@@ -153,16 +164,21 @@ def trade_results(
         if qty <= 0:
             continue
         key = (fill.account_ref or intent["account_ref"], intent["instrument"]["symbol"])
-        if intent["side"] == "buy":
-            stop = intent.get("stop_loss")
-            lots[key].append(_Lot(qty, price, fill.ts, playbooks.get(fill.ticket_id), _dec(stop)))
-            continue
-        exit_kind = _exit_kind(order)
+        option = intent["instrument"].get("option")
+        mult = int(option.get("multiplier", 100)) if option else 1
+        buying = intent["side"] == "buy"
         book = lots[key]
-        while qty > 0 and book:
+        exit_kind = _exit_kind(order) if not buying else "buy"
+        # A buy first closes short lots, a sell long ones; what is left opens a lot.
+        while qty > 0 and book and book[0].short == buying:
             lot = book[0]
             used = min(qty, lot.quantity)
-            risk = (lot.price - lot.stop) * used if lot.stop and lot.stop < lot.price else None
+            if lot.short:
+                risk = None
+            elif option:
+                risk = lot.price * used * mult  # the premium paid can all be lost
+            else:
+                risk = (lot.price - lot.stop) * used if lot.stop and lot.stop < lot.price else None
             trades.append(
                 Trade(
                     account_ref=key[0],
@@ -173,15 +189,32 @@ def trade_results(
                     opened_at=lot.opened_at,
                     closed_at=fill.ts,
                     playbook=lot.playbook,
-                    exit=exit_kind,
+                    exit="expiry" if order["intent"].get("source") == "expiry" else exit_kind,
                     risk=risk,
+                    multiplier=mult,
+                    short=lot.short,
                 )
             )
             lot.quantity -= used
             qty -= used
             if not lot.quantity:
                 book.popleft()
-        if qty > 0:
+        if qty <= 0:
+            continue
+        if buying or option:
+            stop = intent.get("stop_loss") if buying else None
+            book.append(
+                _Lot(
+                    qty,
+                    price,
+                    fill.ts,
+                    playbooks.get(fill.ticket_id),
+                    _dec(stop),
+                    mult,
+                    short=not buying,
+                )
+            )
+        else:
             unmatched += 1
 
     def wanted(name: str | None) -> bool:
@@ -191,7 +224,14 @@ def trade_results(
         t for t in trades if (since is None or t.closed_at >= since) and wanted(t.playbook)
     )
     still_open = tuple(
-        OpenLot(acct, sym, lot.quantity, lot.price, lot.opened_at, lot.playbook)
+        OpenLot(
+            acct,
+            sym,
+            -lot.quantity if lot.short else lot.quantity,
+            lot.price,
+            lot.opened_at,
+            lot.playbook,
+        )
         for (acct, sym), book in lots.items()
         for lot in book
         if wanted(lot.playbook)

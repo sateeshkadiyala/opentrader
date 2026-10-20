@@ -128,8 +128,47 @@ quotes, use Alpaca's data (`--data alpaca`) rather than turning the check off.
 Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,
 `max_position_pct` 100, `max_open_positions` 100, `max_orders_per_day` 500,
 `max_daily_loss_pct` 50, `price_band_pct` 20, `max_quote_age_minutes` 240 and
-`max_risk_per_trade_pct` 25. `opentrader risk` shows the limits in force, the hard caps and
+`max_risk_per_trade_pct` 25, `max_options_pct` 100 and `option_price_band_pct` 50. `opentrader risk` shows the limits in force, the hard caps and
 the next market holidays.
+
+## Options
+
+Options are off until you allow them in `~/.opentrader/risk.toml`:
+
+```toml
+asset_classes = ["equity", "option"]
+max_options_pct = 10            # long option premium held, as % of equity (cap 100)
+option_price_band_pct = 20      # limit distance from the bid/ask midpoint (cap 50)
+allow_covered_options = true    # write covered calls and cash-secured puts
+allow_same_day_expiry = false   # open positions in contracts that expire today
+```
+
+Then ask the agent things like "show me NVDA calls for next month" or "sell a covered call on
+my AAPL". To look at a chain yourself:
+
+```shell
+uv run opentrader options AAPL                      # the nearest expiry, 8 strikes a side
+uv run opentrader options AAPL --expiry 2026-12-18 --right put --strikes 12
+```
+
+Contracts are named by OCC symbol, such as `AAPL261120C00190000` (AAPL, Nov 20 2026, call,
+strike 190). Prices are per share and a contract is 100 shares, so a 2.50 ask costs $250.
+Option orders always carry a limit price and go out as day orders, and every one asks you;
+standing rules never approve them. On top of the usual checks:
+
+- A bought option can expire worthless, so its whole premium counts against
+  `max_risk_per_trade_pct`, and all long premium together against `max_options_pct`.
+- Selling to open is allowed only covered. A call needs 100 shares a contract that no other
+  call covers, and a put needs strike x 100 of buying power. Naked options are refused.
+- A closing order can't be bigger than the position, so it never flips long to short.
+- Expired contracts are refused. Contracts expiring today can be closed, but not opened
+  unless `allow_same_day_expiry` is on.
+- Allow and block lists apply to the underlying stock.
+
+Chains come from Yahoo Finance or from Alpaca's options data (the free plan's feed is
+delayed). On Alpaca, your account's options level also applies, and Alpaca handles exercise
+and assignment. The paper simulator settles a contract after its expiry date in cash, at its
+intrinsic value against the stock price. Real exercise and assignment deliver shares instead.
 
 ## Standing approval rules
 

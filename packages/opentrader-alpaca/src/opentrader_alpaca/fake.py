@@ -6,6 +6,9 @@ when marketable and otherwise stay `new`, and are re-checked when orders are lis
 stops fill at the market once the price falls to the stop. Bracket and OTO orders get their
 legs at submission, `held` until the buy fills; when one leg fills the other is canceled.
 Listings nest the legs under their parent, as Alpaca does with `nested=true`.
+
+Option contracts are prices keyed by OCC symbol: they cost 100 times their price, can be sold
+short (Alpaca's own options level is not modeled), and have chains and snapshots.
 """
 
 from __future__ import annotations
@@ -17,6 +20,12 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
+
+from opentrader.core import is_option_symbol, parse_occ
+
+
+def _mult(symbol: str) -> int:
+    return 100 if is_option_symbol(symbol) else 1
 
 
 def _iso(when: datetime) -> str:
@@ -48,6 +57,16 @@ class FakeAlpaca:
             return self._json(401, {"code": 40110000, "message": "request is not authorized"})
         path, method = request.url.path, request.method
         parts = path.strip("/").split("/")
+        if request.url.host.startswith("data.") and parts[:3] == [
+            "v1beta1",
+            "options",
+            "snapshots",
+        ]:
+            if len(parts) == 4:
+                return self._option_snapshots(underlying=parts[3], request=request)
+            return self._option_snapshots(request=request)
+        if path == "/v2/options/contracts":
+            return self._contracts(request)
         if request.url.host.startswith("data."):
             if len(parts) == 4 and parts[:2] == ["v2", "stocks"] and parts[3] == "snapshot":
                 return self._snapshot(parts[2])
@@ -97,7 +116,7 @@ class FakeAlpaca:
     def _reserved(self) -> Decimal:
         return sum(
             (
-                Decimal(o["limit_price"]) * Decimal(o["qty"])
+                Decimal(o["limit_price"]) * Decimal(o["qty"]) * _mult(o["symbol"])
                 for o in self.orders.values()
                 if self._is_open(o) and o["side"] == "buy" and o.get("limit_price")
             ),
@@ -106,7 +125,7 @@ class FakeAlpaca:
 
     def _account(self) -> dict[str, Any]:
         equity = self.cash + sum(
-            (self.prices[s] * q for s, (q, _) in self.positions.items()), Decimal(0)
+            (self.prices[s] * q * _mult(s) for s, (q, _) in self.positions.items()), Decimal(0)
         )
         return {
             "id": "c0ffee00-0000-4000-8000-000000000000",
@@ -124,11 +143,11 @@ class FakeAlpaca:
         return [
             {
                 "symbol": s,
-                "qty": str(q),
-                "side": "long",
+                "qty": str(abs(q)),
+                "side": "long" if q > 0 else "short",
                 "avg_entry_price": str(a),
-                "market_value": str(self.prices[s] * q),
-                "asset_class": "us_equity",
+                "market_value": str(self.prices[s] * q * _mult(s)),
+                "asset_class": "us_option" if is_option_symbol(s) else "us_equity",
             }
             for s, (q, a) in sorted(self.positions.items())
         ]
@@ -137,16 +156,17 @@ class FakeAlpaca:
         symbol, qty = body["symbol"], Decimal(body["qty"])
         if symbol not in self.prices:
             return self._json(422, {"message": f"asset {symbol} not found"})
-        if body["side"] == "sell" and qty > self.positions.get(symbol, (Decimal(0),))[0]:
+        held = self.positions.get(symbol, (Decimal(0),))[0]
+        if body["side"] == "sell" and qty > held and not is_option_symbol(symbol):
             return self._json(403, {"message": "insufficient qty available for order"})
         price = Decimal(body["limit_price"]) if body.get("limit_price") else self.prices[symbol]
-        if body["side"] == "buy" and price * qty > self.cash - self._reserved():
+        if body["side"] == "buy" and price * qty * _mult(symbol) > self.cash - self._reserved():
             return self._json(403, {"message": "insufficient buying power"})
         order = {
             "id": str(uuid.uuid4()),
             "client_order_id": body.get("client_order_id") or str(uuid.uuid4()),
             "symbol": symbol,
-            "asset_class": "us_equity",
+            "asset_class": "us_option" if is_option_symbol(symbol) else "us_equity",
             "qty": body["qty"],
             "filled_qty": "0",
             "filled_avg_price": None,
@@ -201,17 +221,17 @@ class FakeAlpaca:
                 return
             price = limit
         qty = Decimal(order["qty"])
-        held, avg = self.positions.get(order["symbol"], (Decimal(0), Decimal(0)))
-        if order["side"] == "buy":
-            self.cash -= price * qty
-            new = held + qty
-            self.positions[order["symbol"]] = (new, (held * avg + qty * price) / new)
+        symbol = order["symbol"]
+        held, avg = self.positions.get(symbol, (Decimal(0), Decimal(0)))
+        change = qty if order["side"] == "buy" else -qty
+        self.cash -= change * price * _mult(symbol)
+        new = held + change
+        if not new:
+            self.positions.pop(symbol, None)
+        elif held == 0 or (held > 0) == (change > 0):
+            self.positions[symbol] = (new, (abs(held) * avg + qty * price) / abs(new))
         else:
-            self.cash += price * qty
-            if held - qty:
-                self.positions[order["symbol"]] = (held - qty, avg)
-            else:
-                self.positions.pop(order["symbol"], None)
+            self.positions[symbol] = (new, avg)
         order.update(status="filled", filled_qty=order["qty"], filled_avg_price=str(price))
         for leg in order.get("legs", []):  # the buy filled: its legs go live
             leg["status"] = "new"
@@ -264,3 +284,49 @@ class FakeAlpaca:
         if token is None:  # two pages, to exercise pagination
             return self._json(200, {"bars": bars[:2], "symbol": symbol, "next_page_token": "p2"})
         return self._json(200, {"bars": bars[2:], "symbol": symbol, "next_page_token": None})
+
+    # -- options -----------------------------------------------------------------------
+    def _option_snapshot(self, symbol: str) -> dict[str, Any]:
+        p = float(self.prices[symbol])
+        stamp = _iso(self.now)
+        return {
+            "latestTrade": {"p": p, "s": 1, "t": stamp},
+            "latestQuote": {"bp": round(p - 0.05, 2), "ap": round(p + 0.05, 2), "t": stamp},
+            "impliedVolatility": 0.31,
+            "greeks": {"delta": 0.5 if "C" in symbol[-9:] else -0.5},
+            "dailyBar": {"v": 120},
+        }
+
+    def _option_snapshots(
+        self, request: httpx.Request, underlying: str | None = None
+    ) -> httpx.Response:
+        if underlying is None:
+            wanted = request.url.params.get("symbols", "").split(",")
+            symbols = [s for s in wanted if s in self.prices and is_option_symbol(s)]
+        else:
+            expiry = request.url.params.get("expiration_date")
+            symbols = [
+                s
+                for s in self.prices
+                if is_option_symbol(s)
+                and parse_occ(s).underlying == underlying
+                and (expiry is None or parse_occ(s).expiry.date().isoformat() == expiry)
+            ]
+        snaps = {s: self._option_snapshot(s) for s in symbols}
+        return self._json(200, {"snapshots": snaps, "next_page_token": None})
+
+    def _contracts(self, request: httpx.Request) -> httpx.Response:
+        underlying = request.url.params.get("underlying_symbols", "")
+        rows = []
+        for s in self.prices:
+            if is_option_symbol(s) and parse_occ(s).underlying == underlying:
+                o = parse_occ(s)
+                rows.append(
+                    {
+                        "symbol": s,
+                        "expiration_date": o.expiry.date().isoformat(),
+                        "strike_price": str(o.strike),
+                        "type": o.right.value,
+                    }
+                )
+        return self._json(200, {"option_contracts": rows, "next_page_token": None})
