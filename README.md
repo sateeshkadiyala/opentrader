@@ -591,11 +591,40 @@ The agent sees each tool as `server__tool`, in chat, the web UI and unattended r
 A server that won't start is a warning; the chat still opens without its tools. Local
 servers log to `~/.opentrader/logs/mcp-<server>.log`.
 
+### Servers you sign in to, and Robinhood
+
+A remote server that uses OAuth gets `oauth = true` instead of an Authorization header. You
+sign in once in the browser; the tokens are kept in the OS keychain and refreshed on their
+own. A chat, the web UI or an unattended run never opens a browser: until you sign in, the
+server is off with a note saying so.
+
+`read_only = true` shows the agent only the tools the server marks read-only, and those run
+without asking unless you give them a tier. Every other tool stays hidden, even from
+`mcp call`.
+
+[Robinhood's trading MCP server](https://robinhood.com/us/en/support/articles/agentic-trading-overview/)
+is built in this way:
+
+```shell
+uv run opentrader mcp add robinhood     # adds it to mcp.toml, read-only
+uv run opentrader mcp login robinhood   # sign in with your Robinhood login, then lists its tools
+uv run opentrader chat --broker alpaca:paper --model ollama:<model>
+uv run opentrader mcp logout robinhood  # forget the sign-in
+```
+
+The agent can then read your Robinhood accounts, positions, balances, orders and quotes. It
+can't trade there. Robinhood has no paper account, so its order tools would place real orders
+in your Robinhood agentic account without opentrader's risk checks or journal. They stay
+hidden until opentrader can trade live per account. If you turn `read_only` off anyway, every
+tool asks before each call, and Robinhood's own "Trade approvals" setting is a second check
+worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback`; set
+`oauth_port` if that port is taken.
+
 ## Other commands
 
 | Command | What it does |
 | --- | --- |
-| `opentrader mcp` | Lists MCP servers and their tools; `secret` and `call` as above |
+| `opentrader mcp` | Lists MCP servers and their tools; `add`, `login`, `logout`, `secret` and `call` as above |
 | `opentrader doctor` | Checks the model, broker, data, keychain, journal and risk file with real calls |
 | `opentrader halt` | Kill switch: blocks every new order until you resume |
 | `opentrader resume` | Lifts the kill switch |

@@ -52,6 +52,8 @@ from .connectors import (
 from .connectors.credentials import env_names
 from .connectors.mcp import (
     KEYRING_SERVICE,
+    LOGIN_TIMEOUT,
+    KeychainOAuthStore,
     McpBridge,
     McpConfigError,
     find_secret,
@@ -689,25 +691,137 @@ def list_mcp() -> int:
                 failed += 1
                 print(f"  off: {state.error}")
                 continue
-            tools = {t.__name__: t for t in bridge.tools() if t.server == name}
-            for info in state.tools:
-                full = f"{name}__{info['name']}"
-                if full in tools:
-                    tier = state.config.tier_for(info["name"])
-                    note = "asks every time" if tier is Tier.TRADE else "runs without asking"
-                    if tier is Tier.TRADE and info["read_only_hint"]:
-                        note += "; the server says it only reads"
-                    print(f"  {full:<40} {tier.value:<8} {note}")
-                elif info["name"] in skipped.get(name, []):
-                    print(f"  {info['name']:<40} skipped: the name has characters tools cannot use")
-                else:
-                    print(f"  {info['name']:<40} not in this server's tools list")
+            _print_mcp_tools(bridge, name, skipped)
         print(
             "\nSet a tool's tier under its server, such as "
             'tiers = { search_news = "read" }. Tiers: read, analyze, notify, trade.\n'
             "A tool that can place orders or move money anywhere should stay trade."
         )
         return 1 if failed else 0
+    finally:
+        bridge.close()
+
+
+def _print_mcp_tools(bridge: McpBridge, name: str, skipped: dict[str, list[str]]) -> None:
+    state = bridge.states[name]
+    tools = {t.__name__: t for t in bridge.tools() if t.server == name}
+    for info in state.tools:
+        full = f"{name}__{info['name']}"
+        if full in tools:
+            tier = state.config.tier_for(info["name"], info["read_only_hint"])
+            note = "asks every time" if tier is Tier.TRADE else "runs without asking"
+            if tier is Tier.TRADE and info["read_only_hint"]:
+                note += "; the server says it only reads"
+            print(f"  {full:<40} {tier.value:<8} {note}")
+        elif info["name"] in skipped.get(name, []):
+            print(f"  {info['name']:<40} skipped: the name has characters tools cannot use")
+        elif state.config.read_only and not info["read_only_hint"]:
+            print(
+                f"  {info['name']:<40} hidden: read_only is on and the server does not say "
+                "it only reads"
+            )
+        else:
+            print(f"  {info['name']:<40} not in this server's tools list")
+
+
+# Servers `opentrader mcp add` knows. Each starts read-only: tools that could place orders or
+# move money stay hidden, since they would bypass opentrader's risk checks and journal.
+MCP_PRESETS: dict[str, tuple[str, str]] = {
+    "robinhood": (
+        "Robinhood's trading MCP server (official; signs in with your Robinhood login)",
+        """[servers.robinhood]
+url = "https://agent.robinhood.com/mcp/trading"
+oauth = true        # sign in with: opentrader mcp login robinhood
+read_only = true    # only tools Robinhood marks read-only (account, positions, quotes, ...)
+# Order tools stay hidden: they trade real money in your Robinhood agentic account and skip
+# opentrader's risk checks and journal. Keep "Trade approvals" on in the Robinhood app.""",
+    ),
+}
+
+
+def mcp_add(preset: str) -> int:
+    """Add a known server to mcp.toml."""
+    if preset not in MCP_PRESETS:
+        known = ", ".join(sorted(MCP_PRESETS))
+        print(f"error: no preset {preset!r} (known: {known})", file=sys.stderr)
+        return 2
+    path = mcp_path()
+    servers = _load_mcp_quiet(path)
+    if servers is None:
+        return 2
+    if any(s.name == preset for s in servers):
+        print(f"{preset} is already in {path}.")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        sep = "" if not old else ("\n" if old.endswith("\n") else "\n\n")
+        path.write_text(old + sep + MCP_PRESETS[preset][1] + "\n", encoding="utf-8")
+        print(f"Added {MCP_PRESETS[preset][0]} to {path}.")
+    match = next(s for s in load_mcp_config(path) if s.name == preset)
+    if match.oauth:
+        print(f"Next: opentrader mcp login {preset}")
+    return 0
+
+
+def _load_mcp_quiet(path: Path) -> list[Any] | None:
+    try:
+        return load_mcp_config(path)
+    except McpConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+
+
+def _open_sign_in(url: str) -> None:
+    import webbrowser
+
+    print("Opening the sign-in page in your browser. If it does not open, visit:\n")
+    print(f"  {url}\n")
+    print(f"Waiting up to {LOGIN_TIMEOUT / 60:.0f} minutes for you to finish signing in...")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
+def mcp_login(server: str, logout: bool = False) -> int:
+    """Sign in to an oauth MCP server in the browser (or forget its sign-in)."""
+    servers = _load_mcp()
+    if servers is None:
+        return 2
+    match = next((s for s in servers if s.name == server), None)
+    if match is None:
+        print(f"error: no server {server!r} in {mcp_path()}", file=sys.stderr)
+        return 2
+    if not match.oauth:
+        print(f"error: {server} does not use oauth = true", file=sys.stderr)
+        return 2
+    store = KeychainOAuthStore()
+    if logout:
+        if store.delete(server):
+            print(f"Signed out of {server}; its tokens were removed from the OS keychain.")
+        else:
+            print(f"Nothing was saved for {server}.")
+        return 0
+    try:
+        require_keychain()
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}; the sign-in has to be saved there", file=sys.stderr)
+        return 1
+    store.delete(server)  # a fresh sign-in, not a refresh of an old one
+    bridge = McpBridge(
+        [match],
+        log_dir=home() / "logs",
+        oauth_store=store,
+        login=_open_sign_in,
+        connect_timeout=LOGIN_TIMEOUT + 30,
+    ).start()
+    try:
+        if bridge.errors():
+            print(f"error: {bridge.errors()[server]}", file=sys.stderr)
+            return 1
+        print(f"\nSigned in to {server}. Its tools:")
+        _print_mcp_tools(bridge, server, bridge.skipped())
+        return 0
     finally:
         bridge.close()
 
@@ -2607,6 +2721,12 @@ def main(argv: list[str] | None = None) -> int:
     mcp_secret_cmd.add_argument("server")
     mcp_secret_cmd.add_argument("name", help="the NAME in ${NAME}")
     mcp_secret_cmd.add_argument("--delete", action="store_true", help="remove it instead")
+    mcp_add_cmd = mcp_sub.add_parser("add", help="add a known server, such as robinhood")
+    mcp_add_cmd.add_argument("preset", help=", ".join(sorted(MCP_PRESETS)))
+    mcp_login_cmd = mcp_sub.add_parser("login", help="sign in to an oauth = true server")
+    mcp_login_cmd.add_argument("server")
+    mcp_logout_cmd = mcp_sub.add_parser("logout", help="forget a server's sign-in")
+    mcp_logout_cmd.add_argument("server")
     mcp_call_cmd = mcp_sub.add_parser("call", help="run one tool by hand")
     mcp_call_cmd.add_argument("server")
     mcp_call_cmd.add_argument("tool", help="the server's own tool name, such as search_news")
@@ -2848,6 +2968,10 @@ def main(argv: list[str] | None = None) -> int:
             return mcp_secret(args.server, args.name, args.delete)
         if args.mcp_command == "call":
             return mcp_call(args.server, args.tool, args.arguments)
+        if args.mcp_command == "add":
+            return mcp_add(args.preset)
+        if args.mcp_command in ("login", "logout"):
+            return mcp_login(args.server, logout=args.mcp_command == "logout")
         return list_mcp()
     if args.command == "rules":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
