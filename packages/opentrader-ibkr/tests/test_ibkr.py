@@ -1,0 +1,293 @@
+import threading
+from decimal import Decimal
+
+import pytest
+from ib_async import Order as IbOrder
+from ib_async import Stock
+from opentrader_ibkr import IbkrAdapter, IbkrConnector, IbkrError, contract_for, instrument_of
+from opentrader_ibkr.fake import FakeIB
+
+from opentrader.connectors import ConnectorRegistry
+from opentrader.core import (
+    AssetClass,
+    Instrument,
+    OrderIntent,
+    OrderStatus,
+    OrderType,
+    Side,
+    TimeInForce,
+    resolve_instrument,
+)
+from opentrader.testing import BrokerContract, contract_approval
+
+D = Decimal
+CALL = "AAPL261120C00190000"
+
+
+def adapter(fake=None, **kw):
+    fake = fake or FakeIB(AAPL=100)
+    return IbkrAdapter(ib_factory=lambda: fake, submit_wait=0.2, **kw), fake
+
+
+def submit(a, intent):
+    return a.submit(contract_approval(intent))
+
+
+def buy(qty=1, symbol="AAPL", **kw):
+    return OrderIntent("ibkr:paper", resolve_instrument(symbol), Side.BUY, D(qty), **kw)
+
+
+class TestIbkrBrokerContract(BrokerContract):
+    def make_broker(self):
+        return adapter()[0]
+
+    def resting_limit_price(self, broker, symbol):
+        return D("50")
+
+    def bracket_prices(self, broker, symbol):
+        return D("50"), D("150")
+
+
+def test_refuses_live_accounts_and_unknown_account_ids():
+    with pytest.raises(IbkrError, match="paper accounts only"):
+        adapter(FakeIB(accounts=("DU1", "U7654321")))
+    with pytest.raises(IbkrError, match="isn't one this login manages"):
+        adapter(account="DU9")
+    a, _ = adapter(FakeIB(accounts=("DU1", "DU2")), account="DU2")
+    assert a.account_id == "DU2"
+
+
+def test_says_what_to_check_when_tws_is_not_running():
+    fake = FakeIB()
+    fake.refuse = True
+    with pytest.raises(IbkrError, match="TWS or IB Gateway at 127.0.0.1:4002"):
+        adapter(fake)
+
+
+def test_account_reads_usd_values():
+    a, fake = adapter()
+    submit(a, buy(10))
+    account = a.account()
+    assert account.account_ref == "ibkr:paper" and account.currency == "USD"
+    assert account.cash == D(99000) and account.equity == D(100000)
+    assert account.buying_power == D(99000)
+
+
+def test_reconnects_after_tws_restarts():
+    a, fake = adapter()
+    fake.disconnect()
+    assert a.account().equity == D(100000)
+    assert fake.connects == 2
+
+
+def test_unknown_symbols_are_rejected_orders():
+    a, _ = adapter()
+    order = submit(a, buy(1, "ZZZZ"))
+    assert order.status is OrderStatus.REJECTED and "ZZZZ" in order.broker_payload["reason"]
+
+
+def test_rejections_carry_ibkrs_reason():
+    a, _ = adapter()
+    order = submit(a, buy(5000))
+    assert order.status is OrderStatus.REJECTED
+    assert "insufficient funds" in order.broker_payload["reason"]
+
+
+def test_order_fields_reach_ibkr():
+    a, fake = adapter()
+    intent = buy(
+        3, order_type=OrderType.LIMIT, limit_price=D("100.5"), time_in_force=TimeInForce.GTC
+    )
+    order = submit(a, intent)
+    (trade,) = fake.trades()
+    o = trade.order
+    assert (o.action, o.totalQuantity, o.orderType, o.lmtPrice, o.tif) == (
+        "BUY",
+        3.0,
+        "LMT",
+        100.5,
+        "GTC",
+    )
+    assert o.account == "DU1234567" and o.orderRef == order.order_id
+    assert order.order_id.startswith("ot-") and order.status is OrderStatus.FILLED
+
+
+def test_bracket_legs_are_attached_and_named_after_the_buy():
+    a, fake = adapter()
+    order = submit(a, buy(2, stop_loss=D(90), take_profit=D(120), time_in_force=TimeInForce.GTC))
+    legs = {o.order_id: o for o in a.orders() if o.parent_id == order.order_id}
+    assert set(legs) == {f"{order.order_id}/stop", f"{order.order_id}/target"}
+    fake.prices["AAPL"] = D(89)
+    after = {o.order_id: o.status for o in a.orders()}
+    assert after[f"{order.order_id}/stop"] is OrderStatus.FILLED
+    assert after[f"{order.order_id}/target"] is OrderStatus.CANCELED
+    assert a.positions() == []
+
+
+def test_options_use_ibkr_local_symbols_and_per_share_cost():
+    assert contract_for(resolve_instrument(CALL)).localSymbol == "AAPL  261120C00190000"
+    assert (
+        contract_for(resolve_instrument("F261120P00012000")).localSymbol == "F     261120P00012000"
+    )
+    a, fake = adapter(FakeIB(AAPL=190, **{CALL: 2.5}))
+    intent = buy(
+        2, CALL, order_type=OrderType.LIMIT, limit_price=D("2.60"), time_in_force=TimeInForce.GTC
+    )
+    order = submit(a, intent)
+    assert order.status is OrderStatus.FILLED
+    assert fake.trades()[-1].order.tif == "DAY"  # options go out as day orders
+    (pos,) = a.positions()
+    assert pos.instrument.option is not None and pos.instrument.symbol == CALL
+    assert pos.avg_price == D("2.6") and pos.market_value == D(500)
+    with pytest.raises(ValueError, match="option"):
+        submit(a, buy(1, CALL, order_type=OrderType.LIMIT, limit_price=D(3), stop_loss=D(1)))
+
+
+def test_crypto_is_not_traded_here():
+    a, _ = adapter()
+    with pytest.raises(ValueError, match="crypto"):
+        submit(a, buy(1, "BTC/USD"))
+
+
+def test_orders_placed_in_tws_are_listed_by_permanent_id():
+    a, fake = adapter()
+
+    def place_in_tws():
+        fake.placeOrder(
+            Stock("AAPL", "SMART", "USD"),
+            IbOrder(action="SELL", totalQuantity=1, orderType="STP", auxPrice=80, tif="GTC"),
+        )
+
+    fake.positions["AAPL"] = (D(5), D(90))
+    fake.contracts["AAPL"] = Stock("AAPL", "SMART", "USD")
+    a._loop.run(place_in_tws)
+    (order,) = a.orders()
+    assert order.order_id.isdigit() and order.intent.order_type is OrderType.STOP
+    assert order.intent.stop_price == D(80) and order.intent.source == "broker"
+    assert a.cancel(order.order_id).status is OrderStatus.CANCELED
+
+
+def test_unsupported_contracts_are_skipped():
+    from ib_async import Future
+
+    with pytest.raises(ValueError):
+        instrument_of(Future("ES", "202612", "CME"))
+    assert instrument_of(Stock("MSFT", "SMART", "USD")) == Instrument("MSFT", AssetClass.EQUITY)
+
+
+def test_calls_from_many_threads_share_one_connection():
+    a, fake = adapter()
+    errors = []
+
+    def work():
+        try:
+            for _ in range(5):
+                a.account()
+                a.orders()
+        except Exception as exc:  # pragma: no cover - shown on failure
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == [] and fake.connects == 1
+
+
+def test_connector_registers_and_opens_without_keys(memory_keychain):
+    fake = FakeIB()
+    registry = ConnectorRegistry()
+    registry.register(IbkrConnector(ib_factory=lambda: fake))
+    connector = registry.get("ibkr")
+    assert connector.descriptor.ports and AssetClass.OPTION in connector.descriptor.asset_classes
+    assert all(not f.required for f in connector.descriptor.auth_fields)
+    adapter_ = connector.open({"port": "7497", "client_id": "3"}, "paper", account="paper")
+    assert adapter_.account_ref == "ibkr:paper" and fake.client_id == 3
+    with pytest.raises(ValueError, match="paper"):
+        connector.open({}, "live")
+    with pytest.raises(ValueError, match="whole numbers"):
+        connector.open({"port": "abc"}, "paper")
+    ok = IbkrConnector(ib_factory=lambda: FakeIB()).validate({}, "paper")
+    assert ok.ok and ok.identity == "IBKR paper account DU1234567"
+    refused = FakeIB()
+    refused.refuse = True
+    bad = IbkrConnector(ib_factory=lambda: refused).validate({}, "paper")
+    assert not bad.ok and "IB Gateway" in bad.error
+
+
+def test_entry_point_is_installed():
+    registry = ConnectorRegistry()
+    registry.discover()
+    assert "ibkr" in {d.id for d in registry.descriptors()}
+
+
+def test_a_taken_client_id_moves_to_the_next_one():
+    fake = FakeIB()
+    fake.taken = {17, 18}
+    a, _ = adapter(fake)
+    assert fake.client_id == 19
+    fake.disconnect()
+    a.account()
+    assert fake.client_id == 19  # reconnects with the id that worked
+    full = FakeIB()
+    full.taken = set(range(17, 30))
+    with pytest.raises(IbkrError, match="could not reach"):
+        adapter(full)
+
+
+def test_the_connector_shares_one_connection_per_account():
+    fakes = []
+
+    def make():
+        fakes.append(FakeIB())
+        return fakes[-1]
+
+    connector = IbkrConnector(ib_factory=make)
+    first = connector.open({}, "paper", account="paper")
+    assert connector.open({}, "paper", account="paper") is first
+    assert connector.open({"client_id": "40"}, "paper", account="paper") is not first
+    assert len(fakes) == 2
+
+
+def test_chat_trades_on_ibkr_paper_end_to_end(monkeypatch, capsys, tmp_path):
+    from datetime import UTC, datetime
+
+    import opentrader_ibkr
+    import opentrader_yfinance
+
+    from opentrader import cli
+    from opentrader.core import Quote
+    from opentrader.journal import Journal
+    from opentrader.models import AssistantTurn, ToolCall
+
+    fake = FakeIB(AAPL=100)
+    original = opentrader_ibkr.IbkrConnector.__init__
+    monkeypatch.setattr(
+        opentrader_ibkr.IbkrConnector,
+        "__init__",
+        lambda self, ib_factory=None: original(self, lambda: fake),
+    )
+    monkeypatch.setattr(
+        opentrader_yfinance.YFinanceMarketData,
+        "quote",
+        lambda self, inst: Quote(inst, D(100), D(100), D(100), datetime.now(UTC)),
+    )
+    monkeypatch.setenv("OPENTRADER_HOME", str(tmp_path / "home"))
+    args = {"symbol": "AAPL", "side": "buy", "quantity": 3}
+    turns = [AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)), AssistantTurn("ok")]
+
+    class Gateway:
+        def complete(self, **kwargs):
+            return turns.pop(0)
+
+    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    inputs = iter(["buy 3 apple", "y", "exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    journal = tmp_path / "journal.db"
+    argv = ["chat", "--model", "m", "--broker", "ibkr:paper", "--journal", str(journal)]
+    assert cli.main(argv) == 0
+    assert "paper account ibkr:paper" in capsys.readouterr().out
+    assert fake.positions["AAPL"][0] == D(3)
+    (order,) = Journal(journal).events(kind="order")
+    assert order.account_ref == "ibkr:paper" and order.payload["order"]["status"] == "filled"

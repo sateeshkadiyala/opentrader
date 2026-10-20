@@ -2560,7 +2560,8 @@ def main(argv: list[str] | None = None) -> int:
     chat_cmd.add_argument(
         "--broker",
         default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER,
-        help="broker account: paper (the simulator) or alpaca:paper (env OPENTRADER_BROKER)",
+        help="broker account: paper (the simulator), alpaca:paper or ibkr:paper "
+        "(env OPENTRADER_BROKER)",
     )
     chat_cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
     chat_cmd.add_argument(

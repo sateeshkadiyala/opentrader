@@ -84,6 +84,36 @@ is typed without echo. Instead of the keychain you can export `APCA_API_KEY_ID` 
 `APCA_API_SECRET_KEY`; environment variables win over the keychain. Credentials are passed to
 the connector only; the model never sees them. Live accounts are refused for now.
 
+## Interactive Brokers paper trading
+
+opentrader talks to TWS or IB Gateway running on your machine, through the TWS API, so you
+log in there yourself and opentrader never sees your IBKR password.
+
+1. Install [IB Gateway](https://www.interactivebrokers.com/en/trading/ibgateway-stable.php)
+   (or use TWS) and log in with your **paper trading** username.
+2. Under Configure > Settings > API > Settings, turn on "Enable ActiveX and Socket Clients"
+   and note the port: 4002 for IB Gateway paper, 7497 for TWS paper.
+3. Chat:
+
+```shell
+uv run opentrader chat --broker ibkr:paper   # IB Gateway paper on port 4002
+uv run opentrader connect ibkr:paper         # optional: save a port, host, client id or account
+```
+
+- **Paper only.** The connector refuses to start if the login manages any live account
+  (paper account ids start with DU).
+- **Stocks and options.** Brackets go to IBKR as attached orders, which IBKR holds until the
+  buy fills, and when one leg fills it cancels the other. Options go out as day limit orders.
+  Crypto isn't supported on IBKR yet.
+- **Quotes come from your data feed**, Yahoo Finance by default (`--data` to change it), not
+  from IBKR, so no IBKR market data subscription is needed.
+- **One connection per client id.** TWS allows one program per client id (default 17). If it's
+  taken, for example by the web UI's signal loop, the connector tries the next four. TWS
+  restarts every night, and the connector reconnects on the next call.
+
+Orders opentrader places carry an order reference starting `ot-`, which is their id in the
+journal. Orders you place in TWS show up under their IBKR permanent id.
+
 ## Connectors
 
 | Command | What it does |
