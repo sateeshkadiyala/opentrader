@@ -33,6 +33,92 @@ def _price(value: float | None) -> Decimal | None:
     return None if value is None else Decimal(str(value))
 
 
+def stock_intent(
+    account_ref: str,
+    symbol: str,
+    side: str,
+    quantity: Decimal,
+    order_type: str = "market",
+    *,
+    limit_price: Decimal | None = None,
+    stop_price: Decimal | None = None,
+    stop_loss: Decimal | None = None,
+    take_profit: Decimal | None = None,
+    time_in_force: TimeInForce | None = None,
+    rationale: str = "",
+    source: str = "agent",
+) -> OrderIntent:
+    """A stock or crypto order as `propose_order` builds it, for the agent and for the web
+    UI's own order ticket alike. Raises ValueError for an order the tools don't take.
+
+    A protective order (a stop, or a buy with a stop-loss or take-profit) and any crypto
+    order is good until cancelled whatever `time_in_force` asks, so a position is never
+    bare tomorrow; otherwise `time_in_force` (a day order by default) applies."""
+    if instrument(symbol).option is not None:
+        raise ValueError("that is an option contract; use propose_option_order")
+    kind = OrderType(order_type.lower())
+    if kind not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
+        raise ValueError("only market, limit and stop orders can be proposed for now")
+    direction = Side(side.lower())
+    inst = instrument(symbol)
+    if inst.asset_class is AssetClass.CRYPTO:
+        if kind is OrderType.STOP or stop_loss is not None or take_profit is not None:
+            raise ValueError(
+                "crypto takes market and limit orders only; stops and brackets aren't "
+                "supported for crypto yet"
+            )
+    if kind is OrderType.STOP and direction is not Side.SELL:
+        raise ValueError("stop orders are for selling shares you hold")
+    protective = kind is OrderType.STOP or stop_loss is not None or take_profit is not None
+    # Crypto never closes, so a day order has no day to end with; brokers take GTC.
+    lasting = protective or inst.asset_class is AssetClass.CRYPTO
+    return OrderIntent(
+        account_ref,
+        inst,
+        direction,
+        quantity,
+        kind,
+        limit_price=limit_price,
+        stop_price=stop_price,
+        # Protective orders must outlive the day, or the position is bare tomorrow.
+        time_in_force=TimeInForce.GTC if lasting else (time_in_force or TimeInForce.DAY),
+        rationale=rationale,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        source=source,
+    )
+
+
+def option_intent(
+    account_ref: str,
+    contract: str,
+    side: str,
+    contracts: int | Decimal,
+    limit_price: Decimal,
+    *,
+    rationale: str = "",
+    source: str = "agent",
+) -> OrderIntent:
+    """An option order as `propose_option_order` builds it: a day limit order for whole
+    contracts. Raises ValueError for anything else."""
+    inst = instrument(contract)
+    if inst.option is None:
+        raise ValueError(f"{contract!r} is not an option symbol like AAPL250117C00190000")
+    if isinstance(contracts, bool) or int(contracts) != contracts or contracts < 1:
+        raise ValueError("contracts must be a whole number, 1 or more")
+    return OrderIntent(
+        account_ref,
+        inst,
+        Side(side.lower()),
+        Decimal(int(contracts)),
+        OrderType.LIMIT,
+        limit_price=limit_price,
+        time_in_force=TimeInForce.DAY,  # brokers take options as day orders only
+        rationale=rationale,
+        source=source,
+    )
+
+
 def trade_tools(
     gate: OrderGate, account_ref: str, source: str = "agent"
 ) -> list[Callable[..., Any]]:
@@ -73,37 +159,17 @@ def trade_tools(
             take_profit: Buys only: sell all the shares if the price rises to this level.
             rationale: One or two sentences on why, shown on the ticket and kept in the journal.
         """
-        if instrument(symbol).option is not None:
-            raise ValueError("that is an option contract; use propose_option_order")
-        kind = OrderType(order_type.lower())
-        if kind not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
-            raise ValueError("only market, limit and stop orders can be proposed for now")
-        direction = Side(side.lower())
-        inst = instrument(symbol)
-        if inst.asset_class is AssetClass.CRYPTO:
-            if kind is OrderType.STOP or stop_loss is not None or take_profit is not None:
-                raise ValueError(
-                    "crypto takes market and limit orders only; stops and brackets aren't "
-                    "supported for crypto yet"
-                )
-        if kind is OrderType.STOP and direction is not Side.SELL:
-            raise ValueError("stop orders are for selling shares you hold")
-        protective = kind is OrderType.STOP or stop_loss is not None or take_profit is not None
-        # Crypto never closes, so a day order has no day to end with; brokers take GTC.
-        lasting = protective or inst.asset_class is AssetClass.CRYPTO
-        intent = OrderIntent(
+        intent = stock_intent(
             account_ref,
-            inst,
-            direction,
+            symbol,
+            side,
             Decimal(str(quantity)),
-            kind,
+            order_type,
             limit_price=_price(limit_price),
             stop_price=_price(stop_price),
-            # Protective orders must outlive the day, or the position is bare tomorrow.
-            time_in_force=TimeInForce.GTC if lasting else TimeInForce.DAY,
-            rationale=rationale,
             stop_loss=_price(stop_loss),
             take_profit=_price(take_profit),
+            rationale=rationale,
             source=source,
         )
         return _result(gate.propose(intent))
@@ -132,19 +198,12 @@ def trade_tools(
             limit_price: Price per share, usually near the middle of the bid and ask.
             rationale: One or two sentences on why, shown on the ticket and kept in the journal.
         """
-        inst = instrument(contract)
-        if inst.option is None:
-            raise ValueError(f"{contract!r} is not an option symbol like AAPL250117C00190000")
-        if isinstance(contracts, bool) or int(contracts) != contracts or contracts < 1:
-            raise ValueError("contracts must be a whole number, 1 or more")
-        intent = OrderIntent(
+        intent = option_intent(
             account_ref,
-            inst,
-            Side(side.lower()),
-            Decimal(int(contracts)),
-            OrderType.LIMIT,
-            limit_price=Decimal(str(limit_price)),
-            time_in_force=TimeInForce.DAY,  # brokers take options as day orders only
+            contract,
+            side,
+            contracts,
+            Decimal(str(limit_price)),
             rationale=rationale,
             source=source,
         )

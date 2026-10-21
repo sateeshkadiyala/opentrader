@@ -2689,6 +2689,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     """The web UI's pages and chat, without the server."""
     from .surfaces.chat import ChatStore, WebChat
     from .surfaces.runner import SignalRunner
+    from .surfaces.trading import UiTrader
     from .surfaces.web import BacktestRequest, SymbolData, WebApp
 
     journal = Journal(journal_path, check_same_thread=False)
@@ -2742,6 +2743,15 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         desk.gate.standing = None
         desk.gate.approved_by = "web:local"
         return desk.gate
+
+    # The order ticket, Add/Change stop and option closes: previewed and placed through a
+    # gate like Close's; option chains come from the charts' feed.
+    trader = UiTrader(
+        trade_gate,
+        data=lambda: charts.get()[0],
+        data_lock=charts.use,
+        limits=lambda: RiskLimits.load(Path(risk) if risk else None),
+    )
 
     def cancel(order_id: str) -> str:
         try:
@@ -2940,6 +2950,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         on_risk_saved=risk_saved,
         doctor=run_doctor,
         keys=keys,
+        trading=trader,
     )
 
 

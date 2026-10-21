@@ -1886,3 +1886,369 @@ def test_a_signal_that_queued_a_ticket_is_never_retried(tmp_path):
     assert "put a ticket in the inbox" in location(resp)
     assert journal.events(kind="signal_retry") == []
     assert queue.unhandled() == []
+
+
+# -- the user's own orders: the order ticket, stops and targets, options ----------------------
+
+
+def review_token(resp):
+    location = dict(resp.headers)["Location"]
+    assert "review=" in location, location
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["review"][0]
+
+
+def flash(resp):
+    return urllib.parse.unquote(dict(resp.headers)["Location"])
+
+
+def ticket(web, **fields):
+    form = {"kind": "order", "page": "ABC", "side": "buy", "order_type": "market", **fields}
+    return post(web, "/trade/preview", urllib.parse.urlencode(form))
+
+
+def paper_orders(tmp_path):
+    from opentrader.builtin.csvdata import CsvMarketData
+
+    broker = PaperBroker(CsvMarketData(tmp_path), state_path=tmp_path / "paper.json")
+    return broker, broker.orders()
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_the_order_ticket_reviews_then_places_through_the_gate(monkeypatch, tmp_path):
+    from opentrader.governance import StandingRules
+
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    # a standing rule that covers this order: a click on the ticket is the approval, as a
+    # `y` at the terminal is, and no rule approves it instead
+    StandingRules(journal).add(D(5000))
+    page = get(web, "/symbol?s=ABC").body
+    assert 'action="/trade/preview"' in page and "Trade ABC" in page
+    resp = ticket(web, quantity="4", stop_loss="9", take_profit="12", note="breakout")
+    token = review_token(resp)
+    # a review sends nothing and journals nothing
+    assert not [e for e in journal.events() if e.kind in ("proposal", "approval", "order")]
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "Order ticket · ABC." in page and "Nothing is sent until you approve" in page
+    assert "<dt>Price</dt><dd>10.5</dd>" in page and "<dt>Cost</dt><dd>$42.00</dd>" in page
+    assert "<dt>At risk</dt><dd>$6.00</dd>" in page and "0.01% of equity" in page
+    assert "<dt>Reward</dt><dd>1.0R</dd>" in page and "Risk checks (17)" in page
+    assert 'action="/trade/confirm"' in page and 'name="real_money"' not in page
+    resp = post(web, "/trade/confirm", f"review={token}")
+    assert "Bought 4 ABC at 10.50." in flash(resp), flash(resp)
+    [proposal] = journal.events(kind="proposal")
+    assert proposal.payload["intent"]["source"] == "user"
+    assert proposal.payload["intent"]["time_in_force"] == "gtc"  # protective: outlives the day
+    [approval] = journal.events(kind="approval")
+    assert approval.payload["approval"]["approved_by"] == "web:local"
+    assert {e.kind for e in journal.events(ticket_id=proposal.ticket_id)} >= {
+        "proposal",
+        "risk_check",
+        "approval",
+        "order",
+        "fill",
+    }
+    # one Approve per review
+    resp = post(web, "/trade/confirm", f"review={token}")
+    assert "that review is gone" in flash(resp) and len(journal.events(kind="approval")) == 1
+    _, orders = paper_orders(tmp_path)
+    legs = sorted((o.intent.order_type.value, o.status.value) for o in orders if o.parent_id)
+    assert legs == [("limit", "open"), ("stop", "open")]
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_dollar_risk_sizes_the_buy_from_the_stop(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    token = review_token(ticket(web, risk="30", stop_loss="9"))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "Sized to risk $30.00: $1.50 a share from 10.5 to the stop, so 20 shares." in page
+    assert '<span class="side-buy">BUY</span> 20' in page
+    # never past the risk limits: max_order_notional is $10,000, so 952 shares at 10.5
+    token = review_token(ticket(web, risk="5000", stop_loss="9"))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "so 3333 shares, cut to 952, the most max order value allows." in page
+    assert "Bought 952 ABC" in flash(post(web, "/trade/confirm", f"review={token}"))
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_a_ticket_the_checks_block_has_no_approve(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    token = review_token(ticket(web, quantity="2000"))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "Blocked: 1 of 17 risk checks failed" in page and "per-order limit" in page
+    assert 'action="/trade/confirm"' not in page and "Discard" in page
+    assert "Nothing placed: the risk checks blocked" in flash(
+        post(web, "/trade/confirm", f"review={token}")
+    )
+    # a form that makes no sense is shown again with what was typed
+    token = review_token(ticket(web, quantity="5", risk="40", stop_loss="9"))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "not ready.</strong> Give the number of shares or the $" in page
+    assert 'name="quantity" inputmode="numeric" placeholder="10" value="5"' in page
+    for fields, why in [
+        ({"side": "sell", "quantity": "1", "stop_loss": "9"}, "To protect shares you hold"),
+        ({"quantity": "1", "order_type": "limit"}, "needs its limit price"),
+        ({"quantity": "1", "stop_loss": "9", "take_profit": "8"}, "targets go above"),
+        ({"quantity": "1.5"}, "whole number"),
+    ]:
+        token = review_token(ticket(web, **fields))
+        assert why in get(web, f"/symbol?s=ABC&review={token}").body, why
+    assert not journal.events(kind="proposal")
+    assert "Discarded." in flash(post(web, "/trade/discard", f"review={token}"))
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_add_and_change_a_stop_on_the_paper_broker(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    post(web, "/trade/confirm", f"review={review_token(ticket(web, quantity='4'))}")
+    desk = get(web, "/").body
+    assert "1 without a stop" in desk and 'href="/symbol?s=ABC&amp;exit=stop#exit">Add stop' in desk
+    page = get(web, "/symbol?s=ABC&exit=stop").body
+    assert "Add a stop</strong>. A sell stop for 4 shares" in page
+    form = "kind=exit&page=ABC&what=stop&order=&price=9"
+    token = review_token(post(web, "/trade/preview", form))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "SELL</span> 4" in page and "stop 9" in page and "<dt>At risk</dt><dd>$6.00</dd>" in page
+    text = flash(post(web, "/trade/confirm", f"review={token}"))
+    assert "Order to sell 4 ABC (stop 9) is open." in text, text
+    _, orders = paper_orders(tmp_path)
+    [old] = [o for o in orders if o.status.value == "open"]
+    # change it: the old stop is cancelled, the new one rests
+    assert f'order={old.order_id}#exit">Change stop' in get(web, "/").body
+    page = get(web, f"/symbol?s=ABC&exit=stop&order={old.order_id}").body
+    assert f"It replaces the stop at 9 ({old.order_id})" in page
+    form = f"kind=exit&page=ABC&what=stop&order={old.order_id}&price=9.75"
+    token = review_token(post(web, "/trade/preview", form))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "Approving cancels first:" in page and f"sell 4 ABC stop 9 ({old.order_id})" in page
+    text = flash(post(web, "/trade/confirm", f"review={token}"))
+    assert "Order to sell 4 ABC (stop 9.75) is open. It replaces sell 4 ABC stop 9" in text, text
+    _, orders = paper_orders(tmp_path)
+    status = {o.order_id: (o.status.value, o.intent.stop_price) for o in orders}
+    assert status[old.order_id] == ("canceled", D(9))
+    assert sorted(v for v in status.values() if v[0] == "open") == [("open", D("9.75"))]
+    approvals = [e.payload["approval"]["approved_by"] for e in journal.events(kind="approval")]
+    assert approvals == ["web:local"] * 3
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_a_new_stop_for_a_bracket_cancels_both_legs_and_says_so(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    fields = {"quantity": "4", "stop_loss": "9", "take_profit": "12"}
+    post(web, "/trade/confirm", f"review={review_token(ticket(web, **fields))}")
+    _, orders = paper_orders(tmp_path)
+    stop = next(o for o in orders if o.intent.order_type.value == "stop")
+    form = f"kind=exit&page=ABC&what=stop&order={stop.order_id}&price=9.5"
+    token = review_token(post(web, "/trade/preview", form))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "sell 4 ABC limit 12" in page and "other exit orders go too" in page
+    post(web, "/trade/confirm", f"review={token}")
+    _, orders = paper_orders(tmp_path)
+    open_now = [
+        (o.intent.order_type.value, o.intent.stop_price) for o in orders if o.status.value == "open"
+    ]
+    assert open_now == [("stop", D("9.5"))]
+
+
+def test_a_failed_replacement_says_the_position_is_unprotected(tmp_path):
+    from opentrader.core import OrderType, TimeInForce
+    from opentrader.governance import RiskLimits
+    from opentrader.surfaces.trading import UiTrader
+
+    class Flaky(PaperBroker):
+        fail = False
+
+        def submit(self, order):
+            if self.fail:
+                raise ConnectionError("broker down")
+            return super().submit(order)
+
+    journal = Journal()
+    broker = Flaky(Prices())
+    limits = RiskLimits(check_quote_age=False)
+    gate = OrderGate(broker, Prices(), journal, limits, approver=lambda t: True)
+    gate.propose(OrderIntent("paper:main", Instrument("AAPL"), Side.BUY, D(5)))
+
+    def stop(price):
+        return OrderIntent(
+            "paper:main",
+            Instrument("AAPL"),
+            Side.SELL,
+            D(5),
+            OrderType.STOP,
+            stop_price=D(price),
+            time_in_force=TimeInForce.GTC,
+        )
+
+    old = gate.propose(stop(90)).order
+    trader = UiTrader(lambda: gate)
+    # the checks block the new one (trading halted): the old stop is never touched
+    halt = tmp_path / "HALT"
+    gate.halt_path = halt
+    halt.touch()
+    text = trader.place(stop(95), seen=D(100), cancel_first=[old.order_id])
+    assert text.startswith("Not placed, blocked by risk checks: kill_switch")
+    assert "unprotected" not in text and broker.orders()[-1].status.value == "open"
+    halt.unlink()
+    # the price moved more than 2% since the review: nothing is cancelled either
+    text = trader.place(stop(95), seen=D(90), cancel_first=[old.order_id])
+    assert "the price moved 11.1% since you reviewed it" in text
+    assert {o.order_id: o.status.value for o in broker.orders()}[old.order_id] == "open"
+    # the broker fails on the new one after the old one was cancelled: the page says so
+    broker.fail = True
+    text = trader.place(stop(95), seen=D(100), cancel_first=[old.order_id])
+    assert "broker down" in text and "WARNING: AAPL is unprotected now" in text
+    assert "(sell 5 AAPL stop 90) was cancelled" in text
+
+
+# -- options on the symbol page ---------------------------------------------------------------
+
+
+def option_desk(tmp_path, options=True):
+    from datetime import date, timedelta
+
+    from opentrader.core import AssetClass, OptionQuote, OptionRight, OrderType
+    from opentrader.core.options import occ_symbol, resolve_instrument
+    from opentrader.governance import RiskLimits
+    from opentrader.surfaces.trading import UiTrader
+
+    soon = date.today() + timedelta(days=30)
+    later = soon + timedelta(days=28)
+
+    class Chains(Prices):
+        def quote(self, instrument):
+            if instrument.option is not None:
+                return Quote(instrument, D(2), D("2.2"), D("2.1"), datetime.now(UTC))
+            return super().quote(instrument)
+
+        def option_expirations(self, underlying):
+            return [date.today() - timedelta(days=1), soon, later, later + timedelta(days=7)]
+
+        def option_chain(self, underlying, expiry):
+            out = []
+            for strike in range(80, 125, 5):
+                for right in (OptionRight.CALL, OptionRight.PUT):
+                    inst = resolve_instrument(occ_symbol(underlying, expiry, right, D(strike)))
+                    out.append(OptionQuote(inst, D(2), D("2.2"), D("2.1")))
+            return out
+
+    data = Chains()
+    journal = Journal(check_same_thread=False)
+    broker = PaperBroker(data)
+    classes = {AssetClass.EQUITY, AssetClass.OPTION} if options else {AssetClass.EQUITY}
+    limits = RiskLimits(asset_classes=frozenset(classes), check_quote_age=False)
+    contract = occ_symbol("AAPL", soon, OptionRight.CALL, D(100))
+    OrderGate(
+        broker,
+        data,
+        journal,
+        RiskLimits(
+            asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}), check_quote_age=False
+        ),
+        approver=lambda t: True,
+    ).propose(
+        OrderIntent(
+            "paper:main",
+            resolve_instrument(contract),
+            Side.BUY,
+            D(1),
+            OrderType.LIMIT,
+            limit_price=D("2.2"),
+        )
+    )
+
+    def gate():
+        return OrderGate(broker, data, journal, limits, approver=lambda t: True)
+
+    web = WebApp(
+        journal,
+        snapshot=lambda: cli._read_snapshot(data, broker),
+        place=lambda item, by: "",
+        halt_path=tmp_path / "HALT",
+        limits=lambda: {},
+        describe=cli.summarize,
+        trading=UiTrader(gate, data=lambda: data, limits=lambda: limits),
+        key="k3y",
+        port=8700,
+    )
+    return web, journal, broker, contract
+
+
+def test_options_show_on_the_stocks_page_and_close_at_the_mid(tmp_path):
+    web, journal, broker, contract = option_desk(tmp_path)
+    desk = get(web, "/").body
+    close = f"/symbol?s=AAPL&amp;opt={contract}&amp;act=close#optticket"
+    assert f'href="{close}">Close' in desk
+    page = get(web, f"/symbol?s=AAPL&opt={contract}&act=close").body
+    assert '<h2 id="options">Options</h2>' in page and "AAPL" in page
+    assert page.count("<h3>Expires") == 2  # the nearest two that haven't expired
+    assert page.count("<strong>100</strong>") == 2 and "<strong>80</strong>" not in page
+    assert "<strong>90</strong>" in page and "<strong>110</strong>" in page  # 5 around 100
+    assert (
+        'name="side" value="sell"' in page
+        and 'name="contracts" inputmode="numeric" required\n    value="1"' in page
+    )
+    assert 'value="2.10"' in page and "A roll is two tickets" not in page
+    form = f"kind=option&page=AAPL&contract={contract}&side=sell&contracts=1&limit_price=2.10"
+    token = review_token(post(web, "/trade/preview", form))
+    page = get(web, f"/symbol?s=AAPL&review={token}").body
+    assert (
+        "Option ticket." in page
+        and "limit 2.10" in page
+        and "<dt>Cost</dt><dd>$210.00</dd>" in page
+    )
+    text = flash(post(web, "/trade/confirm", f"review={token}"))
+    # a limit at the mid rests until a buyer meets it
+    assert "Order to sell 1 AAPL" in text and "call (limit 2.10) is open." in text, text
+    [resting] = [o for o in broker.orders() if o.status.value == "open"]
+    assert resting.intent.limit_price == D("2.10") and resting.intent.time_in_force.value == "day"
+    page = get(web, "/symbol?s=AAPL").body
+    assert resting.order_id in page  # the stock's page lists its contracts' orders
+    approval = journal.events(kind="approval")[-1].payload["approval"]
+    assert approval["approved_by"] == "web:local"
+    # the chain's Buy opens a ticket for a new contract
+    buy = get(web, f"/symbol?s=AAPL&opt={contract}&act=buy").body
+    assert 'name="side" value="buy"' in buy and 'value="2.10"' in buy
+
+
+def test_roll_says_it_is_two_tickets_and_options_off_shows_no_chain(tmp_path):
+    web, _, _, contract = option_desk(tmp_path)
+    page = get(web, f"/symbol?s=AAPL&opt={contract}&act=roll").body
+    assert "A roll is two tickets here." in page and 'name="roll" value="1"' in page
+    web, _, _, contract = option_desk(tmp_path, options=False)
+    page = get(web, "/symbol?s=AAPL").body
+    assert "<h3>Expires" not in page and "add &quot;option&quot; to asset_classes" in page
+    # a close is still reviewed, and the gate blocks it
+    form = f"kind=option&page=AAPL&contract={contract}&side=sell&contracts=1&limit_price=2.10"
+    token = review_token(post(web, "/trade/preview", form))
+    assert "option is not allowed" in get(web, f"/symbol?s=AAPL&review={token}").body
+    # a contract on another stock is refused
+    form = form.replace("page=AAPL", "page=MSFT")
+    token = review_token(post(web, "/trade/preview", form))
+    assert "That contract isn&#x27;t on MSFT." in get(web, f"/symbol?s=MSFT&review={token}").body
+
+
+def test_trade_posts_keep_the_site_checks(tmp_path):
+    web, journal, _, _ = option_desk(tmp_path)
+    body = b"kind=order&page=AAPL&side=buy&quantity=1"
+    assert web.handle("POST", "/trade/preview", {**HOST}, body).status == 401
+    headers = {**HOST, "cookie": "opentrader_ui=k3y", "origin": "https://evil.example"}
+    assert web.handle("POST", "/trade/preview", headers, body).status == 403
+    assert web.handle("POST", "/trade/confirm", {**headers, "host": "evil:8700"}, b"").status == 403
+    assert not web._drafts
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_a_new_target_never_cancels_a_stop(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    fields = {"quantity": "4", "stop_loss": "9", "take_profit": "12"}
+    post(web, "/trade/confirm", f"review={review_token(ticket(web, **fields))}")
+    _, orders = paper_orders(tmp_path)
+    target = next(o for o in orders if o.intent.order_type.value == "limit")
+    assert "exit=target#exit" not in get(web, "/symbol?s=ABC").body  # no Add target
+    form = f"kind=exit&page=ABC&what=target&order={target.order_id}&price=13"
+    token = review_token(post(web, "/trade/preview", form))
+    page = get(web, f"/symbol?s=ABC&review={token}").body
+    assert "a new target would cancel the stop. The stop stays" in page
+    assert 'action="/trade/confirm"' not in page
+    _, after = paper_orders(tmp_path)
+    assert [o.status for o in after] == [o.status for o in orders]
