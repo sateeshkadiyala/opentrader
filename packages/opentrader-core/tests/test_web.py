@@ -671,7 +671,9 @@ def test_symbol_page(tmp_path):
     ]
     web, journal, _ = app(tmp_path, snapshot=desk_snapshot)
     web.chat = WebChat(lambda c: None, str)
-    web.symbol_data = lambda s: SymbolData(Quote(Instrument(s), None, None, D(220), NOW), bars)
+    web.symbol_data = lambda s, span: SymbolData(
+        Quote(Instrument(s), None, None, D(220), NOW), bars
+    )
     SignalQueue(journal).submit(manual_signal("s1", "NVDA", Side.BUY, NOW))
     body = get(web, "/symbol?s=nvda").body
     assert "<h1>NVDA</h1>" in body and "220.00" in body and "<svg" in body
@@ -1400,7 +1402,7 @@ def test_faint_text_meets_wcag_aa_in_both_themes():
 
     from opentrader.surfaces.web import _CSS
 
-    light, dark = re.findall(r":root \{([^}]*)\}", _CSS)[:2]
+    light, dark = re.findall(r':root(?:\[data-theme="dark"\])? \{([^}]*)\}', _CSS)[:2]
     for theme in (light, dark):
         colors = dict(re.findall(r"--([a-z-]+): (#[0-9a-f]{6})", theme))
         for background in ("card", "side", "bg"):
@@ -2252,3 +2254,404 @@ def test_a_new_target_never_cancels_a_stop(monkeypatch, tmp_path):
     assert 'action="/trade/confirm"' not in page
     _, after = paper_orders(tmp_path)
     assert [o.status for o in after] == [o.status for o in orders]
+
+
+# -- the journal: filters and pages -----------------------------------------------------------
+
+
+def _links(body):
+    import re
+    from html import unescape
+
+    return {
+        m.group(2): unescape(m.group(1))
+        for m in re.finditer(r'<a href="(/journal\?[^"]*)" rel="(prev|next)"', body)
+    }
+
+
+def test_journal_pages_older_and_newer(tmp_path):
+    web, journal, _ = app(tmp_path)
+    for i in range(250):
+        journal.record("note", {"symbol": "AAPL" if i % 2 else "MSFT", "i": i})
+        journal.record("model_turn", {"tool_calls": [], "text": "hm"})  # hidden unless asked
+    first = get(web, "/journal").body
+    assert first.count("<tr>") == 101 and "Older" in first  # a header row and 100 events
+    assert set(_links(first)) == {"next"}
+    second = get(web, _links(first)["next"]).body
+    assert set(_links(second)) == {"prev", "next"} and "Newest" in second
+    third = get(web, _links(second)["next"]).body
+    assert third.count("<tr>") == 51 and set(_links(third)) == {"prev"}
+    back = get(web, _links(third)["prev"]).body
+    assert back.count("<tr>") == 101
+    assert _links(back)["next"] == _links(second)["next"]  # the same page as before
+    shown = get(web, "/journal?all=1").body
+    assert "model_turn" in shown and "model_turn" not in first.split("<table")[1]
+
+
+def test_journal_filters_by_kind_symbol_and_day(tmp_path):
+    from datetime import timedelta
+
+    web, journal, _ = app(tmp_path)
+    clock = {"now": datetime(2026, 10, 1, 16, tzinfo=UTC)}
+    journal._clock = lambda: clock["now"]
+    for day in range(10):
+        clock["now"] = datetime(2026, 10, 1, 16, tzinfo=UTC) + timedelta(days=day)
+        journal.record("signal", {"signal": manual_signal(f"s{day}", "NVDA", Side.BUY, NOW)})
+        journal.record("halted", {"by": "me"})
+    body = get(web, "/journal?kind=signal&symbol=nvda&from=2026-10-03&to=2026-10-05").body
+    rows = body.split("<table")[1]
+    assert rows.count("<tr>") == 4 and "halted" not in rows
+    assert "Oct 05" in rows and "Oct 06" not in rows and "Oct 02" not in rows
+    assert (
+        "naming NVDA" in body
+        and 'value="NVDA"' in body
+        and '<option value="signal" selected' in body
+    )
+    assert "Nothing matches" in get(web, "/journal?symbol=AAPL").body
+    assert "Nothing matches" in get(web, "/journal?from=2027-01-01").body
+    # nonsense is ignored, not an error
+    for q in ("kind=<x>", "symbol=<x>", "from=yesterday", "older=abc", "newer=-1"):
+        assert get(web, f"/journal?{q}").status == 200, q
+    assert "&lt;x&gt;" not in get(web, "/journal?kind=<x>").body
+
+
+def test_journal_stays_fast_on_a_long_journal(tmp_path):
+    """100,000 events: each page is a handful of indexed queries, not a scan."""
+    import json
+    import time
+    from datetime import timedelta
+
+    web, journal, _ = app(tmp_path)
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    kinds = ["model_turn", "note", "memo", "order_note", "mark"]
+    rows = [
+        (
+            (t0 + timedelta(minutes=i)).isoformat(),
+            "s",
+            kinds[i % 5],
+            None,
+            f"t-{i // 5}",
+            None,
+            json.dumps({"symbol": "RARE" if i % 997 == 0 else "AAPL", "tool_calls": []}),
+        )
+        for i in range(100_000)
+    ]
+    with journal._db:
+        journal._db.executemany(
+            "INSERT INTO events (ts, session_id, kind, account_ref, ticket_id, order_id, payload)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    get(web, "/journal?symbol=RARE")  # the first symbol query notes every event's symbols
+    statements = []
+    journal._db.set_trace_callback(statements.append)
+    pages = [
+        "/journal",
+        "/journal?older=50000",
+        "/journal?newer=50000",
+        "/journal?symbol=RARE",
+        "/journal?symbol=AAPL&older=60000",
+        "/journal?kind=memo&from=2026-02-01&to=2026-02-10",
+        "/journal?all=1&older=1000",
+    ]
+    for path in pages:
+        statements.clear()
+        start = time.perf_counter()
+        body = get(web, path).body
+        took = time.perf_counter() - start
+        assert "<table" in body, path
+        assert len(statements) <= 12, (path, statements)
+        assert took < 0.5, (path, took)
+    journal._db.set_trace_callback(None)
+
+
+# -- the theme and the login key --------------------------------------------------------------
+
+
+def test_theme_cookie_sets_the_page_theme(tmp_path):
+    web, _, _ = app(tmp_path)
+    page = get(web, "/").body
+    assert page.startswith('<!doctype html><html lang="en"><head>')  # auto: follow the OS
+    assert "prefers-color-scheme: dark" in page and ':root[data-theme="dark"]' in page
+    assert 'value="auto" aria-pressed="true"' in page
+    resp = post(web, "/theme", "theme=dark&back=/journal")
+    assert resp.status == 303 and dict(resp.headers)["Location"] == "/journal"
+    cookie = dict(resp.headers)["Set-Cookie"]
+    assert cookie.startswith("opentrader_theme=dark;") and "SameSite=Strict" in cookie
+    dark = web.handle(
+        "GET", "/journal", {**HOST, "cookie": "opentrader_ui=k3y; opentrader_theme=dark"}
+    )
+    assert dark.body.startswith('<!doctype html><html lang="en" data-theme="dark">')
+    assert 'value="dark" aria-pressed="true"' in dark.body
+    # the locked page is drawn in it too; nonsense is ignored
+    locked = web.handle("GET", "/", {**HOST, "cookie": "opentrader_theme=light"})
+    assert locked.status == 401 and 'data-theme="light"' in locked.body
+    odd = web.handle("GET", "/", {**HOST, "cookie": 'opentrader_ui=k3y; opentrader_theme="><x'})
+    assert odd.body.startswith('<!doctype html><html lang="en"><head>')
+    assert "Max-Age=0" in dict(post(web, "/theme", "theme=auto").headers)["Set-Cookie"]
+    assert "Set-Cookie" not in dict(post(web, "/theme", "theme=pink").headers)
+    # a form post from another site is refused, as for every other action
+    assert post(web, "/theme", "theme=dark", origin="https://evil.example").status == 403
+    assert "Appearance" in get(web, "/settings").body
+
+
+def test_locked_tabs_say_how_to_get_the_link(tmp_path):
+    web, _, _ = app(tmp_path)
+    body = get(web, "/", cookie=False).body
+    assert "run <code>opentrader ui</code>" in body and "--new-key" in body
+
+
+def test_login_key_is_kept_private_and_stable(tmp_path):
+    import os
+    import stat
+
+    from opentrader.surfaces.web import login_key
+
+    path = tmp_path / "home" / "ui.key"
+    key, note = login_key(path)
+    assert len(key) >= 32 and "saved in" in note
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert login_key(path) == (key, "")  # the next run: same key, nothing to say
+    rotated, note = login_key(path, new=True)
+    assert rotated != key and "new login key" in note and login_key(path)[0] == rotated
+    os.chmod(path, 0o644)  # readable by others: not used
+    loose, note = login_key(path)
+    assert loose != rotated and "read by others" in note
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.write_text("short")
+    os.chmod(path, 0o600)
+    assert "didn't hold a key" in login_key(path)[1]
+    path.unlink()
+    path.symlink_to(tmp_path / "elsewhere")
+    assert "a link" in login_key(path)[1] and not path.is_symlink()
+    assert [p.name for p in path.parent.iterdir()] == ["ui.key"]  # no temp files left
+
+
+def test_ui_uses_the_saved_key(monkeypatch, tmp_path, isolated_home, capsys):
+    from opentrader.surfaces import web as web_module
+
+    started = []
+
+    class Server:
+        def __init__(self, app, port):
+            self.app = app
+            self.login_url = f"http://127.0.0.1:{port}/login?key={app.key}"
+            started.append(app.key)
+
+        def start(self):
+            raise KeyboardInterrupt  # stop at once
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(web_module, "WebServer", Server)
+    argv = ["ui", "--journal", str(tmp_path / "j.db"), "--no-browser", "--no-signals"]
+    for extra in ([], [], ["--new-key"]):
+        try:
+            cli.main([*argv, *extra])
+        except KeyboardInterrupt:
+            pass
+    assert started[0] == started[1] != started[2]
+    assert (isolated_home / "ui.key").read_text().strip() == started[2]
+    out = capsys.readouterr().out
+    assert "made a new login key" in out
+
+
+# -- results: curves, the calendar and symbols ------------------------------------------------
+
+
+def _traded_journal(journal, snapshots=True):
+    """Two AAPL trades (a win and a loss) and an MSFT win, closed on two days, with equity
+    snapshots: the way the gate records them."""
+    from datetime import timedelta
+
+    from opentrader.core import Order, OrderStatus
+    from opentrader.journal import trade_results
+
+    clock = {"now": NOW - timedelta(days=3)}
+    journal._clock = lambda: clock["now"]
+    n = 0
+
+    def fill(symbol, side, qty, price):
+        nonlocal n
+        n += 1
+        intent = OrderIntent("paper:main", Instrument(symbol), side, D(qty))
+        order = Order(f"o-{n}", intent, OrderStatus.FILLED, D(qty), D(price))
+        journal.record("order", {"order": order}, order_id=f"o-{n}", account_ref="paper:main")
+        journal.record(
+            "fill",
+            {"quantity": str(qty), "price": str(price)},
+            order_id=f"o-{n}",
+            account_ref="paper:main",
+        )
+
+    def snap(equity):
+        if snapshots:
+            journal.record("equity_snapshot", {"equity": equity}, account_ref="paper:main")
+
+    snap("10000")
+    fill("AAPL", Side.BUY, 10, 100)
+    fill("AAPL", Side.SELL, 10, 110)  # +100
+    fill("MSFT", Side.BUY, 5, 200)
+    clock["now"] = NOW - timedelta(days=1)
+    snap("10100")
+    fill("MSFT", Side.SELL, 5, 210)  # +50
+    fill("AAPL", Side.BUY, 10, 100)
+    fill("AAPL", Side.SELL, 10, 97)  # -30
+    clock["now"] = NOW
+    snap("10120")
+    return trade_results(journal)
+
+
+def test_results_show_curves_a_calendar_and_symbols(tmp_path):
+    import re
+
+    web, journal, _ = app(tmp_path)
+    results = _traded_journal(journal)
+    assert {k: (g.trades, g.pnl) for k, g in results.by_symbol().items()} == {
+        "AAPL": (2, D(70)),
+        "MSFT": (1, D(50)),
+    }
+    body = get(web, "/report").body
+    assert 'aria-label="equity of paper:main"' in body and "$10,100.00" in body
+    assert 'aria-label="realized P&amp;L, added up"' in body and "break-even" in body
+    assert body.count(' wide" viewBox') == 2 and body.count(' narrow" viewBox') == 2
+    assert "data-points=" in body  # hover values for the script
+    # the calendar: this month, with the two days' P&L
+    month = datetime.now(MARKET_TZ).strftime("%B %Y")
+    assert f"<caption>{month}" in body
+    days = results.by_day(MARKET_TZ)
+    assert sorted(days.values()) == [D(20), D(100)]
+    assert 'class="day good' in body and "$100.00" in body
+    # by symbol: trades, won, win rate and P&L, best first
+    table = body.split("<h2>By symbol</h2>")[1].split("</table>")[0]
+    rows = re.findall(r"<tr>(.*?)</tr>", table)
+    assert "AAPL" in rows[1] and "50%" in rows[1] and "+$70.00" in rows[1]
+    assert "MSFT" in rows[2] and "100%" in rows[2]
+
+
+def test_results_window_and_the_month_grid(tmp_path):
+    from opentrader.surfaces.charts import pnl_calendar
+
+    web, journal, _ = app(tmp_path)
+    _traded_journal(journal)
+    web.journal = journal
+    body = get(web, "/report?days=7").body
+    assert "Equity · paper:main" in body
+    cal = pnl_calendar(2026, 2, {})
+    assert "<caption>February 2026" in cal and cal.count("<tr>") == 6  # head and 5 weeks
+    web, journal, _ = app(tmp_path)
+    _traded_journal(journal, snapshots=False)
+    body = get(web, "/report").body
+    assert "No equity snapshots in this window" in body and "Realized P&amp;L" in body
+    from datetime import date
+
+    cal = pnl_calendar(2026, 2, {date(2026, 2, 3): D("-5.25")})
+    assert ">-$5</span>" in cal and 'title="-$5.25"' in cal
+
+
+# -- the symbol page: ranges, intraday bars, live price -------------------------------------
+
+
+class Feed:
+    """Daily bars for 30 sessions and 5-minute bars for the last two, like Yahoo or Alpaca."""
+
+    def __init__(self, intraday=True):
+        from datetime import timedelta
+
+        from opentrader.core import Bar, Timeframe
+
+        self.intraday = intraday
+        self.asked = []
+        day0 = datetime(2026, 9, 1, 20, tzinfo=UTC)
+        self.daily = [
+            Bar(
+                Instrument("NVDA"), Timeframe.D1, day0 + timedelta(days=i), *(D(100 + i),) * 4, D(1)
+            )
+            for i in range(30)
+        ]
+        last = self.daily[-1].ts.astimezone(MARKET_TZ).replace(hour=9, minute=30)
+        self.minutes = [
+            Bar(
+                Instrument("NVDA"),
+                Timeframe.M5,
+                (last - timedelta(days=d)) + timedelta(minutes=5 * i),
+                *(D(129) + D(i) / 10,) * 4,
+                D(1),
+            )
+            for d in (1, 0)
+            for i in range(78)
+        ]
+
+    def quote(self, instrument):
+        return Quote(instrument, None, None, D("131.50"), self.daily[-1].ts)
+
+    def bars(self, instrument, timeframe, start, end):
+        from opentrader.core import Timeframe
+
+        self.asked.append(timeframe)
+        if timeframe is Timeframe.D1:
+            return [b for b in self.daily if start <= b.ts <= end]
+        if not self.intraday:
+            raise ValueError("daily bars only")
+        return self.minutes
+
+
+def test_read_symbol_ranges_and_intraday():
+    from opentrader.core import Timeframe
+    from opentrader.surfaces.web import read_symbol
+
+    now = Feed().daily[-1].ts
+    feed = Feed()
+    one = read_symbol(feed, "NVDA", "1D", now)
+    assert one.intraday and len(one.bars) == 78 and one.note is None
+    assert one.prev_close == D(128)  # the day before the quote's
+    assert Timeframe.M5 in feed.asked
+    assert len(read_symbol(Feed(), "NVDA", "5D", now).bars) == 156  # both days it has
+    assert len(read_symbol(Feed(), "NVDA", "1M", now).bars) == 22
+    assert read_symbol(Feed(), "NVDA", "nonsense", now).span == "6M"
+    daily_only = Feed(intraday=False)
+    one = read_symbol(daily_only, "NVDA", "1D", now)
+    assert not one.intraday and len(one.bars) == 22 and "daily bars only" in one.note
+    assert daily_only.asked == [Timeframe.D1]  # it didn't ask a feed that said it can't
+    failing = Feed()
+    failing.minutes = []
+    assert "No intraday bars came" in read_symbol(failing, "NVDA", "1D", now).note
+
+
+def test_symbol_page_has_ranges_hover_and_a_live_price(tmp_path):
+    from opentrader.surfaces.web import read_symbol
+
+    feed = Feed()
+    now = feed.daily[-1].ts
+    web, _, _ = app(tmp_path, snapshot=desk_snapshot)
+    web.symbol_data = lambda s, span: read_symbol(feed, s, span, now)
+    web.live_quote = lambda s: read_symbol(feed, s, "1M", now)
+    body = get(web, "/symbol?s=NVDA").body
+    assert '<strong class="chosen" aria-current="true">6M</strong>' in body
+    assert 'href="/symbol?s=NVDA&amp;range=1D"' in body
+    assert 'class="quote" data-quote="NVDA"' in body and "+3.50 (+2.73%)" in body
+    assert "data-points=" in body and '<g class="hover" visibility="hidden">' in body
+    day = get(web, "/symbol?s=NVDA&range=1D").body
+    assert "NVDA price chart, 1D" in day and ">09:30</text>" in day and ">15:55</text>" in day
+    feed.intraday = False
+    day = get(web, "/symbol?s=NVDA&range=1D").body
+    assert "daily bars only" in day and "last month of daily closes" in day
+    poll = get(web, "/symbol/poll?s=nvda")
+    assert poll.content_type == "application/json" and "131.50" in poll.body
+    assert "+3.50" in poll.body
+    assert get(web, "/symbol/poll?s=<x>").status == 404
+    assert get(web, "/symbol/poll?s=NVDA", cookie=False).status == 401
+    # no script: the same chart, without the hover values
+    from opentrader.surfaces.charts import price_chart
+
+    plain = price_chart([now, now], [D(1), D(2)])
+    assert "data-points" not in plain and "<polyline" in plain
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_csv_feed_says_it_has_no_intraday_chart(monkeypatch, tmp_path):
+    web, _ = ui(monkeypatch, tmp_path, [])
+    body = get(web, "/symbol?s=ABC&range=5D").body
+    assert "daily bars only" in body and "10.50" in body
+    assert "10.50" in get(web, "/symbol/poll?s=ABC").body

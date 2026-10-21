@@ -12,8 +12,9 @@ terminal), and the chat is `opentrader chat`, with its order prompts as buttons.
 the user enters on a symbol's page (the order ticket, Add or Change stop and target, an
 option's Close) are reviewed and then placed through the order gate (see `trading.py`).
 
-It listens on 127.0.0.1 only, and every request needs the session key from the link that
-`opentrader ui` prints, kept in a strict same-site cookie. Requests whose Host header isn't
+It listens on 127.0.0.1 only, and every request needs the key from the link that
+`opentrader ui` prints (kept in ~/.opentrader/ui.key, so it survives a restart; see
+`login_key`), held in a strict same-site cookie. Requests whose Host header isn't
 this machine are refused, so a web page can't reach the UI by rebinding a domain name to
 127.0.0.1. The pages are plain HTML from the standard library, and work without scripts; one
 small script of our own (no others may load) keeps the chat live, counts waiting tickets in
@@ -24,12 +25,15 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import secrets
+import stat
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
@@ -51,6 +55,7 @@ from ..core.models import (
     Quote,
     Side,
     Signal,
+    Timeframe,
     TimeInForce,
 )
 from ..core.options import (
@@ -68,18 +73,22 @@ from ..governance.live import LiveAccounts, is_live_ref
 from ..governance.risk import HARD_LIMITS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
-from ..journal import Journal, JournalEvent, trade_results
+from ..journal import Journal, JournalEvent, Results, trade_results
+from ..tools.registry import Tier
 from ..triggers.config import AutomationConfig
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
-from .charts import responsive_chart, sparkline
+from .charts import pnl_calendar, responsive_chart, sparkline
 from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
 from .markdown import render as markdown
+from .mcp_ui import McpPanel, ServerView
 from .runner import RunnerState, SignalRunner
 from .trading import OptionsView, Preview, UiTrader
 
 COOKIE = "opentrader_ui"
+THEME_COOKIE = "opentrader_theme"  # light, dark, or none: follow the OS
+THEMES = ("auto", "light", "dark")
 MAX_FORM = 8 * 1024
 # a ticker (BRK.B, or BRK-B as Yahoo writes it), or a crypto pair such as BTC/USD
 SYMBOL = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|[A-Z0-9]{2,10}/USD)$")
@@ -87,6 +96,7 @@ REPORT_DAYS = {"7": 7, "30": 30, "0": 0, "all": 0}
 SIDEBAR_CHATS = 30  # the sidebar lists the newest; the Chats page has the rest
 REVIEW_FOR = timedelta(minutes=15)  # how long an order ticket's review can wait for Approve
 MAX_SHARES = 1_000_000
+JOURNAL_PAGE = 100  # events on one page of the Journal
 # what looks like a key or token, to blank out of settings shown on a page: a Telegram bot
 # token, a long run of letters and digits, or anything after key=, token= and the like
 _SECRET = re.compile(
@@ -113,11 +123,87 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class SymbolData:
-    """A quote and daily bars for one symbol's page. `error` explains what's missing."""
+    """A quote and bars for one symbol's page. `error` explains what's missing; `note` what
+    the chart shows instead (daily closes when the feed has no intraday bars). `prev_close`
+    is the last close before the quote's day, for the change."""
 
     quote: Quote | None = None
     bars: Sequence[Bar] = ()
     error: str | None = None
+    prev_close: Decimal | None = None
+    span: str = "6M"
+    intraday: bool = False
+    note: str | None = None
+
+
+# The symbol page's chart ranges: the bars asked for, and how far back. 1D and 5D are
+# intraday when the feed has intraday bars (a feed says it hasn't with `intraday = False`).
+SPANS = ("1D", "5D", "1M", "6M", "1Y")
+DEFAULT_SPAN = "6M"
+_DAILY = {"1M": 22, "6M": 130, "1Y": 260}  # sessions shown
+_INTRADAY = {"1D": (Timeframe.M5, 1), "5D": (Timeframe.M15, 5)}  # bar size, sessions
+
+
+def read_symbol(
+    data: Any, symbol: str, span: str = DEFAULT_SPAN, now: datetime | None = None
+) -> SymbolData:
+    """A symbol page's quote and bars for one range, from a market data feed. A feed that
+    can't give intraday bars gets the last month of daily closes for 1D and 5D, with a note
+    saying so."""
+    span = span if span in SPANS else DEFAULT_SPAN
+    now = now or datetime.now(UTC)
+    instrument = resolve_instrument(symbol)
+    quote = None
+    daily: list[Bar] = []
+    try:
+        quote = data.quote(instrument)
+    except Exception:
+        pass
+    back = {"1M": 40, "6M": 200, "1Y": 380}.get(span, 45)
+    try:
+        daily = list(data.bars(instrument, Timeframe.D1, now - timedelta(days=back), now))
+    except Exception:
+        pass
+    prev = _prev_close(daily, quote)
+    bars: list[Bar] = []
+    intraday, note = False, None
+    if span in _INTRADAY:
+        size, sessions = _INTRADAY[span]
+        if getattr(data, "intraday", True):
+            try:
+                found = data.bars(instrument, size, now - timedelta(days=sessions + 6), now)
+            except Exception:
+                found = []
+            days = sorted({b.ts.astimezone(MARKET_TZ).date() for b in found})[-sessions:]
+            bars = [b for b in found if b.ts.astimezone(MARKET_TZ).date() in days]
+            if not bars:
+                note = "No intraday bars came from the data feed"
+        else:
+            note = "This data feed has daily bars only, so there's no intraday chart"
+        if bars:
+            intraday = True
+        else:
+            bars = daily[-_DAILY["1M"] :]
+            note = f"{note}; the chart shows the last month of daily closes."
+    else:
+        bars = daily[-_DAILY[span] :]
+    if quote is None and not bars:
+        return SymbolData(error=f"No data for {symbol}. Check the symbol.", span=span)
+    error = None
+    if quote is None:
+        error = "No live quote right now; the chart shows the last close."
+    elif not bars:
+        error = "No price history for a chart."
+    return SymbolData(quote, bars, error, prev, span, intraday, note)
+
+
+def _prev_close(daily: Sequence[Bar], quote: Quote | None) -> Decimal | None:
+    """The last daily close before the day of the quote (or of the last bar)."""
+    if not daily:
+        return None
+    day = (quote.ts if quote is not None else daily[-1].ts).astimezone(MARKET_TZ).date()
+    before = [b for b in daily if b.ts.astimezone(MARKET_TZ).date() < day]
+    return before[-1].close if before else None
 
 
 @dataclass(frozen=True)
@@ -150,6 +236,120 @@ class Draft:
 
 
 @dataclass(frozen=True)
+class _JournalFilter:
+    """The Journal page's filters, from its query string: one kind, a symbol, a range of
+    market-time days, and whether model turns and tool runs show."""
+
+    kind: str | None = None
+    symbol: str | None = None
+    start: date | None = None
+    end: date | None = None
+    everything: bool = False
+    kinds: Sequence[str] = ()
+
+    @classmethod
+    def read(cls, query: dict[str, str], kinds: Sequence[str]) -> _JournalFilter:
+        kind = query.get("kind", "").strip()
+        symbol = query.get("symbol", "").strip().upper()
+
+        def day(name: str) -> date | None:
+            try:
+                return date.fromisoformat(query.get(name, "").strip()[:10])
+            except ValueError:
+                return None
+
+        start, end = day("from"), day("to")
+        if start and end and end < start:
+            start, end = end, start
+        return cls(
+            kind if kind in kinds else None,
+            symbol if SYMBOL.match(symbol) else None,
+            start,
+            end,
+            query.get("all") == "1",
+            kinds,
+        )
+
+    @property
+    def active(self) -> bool:
+        return bool(self.kind or self.symbol or self.start or self.end)
+
+    def bounds(self, journal: Journal) -> tuple[int, int | None]:
+        """The ids the dates allow: after `low`, before `high` (None: no upper bound)."""
+        low, high = 0, None
+        if self.start is not None:
+            first = journal.first_id_since(_market_midnight(self.start))
+            low = first - 1 if first is not None else journal.last_id()
+        if self.end is not None:
+            high = journal.first_id_since(_market_midnight(self.end + timedelta(days=1)))
+        return low, high
+
+    def describe(self) -> str:
+        bits = []
+        if self.kind:
+            bits.append(f"{self.kind} events")
+        if self.symbol:
+            bits.append(f"naming {self.symbol}")
+        if self.start and self.end:
+            bits.append(f"from {self.start:%b %d, %Y} to {self.end:%b %d, %Y}")
+        elif self.start:
+            bits.append(f"since {self.start:%b %d, %Y}")
+        elif self.end:
+            bits.append(f"up to {self.end:%b %d, %Y}")
+        return "Showing " + ", ".join(bits) + " (New York days)." if bits else ""
+
+    def query(self, **extra: str) -> str:
+        values = {
+            "kind": self.kind or "",
+            "symbol": self.symbol or "",
+            "from": self.start.isoformat() if self.start else "",
+            "to": self.end.isoformat() if self.end else "",
+            "all": "1" if self.everything else "",
+            **extra,
+        }
+        return "&".join(f"{k}={quote(v)}" for k, v in values.items() if v)
+
+    def pager(self, newer: int | None, older: int | None) -> str:
+        if newer is None and older is None:
+            return ""
+        links = [
+            f'<a href="/journal?{self.query(newer=str(newer))}" rel="prev">&larr; Newer</a>'
+            if newer is not None
+            else '<span class="muted">&larr; Newer</span>',
+            f'<a href="/journal?{self.query()}">Newest</a>' if newer is not None else "",
+            f'<a href="/journal?{self.query(older=str(older))}" rel="next">Older &rarr;</a>'
+            if older is not None
+            else '<span class="muted">Older &rarr;</span>',
+        ]
+        return (
+            f'<nav class="pager" aria-label="Journal pages">{" ".join(x for x in links if x)}</nav>'
+        )
+
+    def form(self) -> str:
+        options = '<option value="">every kind</option>' + "".join(
+            f'<option value="{escape(k)}"{" selected" * (k == self.kind)}>{escape(k)}</option>'
+            for k in self.kinds
+        )
+        checked = " checked" if self.everything else ""
+        clear = ' <a href="/journal">Clear</a>' if self.active or self.everything else ""
+        return (
+            '<form method="get" action="/journal" class="filters">'
+            f'<label>Kind <select name="kind">{options}</select></label>'
+            f'<label>Symbol <input name="symbol" value="{escape(self.symbol or "")}" '
+            'maxlength="20" placeholder="any" autocomplete="off"></label>'
+            f'<label>From <input type="date" name="from" value="{self.start or ""}"></label>'
+            f'<label>To <input type="date" name="to" value="{self.end or ""}"></label>'
+            f'<label class="check"><input type="checkbox" name="all" value="1"{checked}> '
+            "Model turns and tool runs</label>"
+            f'<button class="primary">Filter</button>{clear}</form>'
+        )
+
+
+def _market_midnight(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, tzinfo=MARKET_TZ)
+
+
+@dataclass(frozen=True)
 class Response:
     status: int
     body: str
@@ -176,7 +376,8 @@ class WebApp:
         describe: Callable[[JournalEvent], str],
         calendar: MarketCalendar | None = None,
         chat: WebChat | None = None,
-        symbol_data: Callable[[str], SymbolData] | None = None,
+        symbol_data: Callable[[str, str], SymbolData] | None = None,  # (symbol, range)
+        live_quote: Callable[[str], SymbolData] | None = None,  # a quote and prev_close
         cancel: Callable[[str], str] | None = None,
         close: Callable[..., str] | None = None,  # close(symbol, live_ok=False)
         models: Sequence[str] = (),
@@ -191,12 +392,14 @@ class WebApp:
         doctor: Callable[[bool, str | None], Sequence[tuple[str, str]]] | None = None,
         keys: Callable[[], Sequence[tuple[str, str, str]]] | None = None,
         trading: UiTrader | None = None,
+        mcp: McpPanel | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
         self.journal = journal
         self.chat = chat
         self.symbol_data = symbol_data
+        self.live_quote = live_quote
         self.cancel = cancel
         self.close = close
         self.models = models
@@ -212,6 +415,7 @@ class WebApp:
         self.keys = keys  # () -> (connector or provider, key, where it's read from)
         self.rules = StandingRules(journal)
         self.trading = trading  # the order ticket, stops and option closes; None: none here
+        self.mcp = mcp  # the MCP page; None: off here
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._doctor_lock = threading.Lock()
         self._doctor_last: tuple[datetime, bool, Sequence[tuple[str, str]]] | None = None
@@ -234,6 +438,18 @@ class WebApp:
     def handle(
         self, method: str, target: str, headers: dict[str, str], body: bytes = b""
     ) -> Response:
+        resp = self._handle(method, target, headers, body)
+        if resp.content_type.startswith("text/html") and resp.body.startswith(_HTML_OPEN):
+            # the theme the user picked, in the page itself: the right colours from the start
+            theme = _cookie(headers.get("cookie", ""), THEME_COOKIE)
+            if theme in ("light", "dark"):
+                html = f'{_HTML_OPEN[:-1]} data-theme="{theme}">'
+                resp = replace(resp, body=html + resp.body[len(_HTML_OPEN) :])
+        return resp
+
+    def _handle(
+        self, method: str, target: str, headers: dict[str, str], body: bytes = b""
+    ) -> Response:
         url = urlsplit(target)
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
         if not self._local_host(headers.get("host", "")):
@@ -246,6 +462,8 @@ class WebApp:
         if not hmac.compare_digest(_cookie(headers.get("cookie", "")), self.key):
             return Response(401, _page("Locked", _LOCKED))
         if method == "GET":
+            # which theme button shows as chosen (the cookie, never the address)
+            query["_theme"] = _cookie(headers.get("cookie", ""), THEME_COOKIE)
             return self._get(url.path, query)
         if method != "POST":
             return Response(405, "method not allowed")
@@ -288,6 +506,7 @@ class WebApp:
             "/settings/rules": self._rules_page,
             "/settings/automation": self._automation_page,
             "/settings/risk": self._risk,
+            "/settings/mcp": self._mcp_page,
         }
 
     def _safe_back(self, back: str) -> str:
@@ -315,6 +534,17 @@ class WebApp:
                 "halted": self.halt_path.exists(),  # so every page learns of a halt
             }
             return Response(200, json.dumps(data), (), "application/json")
+        if path == "/symbol/poll":
+            # the symbol page's price, every few seconds while it shows
+            symbol = query.get("s", "").strip().upper()
+            if self.live_quote is None or not SYMBOL.match(symbol):
+                return Response(404, "{}", (), "application/json")
+            data = self.live_quote(symbol)
+            last = _quote_price(data.quote)
+            if last is None:
+                return Response(200, json.dumps({"html": None}), (), "application/json")
+            html = _quote_inner(last, data.prev_close, data.quote)
+            return Response(200, json.dumps({"html": html}), (), "application/json")
         if path == "/inbox/poll":
             # every page asks: the count goes in the tab's title, and new tickets can notify
             pending = self.inbox.pending(datetime.now(UTC))
@@ -350,10 +580,12 @@ class WebApp:
                 self.playbooks,
                 _chat_items(chats, self.chat, here, sheet=True) + _more_chats(older, len(chats)),
             )
-        live = path in ("/", "/inbox", "/activity")
+        live = path in ("/", "/inbox", "/activity", "/settings/mcp")
         loop = self.runner.state() if self.runner is not None else None
         mode = self.broker_mode() if self.broker_mode is not None else None
-        side = _side(path, waiting, halted, chats, self.chat, here, loop, mode, older)
+        side = _side(
+            path, waiting, halted, chats, self.chat, here, loop, mode, older, query["_theme"]
+        )
         return Response(200, _page(title, html, side=side, chat=chat, live=live, waiting=waiting))
 
     def _order_words(self, text: str) -> str:
@@ -390,6 +622,15 @@ class WebApp:
             extra = {"live_ok": form.get("real_money") == "1"} if live else {}
             text = self._order_words(self.place(item, "web:local", **extra))
             return _back("/inbox", text if _ORDER_DONE.match(text) else f"{what}: {text}")
+        if path == "/theme":
+            theme = form.get("theme", "")
+            if theme not in THEMES:
+                return _back(self._safe_back(form.get("back", "/")), "")
+            # not a secret, so not HttpOnly; kept a year, and cleared for auto
+            age = "0" if theme == "auto" else str(365 * 86400)
+            cookie = f"{THEME_COOKIE}={theme}; SameSite=Strict; Path=/; Max-Age={age}"
+            back = self._safe_back(form.get("back", "/"))
+            return Response(303, "", (("Location", back), ("Set-Cookie", cookie)))
         if path == "/halt":
             self.halt_path.parent.mkdir(parents=True, exist_ok=True)
             self.halt_path.touch()
@@ -571,11 +812,94 @@ class WebApp:
             except KeyError as exc:
                 return _back("/settings/rules", f"Nothing revoked: {exc.args[0]}.")
             return _back("/settings/rules", f"Revoked {rule.rule_id}. Those orders ask you again.")
+        if path.startswith("/settings/mcp/"):
+            return self._post_mcp(path, form)
         if path == "/settings/risk/save":
             return self._save_risk(form)
         if path == "/settings/risk/confirm":
             return self._confirm_risk(form)
         return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    def _post_mcp(self, path: str, form: dict[str, str]) -> Response:
+        if self.mcp is None:
+            return _back("/settings/mcp", "The MCP page is off in this UI.")
+        server = form.get("server", "")[:40]
+        if path == "/settings/mcp/reconnect":
+            return _back("/settings/mcp", self.mcp.reconnect(server))
+        if path == "/settings/mcp/login":
+            return _back("/settings/mcp", self.mcp.sign_in(server))
+        if path == "/settings/mcp/tier":
+            tool = form.get("tool", "")[:100]
+            try:
+                change = self.mcp.set_tier(
+                    server,
+                    tool,
+                    form.get("tier", "")[:20],
+                    form.get("confirm") == "1",
+                    form.get("seen", "")[:80],
+                )
+            except (ValueError, OSError) as exc:
+                return _back("/settings/mcp", f"Not changed: {exc}.")
+            if change.old == change.new:
+                return _back("/settings/mcp", f"{tool} is already {change.new.value}.")
+            self.journal.record(
+                "mcp_tier_changed",
+                {
+                    "by": "web:local",
+                    "server": server,
+                    "tool": tool,
+                    "old": change.old.value,
+                    "new": change.new.value,
+                    "looser": change.looser,
+                },
+            )
+            how = (
+                "it asks before every call"
+                if change.new is Tier.TRADE
+                else "it runs without asking"
+            )
+            return _back(
+                "/settings/mcp",
+                f"{server} {tool} is now {change.new.value}: {how}. Saved in mcp.toml.",
+            )
+        return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    def _mcp_page(self, query: dict[str, str]) -> tuple[str, str]:
+        parts = [_settings_tabs("/settings/mcp")]
+        if self.mcp is None:
+            parts.append(_empty("The MCP page is off in this UI. Use `opentrader mcp list`."))
+            return "MCP servers", "\n".join(parts)
+        views, seen, problem = self.mcp.views()
+        where = escape(str(self.mcp.path))
+        if problem:
+            parts.append(
+                f'<p class="bad">{escape(_mask(problem))}</p><p class="muted">Fix '
+                f"<code>{where}</code>, then reload this page.</p>"
+            )
+            return "MCP servers", "\n".join(parts)
+        if not views:
+            parts.append(
+                _empty(f"No MCP servers in {self.mcp.path}.")
+                + '<div class="card hint"><p>Add one there, such as:</p><pre>'
+                '[servers.research]\ncommand = "uvx"\nargs = ["some-mcp-server"]\n'
+                'tiers = { search_news = "read" }</pre><p>or run <code>opentrader mcp add '
+                "robinhood</code>, then reload this page.</p></div>"
+            )
+            return "MCP servers", "\n".join(parts)
+        soon = ' data-soon="1"' if self.mcp.busy() else ""
+        parts.append(
+            f'<p class="muted"{soon}>From <code>{where}</code>. A tool without a tier asks '
+            "before every call (trade); read, analyze and notify tools run without asking. "
+            "Here you can make a tool stricter; making one looser needs a ticked box, and a "
+            "tool the server hides stays hidden. Changes are saved in mcp.toml and apply to "
+            "open chats at once when they make a tool stricter.</p>"
+        )
+        login = self.mcp.login
+        if login is not None:
+            parts.append(_mcp_login_note(login))
+        for v in views:
+            parts.append(_mcp_server(v, seen))
+        return "MCP servers", "\n".join(parts)
 
     def _run_doctor(self, with_model: bool) -> Response:
         if self.doctor is None:
@@ -809,7 +1133,9 @@ class WebApp:
                 'placeholder="Symbol, such as NVDA" maxlength="10" required autofocus>'
                 '<button class="primary">Open</button></form>'
             )
-        data = self.symbol_data(symbol) if self.symbol_data else SymbolData(error="no data")
+        span = query.get("range", "").strip().upper()
+        span = span if span in SPANS else DEFAULT_SPAN
+        data = self.symbol_data(symbol, span) if self.symbol_data else SymbolData(error="no data")
         snap = self.snapshot()
         position = next((p for p in snap.positions if p.instrument.symbol == symbol), None)
         orders = [o for o in snap.open_orders if o.intent.instrument.symbol == symbol]
@@ -829,23 +1155,16 @@ class WebApp:
                     "order in again.</p>"
                 )
         bars = list(data.bars)
-        last = None
-        if data.quote is not None:
-            last = data.quote.last or data.quote.bid or data.quote.ask
+        last = _quote_price(data.quote)
         if last is None and bars:
             last = bars[-1].close
+        prev = data.prev_close
+        if prev is None and not data.intraday and len(bars) >= 2 and last is not None:
+            prev = bars[-2].close if bars[-1].close == last else bars[-1].close
         if last is not None:
-            change = ""
-            if len(bars) >= 2:
-                prev = bars[-2].close if bars[-1].close == last else bars[-1].close
-                if prev:
-                    move = last - prev
-                    cls = "good" if move >= 0 else "bad"
-                    change = (
-                        f'<span class="{cls}">{"+" if move >= 0 else "-"}{abs(move):,.2f} '
-                        f"({move / prev:+.2%})</span>"
-                    )
-            parts.append(f'<div class="quote"><span class="big">{last:,.2f}</span> {change}</div>')
+            # kept current by the script while the tab shows (GET /symbol/poll)
+            live = f' data-quote="{escape(symbol)}"' if self.live_quote is not None else ""
+            parts.append(f'<div class="quote"{live}>{_quote_inner(last, prev, data.quote)}</div>')
         if data.error and last is None and not bars:
             parts.append(_empty(data.error))
         elif data.error:
@@ -858,9 +1177,26 @@ class WebApp:
                 levels.append(("stop", o.intent.stop_price))
             elif o.intent.limit_price is not None:
                 levels.append((f"{o.intent.side.value} limit", o.intent.limit_price))
+        if bars or data.note:
+            parts.append(_span_picker(symbol, span))
+        if data.note:
+            parts.append(f'<p class="muted">{escape(data.note)}</p>')
         if bars:
-            recent = bars[-130:]
-            chart = responsive_chart([b.ts for b in recent], [b.close for b in recent], levels[:5])
+            if data.intraday:
+                dates = [b.ts.astimezone(MARKET_TZ) for b in bars]
+                stamp = "%H:%M" if span == "1D" else "%b %d"
+                labels = [d.strftime("%b %d %H:%M") for d in dates]
+            else:
+                dates, stamp = [b.ts for b in bars], None
+                labels = [_day_label(d) for d in dates]
+            chart = responsive_chart(
+                dates,
+                [b.close for b in bars],
+                levels[:5],
+                stamp=stamp,
+                labels=labels,
+                name=f"{symbol} price chart, {span}",
+            )
             parts.append(f'<div class="card chartbox">{chart}</div>')
         if self.chat is not None:
             ask = (
@@ -913,32 +1249,19 @@ class WebApp:
             parts.append(_orders(listed, f"/symbol?s={symbol}", changes))
         if trading is not None and stock:
             parts.append(self._options_part(symbol, snap, query, draft))
-        mentions = []
-        needle = f'"{symbol}"'
-        for e in self.journal.events(newest_first=True, limit=600):
-            if e.kind in QUIET_KINDS:
-                continue
-            if needle in json.dumps(e.payload, default=str):
-                mentions.append(e)
-            if len(mentions) >= 15:
-                break
-        parts.append("<h2>History</h2>")
-        parts.append(
-            _table(
-                ["When", "What", "Ticket", "Detail"],
-                [
-                    [
-                        _when(e.ts),
-                        escape(e.kind),
-                        _link_ticket(e.ticket_id) if e.ticket_id else "",
-                        escape(self.describe(e)),
-                    ]
-                    for e in mentions
-                ],
-            )
-            if mentions
-            else _empty(f"Nothing in the journal about {symbol} yet.")
+        mentions = self.journal.events(
+            symbol=symbol, exclude_kinds=sorted(QUIET_KINDS), newest_first=True, limit=16
         )
+        parts.append("<h2>History</h2>")
+        if mentions:
+            parts.append(self._event_table(mentions[:15]))
+            if len(mentions) > 15:
+                parts.append(
+                    f'<p><a href="/journal?symbol={quote(symbol)}">Everything about {symbol} '
+                    "in the journal</a></p>"
+                )
+        else:
+            parts.append(_empty(f"Nothing in the journal about {symbol} yet."))
         return symbol, "\n".join(parts)
 
     def _exit_part(
@@ -1228,35 +1551,75 @@ class WebApp:
 
     def _journal(self, query: dict[str, str]) -> tuple[str, str]:
         ticket = query.get("ticket") or None
-        everything = query.get("all") == "1"
-        events = self.journal.events(
-            ticket_id=ticket, newest_first=True, limit=None if ticket else 400
-        )
-        if not everything:
-            events = [e for e in events if e.kind not in QUIET_KINDS]
-        rows = [
-            [
-                _when(e.ts),
-                escape(e.kind),
-                _link_ticket(e.ticket_id) if e.ticket_id else "",
-                escape(self.describe(e)),
-            ]
-            for e in events[:150]
-        ]
-        switch = (
-            '<a href="/journal">Hide model turns</a>'
-            if everything
-            else '<a href="/journal?all=1">Show model turns and tool runs</a>'
-        )
-        head = f"<p>Everything for ticket {escape(ticket)}.</p>" if ticket else f"<p>{switch}</p>"
-        if not rows:
-            return "Journal", head + _empty(
-                f"Nothing recorded for ticket {ticket}."
-                if ticket
-                else "Nothing in the journal yet. Orders, signals, approvals and halts show up "
-                "here as they happen."
+        if ticket:
+            events = self.journal.events(ticket_id=ticket[:40])
+            head = (
+                f'<p>Everything for ticket {escape(ticket)}. <a href="/journal">All events</a></p>'
             )
-        return "Journal", head + _table(["When", "What", "Ticket", "Detail"], rows)
+            if not events:
+                return "Journal", head + _empty(f"Nothing recorded for ticket {ticket}.")
+            return "Journal", head + self._event_table(events)
+        f = _JournalFilter.read(query, self.journal.kinds())
+        # dates become id bounds (events are recorded in time order), so every page is a
+        # walk down the primary key, or the symbol index, however long the journal is
+        low, high = f.bounds(self.journal)
+        newer = query.get("newer", "")
+        older = query.get("older", "")
+        args: dict[str, Any] = {
+            "kind": f.kind,
+            "symbol": f.symbol,
+            "exclude_kinds": () if f.kind or f.everything else sorted(QUIET_KINDS),
+        }
+        if newer.isdigit():  # the page after an id, read upwards, shown newest first
+            after = max(int(newer), low)
+            events = self.journal.events(after=after, before=high, limit=JOURNAL_PAGE + 1, **args)
+            more_newer = len(events) > JOURNAL_PAGE
+            events = list(reversed(events[:JOURNAL_PAGE]))
+            more_older = bool(events) and bool(
+                self.journal.events(after=low, before=events[-1].id, limit=1, **args)
+            )
+        else:
+            before = int(older) if older.isdigit() else None
+            if high is not None:
+                before = high if before is None else min(before, high)
+            events = self.journal.events(
+                after=low, before=before, newest_first=True, limit=JOURNAL_PAGE + 1, **args
+            )
+            more_older = len(events) > JOURNAL_PAGE
+            events = events[:JOURNAL_PAGE]
+            more_newer = (
+                older.isdigit()
+                and bool(events)
+                and bool(self.journal.events(after=events[0].id, before=high, limit=1, **args))
+            )
+        parts = [f.form(), f'<p class="muted">{escape(f.describe())}</p>' if f.active else ""]
+        if not events:
+            parts.append(
+                _empty(
+                    "Nothing matches these filters."
+                    if f.active
+                    else "Nothing in the journal yet. Orders, signals, approvals and halts show "
+                    "up here as they happen."
+                )
+            )
+            return "Journal", "\n".join(parts)
+        pager = f.pager(events[0].id if more_newer else None, events[-1].id if more_older else None)
+        parts += [pager, self._event_table(events), pager]
+        return "Journal", "\n".join(p for p in parts if p)
+
+    def _event_table(self, events: Sequence[JournalEvent]) -> str:
+        return _table(
+            ["When", "What", "Ticket", "Detail"],
+            [
+                [
+                    _when(e.ts),
+                    escape(e.kind),
+                    _link_ticket(e.ticket_id) if e.ticket_id else "",
+                    escape(self.describe(e)),
+                ]
+                for e in events
+            ],
+        )
 
     def _report(self, query: dict[str, str]) -> tuple[str, str]:
         days = REPORT_DAYS.get(query.get("days", "30").strip().lower(), 30)
@@ -1286,6 +1649,28 @@ class WebApp:
             _table(
                 ["Trades", "Won", "Win rate", "P&L", "Profit factor", "Average R"],
                 [[str(s.trades), str(s.wins), rate, _signed(s.pnl), pf, avg_r]],
+            )
+        )
+        parts.append(self._result_charts(results, since))
+        parts.append("<h2>Daily P&amp;L</h2>")
+        parts.append(_calendars(results, since))
+        symbols = results.by_symbol()
+        parts.append("<h2>By symbol</h2>")
+        parts.append(
+            _table(
+                ["Symbol", "Trades", "Won", "Win rate", "P&L", "Average R"],
+                [
+                    [
+                        _symbol_link(name),
+                        str(g.trades),
+                        str(g.wins),
+                        f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
+                        _signed(g.pnl),
+                        f"{g.average_r:+.2f}R" if g.average_r is not None else "-",
+                    ]
+                    for name, g in sorted(symbols.items(), key=lambda kv: (-kv[1].pnl, kv[0]))
+                ],
+                num=(1, 2, 3, 4, 5),
             )
         )
         groups = results.by_playbook()
@@ -1326,6 +1711,59 @@ class WebApp:
                 )
             )
         return "Results", "\n".join(parts)
+
+    def _result_charts(self, results: Results, since: datetime | None) -> str:
+        """Equity from the journal's daily snapshots, per account, and the realized P&L
+        of the closed trades added up, both over the window."""
+        cards = []
+        snaps = self.journal.events(kind="equity_snapshot", since=since)
+        accounts: dict[str, list[JournalEvent]] = {}
+        for e in snaps:
+            accounts.setdefault(e.account_ref or "", []).append(e)
+        for ref, events in sorted(accounts.items(), key=lambda kv: -len(kv[1]))[:2]:
+            dates = [e.ts for e in events]
+            values = [Decimal(str(e.payload["equity"])) for e in events]
+            chart = responsive_chart(
+                dates,
+                values,
+                unit="$",
+                name=f"equity of {ref}",
+                labels=[_day_label(d) for d in dates],
+                empty="Not enough equity snapshots yet for a curve.",
+            )
+            cards.append(
+                f'<div class="card chartbox"><div class="charthead">Equity · {escape(ref)}'
+                f'<span class="muted">one snapshot a day the account traded</span></div>'
+                f"{chart}</div>"
+            )
+        trades = sorted(results.trades, key=lambda t: t.closed_at)
+        if trades:
+            start = since or min(t.opened_at for t in trades)
+            dates = [min(start, trades[0].closed_at)] + [t.closed_at for t in trades]
+            running, values = Decimal(0), [Decimal(0)]
+            for t in trades:
+                running += t.pnl
+                values.append(running)
+            chart = responsive_chart(
+                dates,
+                values,
+                [("break-even", Decimal(0))],
+                unit="$",
+                name="realized P&L, added up",
+                labels=["start"] + [f"{_day_label(t.closed_at)} · {t.symbol}" for t in trades],
+                empty="",
+            )
+            cards.append(
+                '<div class="card chartbox"><div class="charthead">Realized P&amp;L'
+                '<span class="muted">closed trades, added up</span></div>'
+                f"{chart}</div>"
+            )
+        if not accounts:
+            cards.append(
+                '<p class="muted">No equity snapshots in this window yet: the order gate '
+                "records the account's equity the first time it checks an order each day.</p>"
+            )
+        return '<div class="charts">' + "".join(cards) + "</div>"
 
     def _backtest(self, query: dict[str, str]) -> tuple[str, str]:
         if self.backtest is None or self.backtests is None:
@@ -1411,13 +1849,20 @@ sell after this many days.</li></ul></details>"""
             "scheduled jobs and where it sends tickets, from automation.toml.",
             "/settings/risk": "The limits every order is checked against, from risk.toml. "
             "Change them here.",
+            "/settings/mcp": "The MCP servers in mcp.toml: up or down, each tool's tier, "
+            "sign-in, and making a tool stricter.",
         }
         cards = "".join(
             f'<div class="card"><a href="{href}"><strong>{name}</strong></a>'
             f'<div class="muted">{about[href]}</div></div>'
             for href, name in _SETTINGS
         )
-        return "Settings", cards + _NOTIFY_CARD
+        appearance = (
+            '<div class="card"><strong>Appearance</strong><div class="muted">Auto follows '
+            "your computer's light or dark setting. The choice is kept in this browser.</div>"
+            f"{_theme_switch(query.get('_theme', ''), '/settings')}</div>"
+        )
+        return "Settings", cards + appearance + _NOTIFY_CARD
 
     def _doctor_page(self, query: dict[str, str]) -> tuple[str, str]:
         parts = [_settings_tabs("/settings/doctor")]
@@ -1766,6 +2211,68 @@ stays on record in the journal.</p>"""
         return "Chats", "\n".join(parts)
 
 
+# -- the login key ------------------------------------------------------------------------
+
+_KEY_TEXT = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+
+
+def login_key(path: Path, new: bool = False) -> tuple[str, str]:
+    """The UI's login key, kept in `path` (~/.opentrader/ui.key) so the link, and the tabs
+    signed in with it, keep working when the UI restarts. Made on first use, or when `new`
+    (`opentrader ui --new-key`): random, written to a private file (0600) in one step, so a
+    second UI starting at the same moment reads the same key. A key file anyone else could
+    read, a link or one that isn't ours is not used, and is replaced with a new key. Returns
+    the key and a note for the terminal ("" when the saved key was used)."""
+    why = "made a new login key" if new else ""
+    if not new:
+        key, problem = _read_key(path)
+        if key:
+            return key, ""
+        why = problem
+    key = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".ui-key-", dir=path.parent)  # mkstemp: mode 0600
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(key + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if new or why:
+            os.replace(tmp, path)  # rotate, or replace a file that can't be used
+        else:
+            try:
+                os.link(tmp, path)  # never over a key another UI just wrote
+            except FileExistsError:
+                theirs, _ = _read_key(path)
+                if theirs:
+                    return theirs, ""
+                os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return key, (why or "made a login key") + f", saved in {path}"
+
+
+def _read_key(path: Path) -> tuple[str | None, str]:
+    """The saved key, or None and why it can't be used ("" when there's no file)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, ""
+    except OSError:
+        return None, f"{path} can't be read (a link?), so made a new login key"
+    with os.fdopen(fd) as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return None, f"{path} isn't a file, so made a new login key"
+        if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            return None, f"{path} could be read by others, so made a new login key"
+        text = fh.read(200).strip()
+    if not _KEY_TEXT.match(text):
+        return None, f"{path} didn't hold a key, so made a new login key"
+    return text, ""
+
+
 # -- the server ---------------------------------------------------------------------------
 
 
@@ -1846,23 +2353,37 @@ class WebServer:
 # -- html ---------------------------------------------------------------------------------
 
 _LOCKED = (
-    "<p>Open the link that <code>opentrader ui</code> printed in your terminal. "
-    "It carries this session's key.</p>"
+    "<p>This tab isn't signed in to the opentrader UI, or its key was changed.</p>"
+    "<p>To get the link, run <code>opentrader ui</code> in a terminal on this machine. It "
+    "prints the link (and opens it in your browser); if the UI is already running, the link "
+    "is in that terminal. The link stays the same when the UI restarts, so open tabs keep "
+    "working, until a new key is made with <code>opentrader ui --new-key</code>.</p>"
 )
 
-_CSS = """
+# The dark colours, used when the OS asks for dark (unless the theme cookie says light) and
+# when the cookie says dark. The server writes the cookie's choice into <html data-theme>,
+# so the page is drawn in the right colours from the first paint.
+_DARK = """--bg: #1b1b1a; --fg: #ecebe6; --muted: #a3a29b; --faint: #93928b; --line: #32322f;
+    --card: #222220; --side: #161615; --hover: #2c2c29; --accent: #8aa8f5;
+    --accent-soft: #24304d; --good: #6fcf97; --good-soft: #1d3326; --bad: #f2877c;
+    --bad-soft: #3d2220; --warn: #e0a54a; --warn-soft: #3a2e1a; --focus: #8aa8f5;
+    --shadow: none; color-scheme: dark;"""
+
+_CSS = (
+    """
 /* --faint is for small print: at least 4.5:1 on the cards, the page and the sidebar */
 :root { --bg: #fbfbf9; --fg: #1c1c1a; --muted: #6e6d68; --faint: #6c6b66; --line: #e6e5df;
   --card: #ffffff; --side: #f4f3ef; --hover: #ebeae4; --accent: #2f5bd3; --accent-soft: #e8eefc;
   --good: #1e7b45; --good-soft: #e6f4ea; --bad: #b42318; --bad-soft: #fdecea;
   --warn: #9a5b00; --warn-soft: #fdf3e1; --focus: #2f5bd3;
-  --shadow: 0 1px 2px rgba(20, 20, 18, .05), 0 1px 1px rgba(20, 20, 18, .03); }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #1b1b1a; --fg: #ecebe6; --muted: #a3a29b; --faint: #93928b; --line: #32322f;
-    --card: #222220; --side: #161615; --hover: #2c2c29; --accent: #8aa8f5;
-    --accent-soft: #24304d; --good: #6fcf97; --good-soft: #1d3326; --bad: #f2877c;
-    --bad-soft: #3d2220; --warn: #e0a54a; --warn-soft: #3a2e1a; --focus: #8aa8f5;
-    --shadow: none; } }
+  --shadow: 0 1px 2px rgba(20, 20, 18, .05), 0 1px 1px rgba(20, 20, 18, .03);
+  color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { """
+    + _DARK
+    + """ } }
+:root[data-theme="dark"] { """
+    + _DARK
+    + """ }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg);
@@ -1901,6 +2422,12 @@ body { margin: 0; background: var(--bg); color: var(--fg);
   border-top: 1px solid var(--line); line-height: 1.8; }
 .status .loop { color: var(--muted); text-decoration: none; }
 .status .loop:hover { color: var(--fg); }
+form.theme { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
+form.theme span { margin-right: 4px; }
+form.theme button { padding: 1px 8px; font-size: 12px; border-radius: 999px; }
+form.theme button.on { background: var(--accent-soft); border-color: var(--accent);
+  color: var(--fg); font-weight: 600; }
+.card form.theme { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
 .status .loop .why { color: var(--warn); }
 .console { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
   padding: 12px 14px; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
@@ -1942,7 +2469,33 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
   stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
 .chart .dot { fill: currentColor; }
 .chartbox { padding: 10px 12px 4px; }
+.charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 12px 0; }
+.charts .chartbox, .cals .card { margin: 0; min-width: 0; }
+.charthead { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-weight: 600; font-size: 13.5px; }
+.charthead .muted { font-weight: 400; font-size: 12px; }
+.cals { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.cals .card { padding: 10px; }
+table.cal { table-layout: fixed; }
+table.cal caption { text-align: left; font-weight: 600; font-size: 13.5px; padding: 0 2px 6px; }
+table.cal caption span { font-weight: 500; margin-left: 6px; }
+table.cal th { text-align: center; padding: 2px; font-size: 11px; }
+table.cal td { padding: 3px; height: 42px; vertical-align: top; border: 1px solid var(--line);
+  font-size: 11px; }
+table.cal td.pad { border: none; }
+table.cal td .n { display: block; color: var(--muted); }
+table.cal td .pnl { display: block; font-weight: 600; font-size: 10.5px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+table.cal td.good { background: var(--good-soft); color: var(--good); }
+table.cal td.bad { background: var(--bad-soft); color: var(--bad); }
+table.cal td.today .n { color: var(--accent); font-weight: 700; }
 .quote { display: flex; align-items: baseline; gap: 12px; margin: -6px 0 12px; }
+.quote .stamp { font-size: 12px; }
+.ranges { margin: 0 0 8px; font-size: 13.5px; }
+.chart .cross { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart .spot { fill: currentColor; stroke: var(--card); stroke-width: 2; }
+.chart .tip { fill: var(--fg); font-size: 12px; font-weight: 600; paint-order: stroke;
+  stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
 .quote .big { font-size: 30px; font-weight: 600; letter-spacing: -.02em;
   font-variant-numeric: tabular-nums; }
 .askform { margin: 12px 0 0; }
@@ -1969,6 +2522,19 @@ td .sym:hover { color: var(--accent); }
 .hint pre { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: var(--hover);
   border-radius: 8px; padding: 8px 10px; overflow-x: auto; }
 .tabs { font-size: 13.5px; }
+.mcphead { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; }
+.mcphead code { overflow-wrap: anywhere; }
+.mcpacts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.card.mcp .table { margin-top: 8px; box-shadow: none; }
+form.tierform { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+form.tierform label.check { font-size: 12px; }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 0 0 10px; }
+.filters label { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px;
+  color: var(--muted); }
+.filters label.check { flex-direction: row; padding-bottom: 6px; }
+.filters input[type=date], .filters select { width: 11em; max-width: 100%; }
+.filters input[name=symbol] { width: 7em; }
+.pager { display: flex; gap: 16px; align-items: center; margin: 10px 0; font-size: 13.5px; }
 label.check { flex-direction: row; align-items: center; gap: 8px; font-size: 13.5px;
   color: var(--fg); }
 label.check.live { color: var(--bad); font-weight: 600; margin: 10px 0; }
@@ -2154,6 +2720,7 @@ label.live input { margin-right: 6px; }
   .chart.wide { display: none; } .chart.narrow { display: block; }
   .tk dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 """
+)
 
 _NAV = [
     ("/", "Desk"),
@@ -2170,6 +2737,7 @@ _SETTINGS = [
     ("/settings/rules", "Standing rules"),
     ("/settings/automation", "Signal sources and jobs"),
     ("/settings/risk", "Risk limits"),
+    ("/settings/mcp", "MCP servers"),
 ]
 
 # Our one script: send chat messages and answers in the background, poll the chat while the
@@ -2182,7 +2750,9 @@ _SETTINGS = [
 # asks the inbox for its count, for the tab's title ("(2) Desk") and the sidebar's badge;
 # with notifications turned on (a button on the Inbox and Settings pages) each new ticket
 # shows one browser notification, once: the ids already seen are kept in localStorage, and
-# the inbox is still asked, slower, while the tab is hidden.
+# the inbox is still asked, slower, while the tab is hidden. A symbol's page asks for its
+# price every 15 seconds while it shows, charts that carry their points show the value under
+# the pointer, and a 401 from any poll (the key was changed) says how to get the new link.
 _SCRIPT = r"""(() => {
   const log = document.getElementById("log");
   const form = document.getElementById("compose");
@@ -2250,6 +2820,20 @@ _SCRIPT = r"""(() => {
     } else if (!on && banner) banner.remove();
   }
 
+  // the UI answered 401: the key changed (opentrader ui --new-key). Say how to get back in.
+  let isLocked = false;
+  function locked() {
+    isLocked = true;
+    const inner = center && center.querySelector(".inner");
+    if (!inner || inner.querySelector(".locked")) return;
+    const div = document.createElement("div");
+    div.className = "halted locked";
+    div.setAttribute("role", "alert");
+    div.innerHTML = "<strong>This tab is locked.</strong> The UI's key changed. Run " +
+      "<code>opentrader ui</code> in a terminal on this machine to get the new link.";
+    inner.insertBefore(div, inner.firstChild);
+  }
+
   function model(name, nokey) {
     const label = document.querySelector(".settings summary .model");
     if (name && label) label.textContent = name;
@@ -2263,6 +2847,7 @@ _SCRIPT = r"""(() => {
     if (document.hidden) return;  // picked up again when the tab shows
     try {
       const r = await fetch("/chat/log", {headers});
+      if (r.status === 401) { locked(); return; }
       if (r.ok) {
         const s = await r.json();
         halted(!!s.halted);
@@ -2444,6 +3029,7 @@ _SCRIPT = r"""(() => {
     if (document.hidden && !notifying()) return;  // picked up again when the tab shows
     try {
       const r = await fetch("/inbox/poll", {headers});
+      if (r.status === 401) { locked(); return; }
       if (r.ok) {
         const s = await r.json();
         count(s.n);
@@ -2492,13 +3078,81 @@ _SCRIPT = r"""(() => {
     inboxPoll();
   }
 
+  // -- a symbol's price, polled while the tab shows -------------------------------------
+  let quoteTimer = null;
+  async function quotePoll() {
+    clearTimeout(quoteTimer);
+    quoteTimer = null;
+    const box = document.querySelector(".quote[data-quote]");
+    if (!box || document.hidden || isLocked) return;  // picked up again when the tab shows
+    try {
+      const r = await fetch("/symbol/poll?s=" + encodeURIComponent(box.dataset.quote), {headers});
+      if (r.status === 401) { locked(); return; }
+      if (r.ok) {
+        const s = await r.json();
+        if (s.html) box.innerHTML = s.html;
+      }
+    } catch (e) {}
+    clearTimeout(quoteTimer);
+    if (!document.hidden) quoteTimer = setTimeout(quotePoll, 15000);
+  }
+  if (document.querySelector(".quote[data-quote]")) quoteTimer = setTimeout(quotePoll, 15000);
+
+  // -- hover values on charts that carry their points (data-points) ---------------------
+  const pointsOf = new WeakMap();
+  let hovered = null;
+  function unhover() {
+    if (!hovered) return;
+    const g = hovered.querySelector(".hover");
+    if (g) g.setAttribute("visibility", "hidden");
+    hovered = null;
+  }
+  document.addEventListener("pointermove", (e) => {
+    const svg = e.target.closest ? e.target.closest("svg.chart[data-points]") : null;
+    if (svg !== hovered) unhover();
+    if (!svg) return;
+    let pts = pointsOf.get(svg);
+    if (!pts) {
+      try { pts = JSON.parse(svg.dataset.points); } catch (err) { return; }
+      pointsOf.set(svg, pts);
+    }
+    const g = svg.querySelector(".hover");
+    const box = svg.getBoundingClientRect();
+    const vb = svg.viewBox.baseVal;
+    if (!g || !pts.length || !box.width) return;
+    const x = vb.x + (e.clientX - box.left) * vb.width / box.width;
+    let best = pts[0];
+    for (const p of pts) if (Math.abs(p[0] - x) < Math.abs(best[0] - x)) best = p;
+    const [px, py, label, value] = best;
+    const line = g.querySelector(".cross"), spot = g.querySelector(".spot");
+    const tip = g.querySelector(".tip");
+    line.setAttribute("x1", px); line.setAttribute("x2", px);
+    spot.setAttribute("cx", px); spot.setAttribute("cy", py);
+    tip.textContent = `${label}  ${value}`;
+    const right = px > vb.width / 2;
+    tip.setAttribute("x", right ? px - 8 : px + 8);
+    tip.setAttribute("text-anchor", right ? "end" : "start");
+    g.setAttribute("visibility", "visible");
+    hovered = svg;
+  });
+  document.addEventListener("pointerleave", unhover);
+
+  // a page still waiting on something (an MCP server connecting) looks again soon
+  function soon() {
+    if (center && center.querySelector("[data-soon]")) {
+      setTimeout(() => { if (!document.hidden) refreshCenter().then(soon); }, 3000);
+    }
+  }
+  soon();
+
   const live = center && center.dataset.live === "1";
   if (live) setInterval(() => { if (!document.hidden) refreshCenter(); }, 30000);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) return;
+    if (document.hidden || isLocked) return;
     if (log && !timer) poll();
     if (!inboxTimer && document.querySelector(".side")) inboxPoll();
     if (live && Date.now() - refreshed > 30000) refreshCenter();
+    if (!quoteTimer) quotePoll();
   });
 })();
 """
@@ -2519,7 +3173,7 @@ def _page(
     script = '<script src="/app.js"></script>' if chat or side else ""
     badge = f"({waiting}) " if waiting else ""
     return (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        _HTML_OPEN + '<head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{badge}{escape(title)} · opentrader</title><style>{_CSS}</style></head>"
         f'<body><div class="app{solo}">{side}'
@@ -2528,6 +3182,7 @@ def _page(
     )
 
 
+_HTML_OPEN = '<!doctype html><html lang="en">'
 _NO_CHATS = '<li class="muted none">None yet</li>'
 _SHEET = "#chat"  # on a phone, a chat form's redirect comes back to the open chat sheet
 _HALTED = (
@@ -2546,6 +3201,7 @@ def _side(
     loop: RunnerState | None = None,
     mode: str | None = None,
     older: int = 0,
+    theme: str = "",
 ) -> str:
     links = []
     settings = here == "/risk" or here.startswith("/settings")
@@ -2586,7 +3242,22 @@ def _side(
     )
     return (
         f'<aside class="side"><div class="brand"><strong>opentrader</strong>{pill}</div>'
-        f'{search}<nav>{"".join(links)}</nav>{convo}<div class="status">{status}</div></aside>'
+        f'{search}<nav>{"".join(links)}</nav>{convo}<div class="status">{status}'
+        f"{_theme_switch(theme, back)}</div></aside>"
+    )
+
+
+def _theme_switch(theme: str, back: str) -> str:
+    """Auto (follow the OS), Light and Dark: a form, so it works without the script."""
+    chosen = theme if theme in THEMES else "auto"
+    buttons = "".join(
+        f'<button name="theme" value="{t}" aria-pressed="{str(t == chosen).lower()}"'
+        f"{' class=on' if t == chosen else ''}>{t.capitalize()}</button>"
+        for t in THEMES
+    )
+    return (
+        f'<form method="post" action="/theme" class="theme" aria-label="Colour theme">'
+        f"{_back_field(back)}<span>Theme</span>{buttons}</form>"
     )
 
 
@@ -3476,6 +4147,70 @@ def _backtest_result(d: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _quote_price(q: Quote | None) -> Decimal | None:
+    return (q.last or q.bid or q.ask) if q is not None else None
+
+
+def _change(last: Decimal, prev: Decimal | None) -> tuple[str, str]:
+    """The move from the previous close in words, and its tone (good, bad or "")."""
+    if not prev:
+        return "", ""
+    move = last - prev
+    return (
+        f"{'+' if move >= 0 else '-'}{abs(move):,.2f} ({move / prev:+.2%})",
+        "good" if move >= 0 else "bad",
+    )
+
+
+def _quote_inner(last: Decimal, prev: Decimal | None, quote: Quote | None) -> str:
+    change, tone = _change(last, prev)
+    stamp = (
+        f"as of {quote.ts.astimezone(MARKET_TZ):%b %d %H:%M} New York"
+        if quote is not None
+        else "last close"
+    )
+    return (
+        f'<span class="big">{last:,.2f}</span> <span class="chg {tone}">{change}</span> '
+        f'<span class="muted stamp">{stamp}</span>'
+    )
+
+
+def _span_picker(symbol: str, span: str) -> str:
+    links = " · ".join(
+        f'<strong class="chosen" aria-current="true">{name}</strong>'
+        if name == span
+        else f'<a href="/symbol?s={quote(symbol)}&amp;range={name}">{name}</a>'
+        for name in SPANS
+    )
+    return f'<p class="windows ranges" aria-label="Chart range">{links}</p>'
+
+
+def _day_label(ts: datetime) -> str:
+    return ts.astimezone(MARKET_TZ).strftime("%b %d, %Y")
+
+
+def _calendars(results: Results, since: datetime | None, most: int = 6) -> str:
+    """A month grid of realized P&L for each month of the window (newest first), or for
+    all time the newest months with a trade closed, and this month."""
+    daily = results.by_day(MARKET_TZ)
+    today = datetime.now(MARKET_TZ).date()
+    if since is not None:
+        first = since.astimezone(MARKET_TZ).date()
+        months = []
+        y, m = today.year, today.month
+        while (y, m) >= (first.year, first.month) and len(months) < most:
+            months.append((y, m))
+            y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    else:
+        months = sorted({(d.year, d.month) for d in daily} | {(today.year, today.month)})
+        months = months[::-1][:most]
+    return (
+        '<div class="cals">'
+        + "".join(f'<div class="card">{pnl_calendar(y, m, daily, today)}</div>' for y, m in months)
+        + "</div>"
+    )
+
+
 def _today_tile(a: Account, snaps: Sequence[JournalEvent], now: datetime) -> str:
     """Today's change, measured from the last close when the broker says what the account was
     worth then. Otherwise from the first equity on record today (the risk gate records one
@@ -3495,6 +4230,134 @@ def _today_tile(a: Account, snaps: Sequence[JournalEvent], now: datetime) -> str
         since = f"since {first.ts.astimezone(MARKET_TZ):%H:%M} New York time"
     move = a.equity - base
     return _tile("Today", _signed(move, colored=True), f"{move / base:+.2%} {since}")
+
+
+_MCP_STATUS = {
+    "up": ("good", "up"),
+    "down": ("bad", "down"),
+    "connecting": ("warn", "connecting"),
+    "idle": ("muted", "not connected yet"),
+    "new": ("muted", "not connected: added since the UI started"),
+}
+
+
+def _mcp_login_note(login: Any) -> str:
+    server = escape(login.server)
+    if not login.done:
+        link = (
+            f' If no browser window opened, <a href="{escape(login.url)}" target="_blank" '
+            'rel="noopener noreferrer">open the sign-in page</a>.'
+            if login.url
+            else ""
+        )
+        return (
+            f'<p class="flash">Signing in to {server}: finish in the browser on this machine. '
+            f"It comes back to 127.0.0.1 when you're done.{link}</p>"
+        )
+    if login.error:
+        return f'<p class="flash bad">Sign-in to {server} failed: {escape(_mask(login.error))}</p>'
+    return f'<p class="flash">Signed in to {server}. The tokens are in the OS keychain.</p>'
+
+
+def _mcp_server(v: ServerView, seen: str) -> str:
+    tone, word = _MCP_STATUS.get(v.status, ("muted", v.status))
+    name = escape(v.name)
+    head = (
+        f'<div class="mcphead"><strong>{name}</strong> <span class="{tone}">● {word}</span>'
+        f' <span class="muted">{escape(v.transport)}: <code>{escape(_mask(v.where))}</code>'
+        "</span></div>"
+    )
+    actions = []
+    hidden = f'<input type="hidden" name="server" value="{name}">'
+    if v.status in ("up", "down", "new", "idle"):
+        label = "Reconnect" if v.status in ("up", "down") else "Connect"
+        actions.append(
+            f'<form method="post" action="/settings/mcp/reconnect" class="inline">{hidden}'
+            f'<button class="small">{label}</button></form>'
+        )
+    if v.oauth:
+        again = v.signed_in.startswith("signed in")
+        actions.append(
+            f'<span class="muted">{escape(v.signed_in)}</span>'
+            f'<form method="post" action="/settings/mcp/login" class="inline">{hidden}'
+            f'<button class="small">{"Sign in again" if again else "Sign in"}</button></form>'
+        )
+    lines = [head]
+    if actions:
+        lines.append(f'<div class="mcpacts">{" ".join(actions)}</div>')
+    if v.error:
+        lines.append(f'<p class="bad">{escape(_mask(v.error))}</p>')
+    if v.secrets:
+        found = ", ".join(
+            f"<code>{escape(n)}</code> "
+            + (
+                f'<span class="bad">missing: run <code>opentrader mcp secret {name} '
+                f"{escape(n)}</code></span>"
+                if where == "missing"
+                else f'<span class="muted">from {escape(where)}</span>'
+            )
+            for n, where in v.secrets
+        )
+        lines.append(f"<p>Secrets: {found}</p>")
+    if v.read_only:
+        lines.append(
+            '<p class="muted">read_only is on: the agent gets only the tools the server marks '
+            "read-only. It can't be turned off here."
+            + (
+                " Robinhood's order tools stay hidden: they would trade real money without "
+                "opentrader's risk checks or journal."
+                if v.robinhood
+                else ""
+            )
+            + "</p>"
+        )
+    if v.wildcard is not None:
+        lines.append(
+            f'<p class="muted">tiers = {{ "*" = "{v.wildcard.value}" }}: every tool without '
+            "its own tier runs at that tier.</p>"
+        )
+    if v.tools:
+        rows = [_mcp_tool_row(v, t, seen) for t in v.tools]
+        lines.append(_table(["Tool", "Tier", "Change"], rows))
+    elif v.status == "up":
+        lines.append('<p class="muted">The server lists no tools.</p>')
+    return f'<div class="card mcp">{"".join(lines)}</div>'
+
+
+def _mcp_tool_row(v: ServerView, t: Any, seen: str) -> list[str]:
+    name = escape(t.name)
+    if t.tier is None:
+        return [f"<code>{name}</code>", f'<span class="muted">{escape(t.hidden)}</span>', ""]
+    tone = "warn" if t.tier is Tier.TRADE else "good"
+    hint = " · the server says it only reads" if t.read_only_hint else ""
+    running = (
+        f'<br><span class="warn">running as {t.running.value} until reconnected</span>'
+        if t.running is not None
+        else ""
+    )
+    tier = (
+        f'<strong class="{tone}">{t.tier.value}</strong> '
+        f'<span class="muted">{escape(t.source)}{hint}</span>{running}'
+    )
+    options = "".join(
+        f'<option value="{x.value}"{" selected" * (x is t.tier)}>{x.value}</option>'
+        for x in (Tier.TRADE, Tier.NOTIFY, Tier.ANALYZE, Tier.READ)
+    )
+    confirm = (
+        '<label class="check"><input type="checkbox" name="confirm" value="1"> '
+        "Let it run without asking</label>"
+        if t.can_loosen
+        else '<span class="muted">can only be made stricter here</span>'
+    )
+    form = (
+        '<form method="post" action="/settings/mcp/tier" class="inline tierform">'
+        f'<input type="hidden" name="server" value="{escape(v.name)}">'
+        f'<input type="hidden" name="tool" value="{name}">'
+        f'<input type="hidden" name="seen" value="{escape(seen)}">'
+        f'<select name="tier" aria-label="Tier for {name}">{options}</select>'
+        f'{confirm}<button class="small">Save</button></form>'
+    )
+    return [f"<code>{name}</code>", tier, form]
 
 
 def _settings_tabs(here: str) -> str:
@@ -3853,10 +4716,10 @@ def _price(text: str | None) -> Decimal | None:
     return value
 
 
-def _cookie(header: str) -> str:
+def _cookie(header: str, wanted: str = COOKIE) -> str:
     for part in header.split(";"):
         name, _, value = part.strip().partition("=")
-        if name == COOKIE:
+        if name == wanted:
             return value
     return ""
 

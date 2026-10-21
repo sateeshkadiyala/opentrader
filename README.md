@@ -560,7 +560,10 @@ up again after a restart; the model and playbook can be changed from the chat's 
 The desk shows equity with its curve, today's P&L, the open risk at your stops (and any
 position without one) and buying power. Type a symbol in the sidebar, or click one, to see
 its chart with your average cost and stops, your position and orders, and its history in the
-journal. Cancel on an open order and Close on a position go through the same risk checks as
+journal. The chart has ranges: 1D and 5D from 5- and 15-minute bars when the data feed has
+intraday bars (Yahoo, Alpaca, Schwab; with CSV data the page says there are none and shows
+daily closes), and 1M, 6M and 1Y from daily bars. Pointing at the chart shows the date and
+price there, and the price at the top refreshes every 15 seconds while the tab is open. Cancel on an open order and Close on a position go through the same risk checks as
 everything else; Close asks first, and cancels the position's own stop and target before
 selling so they can't sell the same shares again.
 
@@ -598,7 +601,7 @@ again on fresh prices, and refuses when the price moved more than 2% from the ti
 ticket can't be placed twice, even if you approve it in the browser, the terminal and
 Telegram at once. The Halt button is the kill switch.
 
-Settings has four pages:
+Settings has five pages:
 
 - **Doctor** runs the checks `opentrader doctor` does (the risk file, the keychain, the
   journal, the broker's keys and account, a quote) when you press Run; the model check, a real
@@ -615,6 +618,31 @@ Settings has four pages:
   confirm box. `allow_live` can be turned off here but not back on, and live trading itself is
   turned on only with `opentrader live enable` in the terminal; the page lists live accounts.
 
+- **MCP servers** lists the servers in mcp.toml: up, down or connecting (the page never
+  waits on a slow server; it connects them in the background and looks again), each tool's
+  tier and where it comes from, which tools are hidden and why, each `${NAME}` secret by name
+  with where it's found (never its value), and for `oauth = true` servers whether you're
+  signed in. **Sign in** does what `opentrader mcp login` does: it opens the sign-in page in
+  a browser on the machine running the UI and waits for it to come back to 127.0.0.1, saves
+  the tokens in the OS keychain, and reconnects the server. **Reconnect** restarts a server
+  that stopped (or one you added to mcp.toml since), without restarting opentrader. A tool's
+  tier can be made stricter at any time, and that applies at once, in open chats too; making
+  one looser (a tool that asks to one that runs on its own) needs a ticked confirm box. Hidden
+  tools stay hidden, `read_only` is never changed here, and a Robinhood tool that Robinhood
+  doesn't mark read-only can't be loosened from the browser. The change is written into
+  mcp.toml in one step, touching only that server's `tiers` and keeping everything else, and
+  is recorded in the journal.
+
+The Journal page shows 100 events at a time, newest first, with Older and Newer links, and
+filters by kind, symbol and a range of days (New York time). It stays quick on a long
+journal: pages go by event id, and symbols are looked up in an index the journal keeps beside
+its events. Results adds an equity curve (from the equity the order gate records each day it
+checks an order), the realized P&L of closed trades added up, a calendar of daily P&L for each
+month of the window, and a table by symbol: trades, wins, win rate, P&L and average R.
+
+Theme (in the sidebar and on Settings) is Auto, following your computer's light or dark
+setting, or Light or Dark, kept in this browser.
+
 Every page's title counts the tickets waiting, as "(2) Desk · opentrader". Notify me of new
 tickets (on the Inbox and Settings pages) asks the browser for permission and then shows one
 notification per new ticket while a page of the UI is open. On Signals, a signal the loop gave
@@ -625,7 +653,10 @@ renamed or deleted (after a confirm) on the Chats page, which also lists the one
 the sidebar's newest 30.
 
 The UI is for your own machine only. It listens on 127.0.0.1, and only the login link printed
-at start (a new key each run) opens it; it then keeps a cookie for that tab. It refuses
+at start opens it; it then keeps a cookie for that tab. The link's key is kept in
+`~/.opentrader/ui.key` (readable by you only), so the link and open tabs keep working when the
+UI restarts; `opentrader ui --new-key` makes a new one, which locks out every tab that had the
+old one. A locked tab says to run `opentrader ui` for the link. It refuses
 requests for any other host name and form posts from other sites, and pages load no scripts but
 its own small one, which keeps the chat live.
 Use `--port` to change the port and `--no-browser` to just print the link.
@@ -713,8 +744,9 @@ servers log to `~/.opentrader/logs/mcp-<server>.log`.
 
 A remote server that uses OAuth gets `oauth = true` instead of an Authorization header. You
 sign in once in the browser; the tokens are kept in the OS keychain and refreshed on their
-own. A chat, the web UI or an unattended run never opens a browser: until you sign in, the
-server is off with a note saying so.
+own. A chat or an unattended run never opens a browser: until you sign in, the server is off
+with a note saying so. You sign in with `opentrader mcp login`, or Sign in on the web UI's
+MCP page (Settings), which runs the same flow.
 
 `read_only = true` shows the agent only the tools the server marks read-only, and those run
 without asking unless you give them a tier. Every other tool stays hidden, even from

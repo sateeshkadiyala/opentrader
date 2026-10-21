@@ -64,7 +64,7 @@ from .connectors.mcp import (
     shared_bridge,
 )
 from .connectors.tools import broker_tools, market_data_tools
-from .core.models import Instrument, OrderIntent, Side, Timeframe
+from .core.models import Instrument, OrderIntent, Side
 from .core.options import OptionsDataPort, describe_contract, resolve_instrument
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
@@ -1508,6 +1508,11 @@ def summarize(event: JournalEvent) -> str:
         return f"live trading off by {p.get('by', '?')}"
     if event.kind == "tv_alert_added":
         return f"TradingView alert {p.get('name', '?')} for {', '.join(p.get('symbols') or [])}"
+    if event.kind == "mcp_tier_changed":
+        return (
+            f"MCP {p.get('server', '?')} {p.get('tool', '?')}: {p.get('old', '?')} to "
+            f"{p.get('new', '?')} by {p.get('by', '?')}"
+        )
     if event.kind == "tv_alert_revoked":
         return f"TradingView alert {p.get('name', '?')} revoked"
     if event.kind == "queued":
@@ -2690,7 +2695,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     from .surfaces.chat import ChatStore, WebChat
     from .surfaces.runner import SignalRunner
     from .surfaces.trading import UiTrader
-    from .surfaces.web import BacktestRequest, SymbolData, WebApp
+    from .surfaces.web import BacktestRequest, SymbolData, WebApp, read_symbol
 
     journal = Journal(journal_path, check_same_thread=False)
     inbox = Inbox(journal)
@@ -2801,35 +2806,31 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
         return f"Not closed: {result.message}.{bare}"
 
-    def symbol_data(symbol: str) -> SymbolData:
+    def symbol_data(symbol: str, span: str = "6M") -> SymbolData:
         data, _ = charts.get()
         if data is None:
             return SymbolData(error=f"No market data: {charts.problem or 'no data connector'}.")
         with charts.use:
-            return read_symbol(data, symbol)
+            return read_symbol(data, symbol, span)
 
-    def read_symbol(data: MarketDataPort, symbol: str) -> SymbolData:
+    # the symbol page's price poll: a quote each time, the previous close once an hour
+    closes: dict[str, tuple[float, Any]] = {}
+
+    def live_quote(symbol: str) -> SymbolData:
+        data, _ = charts.get()
+        if data is None:
+            return SymbolData(error="no market data")
         instrument = resolve_instrument(symbol)
-        quote = None
-        bars: list[Any] = []
-        try:
-            quote = data.quote(instrument)
-        except Exception:
-            pass
-        try:
-            end = datetime.now(UTC)
-            bars = list(data.bars(instrument, Timeframe.D1, end - timedelta(days=200), end))
-        except Exception:
-            pass
-        if quote is None and not bars:
-            return SymbolData(error=f"No data for {symbol}. Check the symbol.")
-        if quote is None:
-            return SymbolData(
-                None, bars, "No live quote right now; the chart shows the last close."
-            )
-        if not bars:
-            return SymbolData(quote, bars, "No price history for a chart.")
-        return SymbolData(quote, bars)
+        with charts.use:
+            try:
+                quote = data.quote(instrument)
+            except Exception:
+                return SymbolData(error="no quote")
+            seen = closes.get(symbol)
+            if seen is None or clock.monotonic() - seen[0] > 3600:
+                prev = read_symbol(data, symbol, "1M").prev_close
+                closes[symbol] = seen = (clock.monotonic(), prev)
+        return SymbolData(quote, (), prev_close=seen[1])
 
     store = ChatStore(home() / "chats")
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
@@ -2928,6 +2929,22 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             book = desk.playbook
             desk.gate.set_limits(limits.tightened(book.risk) if book is not None else limits)
 
+    # the MCP page: the chats' own bridge (connected in the background), sign-in as
+    # `opentrader mcp login` does it, opening the browser on this machine
+    import webbrowser
+
+    from .surfaces.mcp_ui import McpPanel
+
+    mcp_file = mcp_path()
+    mcp_panel = McpPanel(
+        mcp_file,
+        bridge=lambda: shared_bridge(mcp_file, home() / "logs", start=False),
+        store=KeychainOAuthStore(),
+        open_browser=webbrowser.open,
+        log_dir=home() / "logs",
+        keychain=require_keychain,
+    )
+
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args, desk_connectors),
@@ -2938,6 +2955,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         describe=summarize,
         chat=web_chat,
         symbol_data=symbol_data,
+        live_quote=live_quote,
         cancel=cancel,
         close=close,
         models=list(dict.fromkeys(models)),
@@ -2951,11 +2969,12 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         doctor=run_doctor,
         keys=keys,
         trading=trader,
+        mcp=mcp_panel,
     )
 
 
 def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
-    from .surfaces.web import WebServer
+    from .surfaces.web import WebServer, login_key
 
     if not journal_path or journal_path == ":memory:":
         print(
@@ -2963,6 +2982,10 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         )
         return 2
     app = build_ui(args, journal_path)
+    # the same key every run, so the link and open tabs survive a restart
+    app.key, note = login_key(home() / "ui.key", new=args.new_key)
+    if note:
+        print(note)
     try:
         server = WebServer(app, args.port)
     except OSError as exc:
@@ -2973,7 +2996,10 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         app.runner.start()
         print("signal loop started: signals become inbox tickets (see Activity in the UI)")
     print(f"opentrader UI at {server.login_url}")
-    print("the link carries this session's key; only this machine can open it · Ctrl-C stops")
+    print(
+        "the link carries the UI's key (the same each run; `opentrader ui --new-key` makes a "
+        "new one and locks open tabs); only this machine can open it · Ctrl-C stops"
+    )
     if not args.no_browser:
         import webbrowser
 
@@ -3236,6 +3262,11 @@ def main(argv: list[str] | None = None) -> int:
     ui_cmd.add_argument("--journal", default=journal_default)
     ui_cmd.add_argument("--port", type=_whole_number, default=8700, help="default 8700")
     ui_cmd.add_argument("--no-browser", action="store_true", help="print the link only")
+    ui_cmd.add_argument(
+        "--new-key",
+        action="store_true",
+        help="make a new login key: the old link and signed-in tabs stop working",
+    )
     ui_cmd.add_argument(
         "--no-signals",
         action="store_true",

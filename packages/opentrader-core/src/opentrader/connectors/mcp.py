@@ -51,7 +51,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import IO, Any
@@ -75,6 +75,8 @@ DEFAULT_OAUTH_PORT = 8769
 LOGIN_TIMEOUT = 300.0
 MAX_CALL_TIMEOUT = 600.0
 MASK = "***"
+# how strict a tier is: only trade asks before each call, so going down this list loosens
+TIER_RANK = {Tier.READ: 0, Tier.ANALYZE: 1, Tier.NOTIFY: 2, Tier.TRADE: 3}
 
 
 class McpConfigError(ValueError):
@@ -581,6 +583,15 @@ class BridgedTool:
         mark_tier(tier)(self)
 
     def __call__(self, **kwargs: Any) -> str:
+        # a tier made stricter since this tool was handed out (from the web UI's MCP page)
+        # applies at once: a chat that got it as a read tool may not run it unasked now
+        tier = getattr(self, "__opentrader_tier__", Tier.TRADE)
+        now = self.bridge.tier_now(self.server, self.tool)
+        if now is not None and TIER_RANK[now] > TIER_RANK[tier]:
+            raise McpToolError(
+                f"{self.server} {self.tool} was set to {now.value} since this chat began; "
+                "start a new chat to use it at that tier"
+            )
         args = {k: v for k, v in kwargs.items() if v is not None}
         return self.bridge.call(self.server, self.tool, args)
 
@@ -597,6 +608,7 @@ class ServerState:
     mask: Callable[[str], str] = field(default=lambda s: s)
     stop: asyncio.Event | None = None
     runner: Future | None = None  # the _serve task, as seen from other threads
+    connecting: bool = False  # waiting for the server's first answer
 
     @property
     def up(self) -> bool:
@@ -635,6 +647,10 @@ class McpBridge:
 
     # lifecycle
 
+    @property
+    def started(self) -> bool:
+        return self._started
+
     def start(self) -> McpBridge:
         """Connect every server; one that fails is reported in `errors()`, not raised."""
         with self._lock:
@@ -643,34 +659,88 @@ class McpBridge:
             self._started = True
             if not self.states:
                 return self
+            pending = [(state, self._launch(state)) for state in self.states.values()]
+            for state, ready in pending:
+                self._wait(state, ready)
+        return self
+
+    def _launch(self, state: ServerState) -> Future | None:
+        """Start one server's task on the loop; None when its secrets are missing."""
+        if self._loop is None:
             self._loop = asyncio.new_event_loop()
             self._thread = threading.Thread(
                 target=self._loop.run_forever, name="opentrader-mcp", daemon=True
             )
             self._thread.start()
-            pending: list[tuple[ServerState, Future]] = []
-            for state in self.states.values():
-                try:
-                    secrets = resolve_secrets(state.config, self._environ, self._keyring_get)
-                except McpConfigError as exc:
-                    state.error = str(exc)
-                    continue
-                state.mask = masker(secrets)
-                ready: Future = Future()
-                state.runner = asyncio.run_coroutine_threadsafe(
-                    self._serve(state, secrets, ready), self._loop
-                )
-                pending.append((state, ready))
-            for state, ready in pending:
-                try:
-                    ready.result(self._connect_timeout)
-                except FutureTimeout:
-                    state.error = f"no answer within {self._connect_timeout:.0f}s"
-                    if state.runner is not None:
-                        state.runner.cancel()
-                except Exception as exc:
-                    state.error = state.mask(_describe(exc))
-        return self
+        try:
+            secrets = resolve_secrets(state.config, self._environ, self._keyring_get)
+        except McpConfigError as exc:
+            state.error = str(exc)
+            return None
+        state.mask = masker(secrets)
+        state.connecting = True
+        ready: Future = Future()
+        state.runner = asyncio.run_coroutine_threadsafe(
+            self._serve(state, secrets, ready), self._loop
+        )
+        return ready
+
+    def _wait(self, state: ServerState, ready: Future | None) -> None:
+        if ready is None:
+            return
+        try:
+            ready.result(self._connect_timeout)
+        except FutureTimeout:
+            state.error = f"no answer within {self._connect_timeout:.0f}s"
+            if state.runner is not None:
+                state.runner.cancel()
+        except Exception as exc:
+            state.error = state.mask(_describe(exc))
+        finally:
+            state.connecting = False
+
+    def reconnect(self, name: str, config: McpServerConfig | None = None) -> ServerState:
+        """Stop one server (if it runs) and connect it again, with `config` if given (as
+        mcp.toml says now): a server that stopped, or one added after the bridge started,
+        comes back without restarting opentrader. Waits up to the connect timeout."""
+        with self._lock:
+            old = self.states.get(name)
+            if old is None and config is None:
+                raise McpConfigError(f"no MCP server named {name!r}")
+            if old is not None:
+                self._stop(old)
+            state = ServerState(config or old.config)  # type: ignore[union-attr]
+            state.connecting = True
+            self.states[name] = state
+            self._started = True
+            ready = self._launch(state)
+        self._wait(state, ready)  # not under the lock: other servers' calls go on meanwhile
+        return state
+
+    def _stop(self, state: ServerState) -> None:
+        loop = self._loop
+        if loop is not None and state.stop is not None:
+            loop.call_soon_threadsafe(state.stop.set)
+        if state.runner is not None:
+            try:
+                state.runner.result(5)
+            except Exception:
+                state.runner.cancel()
+        state.session = None
+
+    def set_tiers(self, name: str, tiers: Mapping[str, Tier]) -> None:
+        """New tiers for a running server's tools, from the web UI: tools handed out from
+        now on get them, and a tier made stricter applies to tools already handed out."""
+        state = self.states.get(name)
+        if state is not None:
+            state.config = replace(state.config, tiers=dict(tiers))
+
+    def tier_now(self, server: str, tool: str) -> Tier | None:
+        state = self.states.get(server)
+        if state is None or not state.tools:  # not (yet) connected: the call says so
+            return None
+        hint = next((t["read_only_hint"] for t in state.tools if t["name"] == tool), False)
+        return state.config.tier_for(tool, hint)
 
     def close(self) -> None:
         with self._lock:
@@ -797,7 +867,7 @@ class McpBridge:
         if self._loop is None or not state.up:
             raise McpToolError(
                 f"MCP server {server} is not running ({state.error or 'not started'}); "
-                "restart opentrader to reconnect"
+                "reconnect it on the web UI's MCP page, or restart opentrader"
             )
         timeout = state.config.timeout
         future = asyncio.run_coroutine_threadsafe(
@@ -883,9 +953,11 @@ _shared: dict[str, McpBridge] = {}
 _shared_lock = threading.Lock()
 
 
-def shared_bridge(path: Path, log_dir: Path | None = None) -> McpBridge:
+def shared_bridge(path: Path, log_dir: Path | None = None, start: bool = True) -> McpBridge:
     """The process's bridge for this config file, connected on first use. Every chat in the
-    web UI shares it, so servers start once, and they stop when the process exits."""
+    web UI shares it, so servers start once, and they stop when the process exits. With
+    `start=False` it isn't connected yet (the web UI's MCP page connects it in the
+    background, so a slow server doesn't hold up the page)."""
     key = str(path.expanduser().resolve())
     with _shared_lock:
         bridge = _shared.get(key)
@@ -893,4 +965,4 @@ def shared_bridge(path: Path, log_dir: Path | None = None) -> McpBridge:
             bridge = McpBridge(load_mcp_config(path), log_dir=log_dir)
             _shared[key] = bridge
             atexit.register(bridge.close)
-    return bridge.start()
+    return bridge.start() if start else bridge

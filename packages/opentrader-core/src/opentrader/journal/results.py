@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, tzinfo
 from decimal import Decimal
 from typing import Any
 
@@ -123,6 +123,20 @@ class Results:
         for t in self.trades:
             groups[t.playbook].append(t)
         return {name: summarize(ts) for name, ts in groups.items()}
+
+    def by_symbol(self) -> dict[str, Summary]:
+        """Per symbol (an option contract is its own), as `by_playbook` is per playbook."""
+        groups: dict[str, list[Trade]] = defaultdict(list)
+        for t in self.trades:
+            groups[t.symbol].append(t)
+        return {name: summarize(ts) for name, ts in groups.items()}
+
+    def by_day(self, tz: tzinfo) -> dict[date, Decimal]:
+        """Realized P&L per day the trades closed on, in `tz` (the market's days)."""
+        days: dict[date, Decimal] = defaultdict(Decimal)
+        for t in self.trades:
+            days[t.closed_at.astimezone(tz).date()] += t.pnl
+        return dict(days)
 
 
 @dataclass
