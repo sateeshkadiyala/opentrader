@@ -535,7 +535,7 @@ without buttons.
 `opentrader ui` opens the desk in your browser, laid out like a chat app: pages on the left,
 the open page in the middle, and a chat with the agent on the right. The pages show the
 account, positions with P&L, open orders, the inbox with Approve and Decline buttons, signals
-(and a form to queue one), the journal, the report and the risk limits. It also runs the
+(and a form to queue one), the journal, the report and Settings. It also runs the
 signal loop (`opentrader run`, with the same settings) in the background, so signals from
 your sources turn into inbox tickets without a second terminal; its output is on the
 Activity page, where you can stop and start it:
@@ -568,6 +568,32 @@ Approve in the browser does what `opentrader inbox approve` does: it runs every 
 again on fresh prices, and refuses when the price moved more than 2% from the ticket. A
 ticket can't be placed twice, even if you approve it in the browser, the terminal and
 Telegram at once. The Halt button is the kill switch.
+
+Settings has four pages:
+
+- **Doctor** runs the checks `opentrader doctor` does (the risk file, the keychain, the
+  journal, the broker's keys and account, a quote) when you press Run; the model check, a real
+  call that costs a few tokens, only when you tick it. It lists where each connector's and
+  model provider's keys are read from (the environment or the OS keychain), never their values.
+- **Standing rules** lists, adds and revokes rules, with the same checks as `opentrader rules`:
+  paper accounts only, at most $25,000 an order, never a live, option, crypto or signal order.
+- **Signal sources and jobs** shows the `[signals]`, `[[sources]]`, `[[jobs]]` and `[notify]`
+  sections of automation.toml (anything that looks like a token blanked out). It's read-only:
+  edit the file, then stop and start the signal loop on Activity.
+- **Risk limits** edits risk.toml, checked exactly as loading it is, hard caps included. Saving
+  writes the file in one step and keeps its comments; the next order (the open chat's too) is
+  checked against it. A change that loosens any limit shows each change and waits for a ticked
+  confirm box. `allow_live` can be turned off here but not back on, and live trading itself is
+  turned on only with `opentrader live enable` in the terminal; the page lists live accounts.
+
+Every page's title counts the tickets waiting, as "(2) Desk · opentrader". Notify me of new
+tickets (on the Inbox and Settings pages) asks the browser for permission and then shows one
+notification per new ticket while a page of the UI is open. On Signals, a signal the loop gave
+up on after three failed tries has a Retry button: it goes back in the queue for the loop to
+handle again, with every check, and the retry is recorded in the journal. A signal that put a
+ticket in the inbox is never retried. Chats can be renamed from the chat's header, and
+renamed or deleted (after a confirm) on the Chats page, which also lists the ones older than
+the sidebar's newest 30.
 
 The UI is for your own machine only. It listens on 127.0.0.1, and only the login link printed
 at start (a new key each run) opens it; it then keeps a cookie for that tab. It refuses

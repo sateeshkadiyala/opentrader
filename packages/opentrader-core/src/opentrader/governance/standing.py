@@ -4,7 +4,8 @@ A rule such as "paper orders up to $500" approves a ticket on the user's behalf.
 loosens a risk check: the gate asks a rule only after every check has passed, exactly where it
 would otherwise prompt the user. Rules are written to the journal (`rule_added`,
 `rule_revoked`), so the list is replayed from history and every change stays on record. Only
-the user adds or revokes them, from the command line; the model has no tool for it.
+the user adds or revokes them, from the command line or the web UI; the model has no tool
+for it.
 
 Hard limits no rule can get past: rules cover paper accounts only, and no rule can approve
 an order over `HARD_MAX_AUTO_NOTIONAL`.
@@ -12,11 +13,12 @@ an order over `HARD_MAX_AUTO_NOTIONAL`.
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from ..core.models import Side
@@ -161,6 +163,55 @@ class StandingRules:
             "rule_revoked", {"rule_id": rule_id, "by": by}, account_ref=record.rule.account_ref
         )
         return record.rule
+
+    def add_from_text(
+        self,
+        max_notional: Any,
+        *,
+        days: Any = None,
+        side: str | None = None,
+        symbols: Iterable[str] = (),
+        account_ref: str | None = None,
+        playbook: str | None = None,
+        max_per_day: Any = None,
+        note: str = "",
+        by: str = "user:local",
+    ) -> StandingRule:
+        """`add` from what the user typed (`opentrader rules add`, the web UI's form): the
+        numbers are checked first. Raises ValueError saying what's wrong."""
+        try:
+            limit = Decimal(str(max_notional).strip())
+        except InvalidOperation:
+            raise ValueError(f"max notional {max_notional!r} is not a number") from None
+        expires = None
+        if days is not None and str(days).strip():
+            try:
+                count = float(days)
+                if not math.isfinite(count) or count <= 0:
+                    raise ValueError
+                expires = self._clock() + timedelta(days=count)
+            except (ValueError, OverflowError):
+                raise ValueError(f"days must be a positive number of days, not {days}") from None
+        per_day = None
+        if max_per_day is not None and str(max_per_day).strip():
+            try:
+                per_day = int(str(max_per_day).strip())
+            except ValueError:
+                raise ValueError(f"per day must be a whole number, not {max_per_day}") from None
+        if side not in (None, "", "both", "buy", "sell"):
+            raise ValueError("side must be buy, sell or both")
+        sides = [Side(side)] if side in ("buy", "sell") else [Side.BUY, Side.SELL]
+        return self.add(
+            limit,
+            symbols=[s for group in symbols for s in str(group).split(",")],
+            sides=sides,
+            account_ref=account_ref or None,
+            playbook=playbook or None,
+            max_per_day=per_day,
+            expires_at=expires,
+            note=note,
+            by=by,
+        )
 
     # -- reading -------------------------------------------------------------------------
     def records(self) -> list[RuleRecord]:

@@ -15,7 +15,7 @@ import textwrap
 import threading
 import time as clock
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -575,12 +575,17 @@ def _whole_number(text: str) -> int:
     return value
 
 
-def _find_connector(connectors: ConnectorRegistry, ref: str) -> tuple[ConnectorRef, Any] | None:
+def _find_connector(
+    connectors: ConnectorRegistry, ref: str, out: Callable[[str], None] | None = None
+) -> tuple[ConnectorRef, Any] | None:
     try:
         parsed = ConnectorRef.parse(ref)
         return parsed, connectors.get(parsed.connector)
     except (ValueError, ConnectorError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        if out is None:
+            print(f"error: {exc}", file=sys.stderr)
+        else:
+            out(f"  error: {exc}")
         return None
 
 
@@ -961,29 +966,34 @@ def list_connectors() -> int:
     return 1 if connectors.discovery_errors else 0
 
 
-def check_connector(connectors: ConnectorRegistry, ref: str) -> bool:
+def _key_source(field: AuthField, source: str | None) -> str:
+    """Where a credential is read from, in words. Never its value."""
+    if source == "keychain":
+        return "from the OS keychain"
+    if source:
+        return f"from {source}"
+    return "not set" + ("" if field.required else " (optional)")
+
+
+def check_connector(
+    connectors: ConnectorRegistry, ref: str, out: Callable[[str], None] = print
+) -> bool:
     """Show where each credential comes from (never the value) and make one real call."""
-    found = _find_connector(connectors, ref)
+    found = _find_connector(connectors, ref, None if out is print else out)
     if found is None:
         return False
     parsed, connector = found
     desc = connector.descriptor
-    print(f"{parsed} ({desc.title}: {_ports(connector)})")
+    out(f"{parsed} ({desc.title}: {_ports(connector)})")
     for field, source in credential_sources(desc, parsed.account):
-        if source == "keychain":
-            where = "from the OS keychain"
-        elif source:
-            where = f"from {source}"
-        else:
-            where = "not set" + ("" if field.required else " (optional)")
-        print(f"  {field.label}: {where}")
+        out(f"  {field.label}: {_key_source(field, source)}")
     try:
         creds = resolve_credentials(desc, parsed.account)
     except MissingCredentialsError as exc:
         labels = ", ".join(f.label for f in exc.fields)
         names = ", ".join(env_names(desc.id, parsed.account, f)[-1] for f in exc.fields)
-        print(f"  check: skipped, missing {labels}")
-        print(f"  run `opentrader connect {parsed}` or set {names}")
+        out(f"  check: skipped, missing {labels}")
+        out(f"  run `opentrader connect {parsed}` or set {names}")
         return False
     try:
         # a check never asks for anything (a login code, say); connect is where that happens
@@ -991,13 +1001,36 @@ def check_connector(connectors: ConnectorRegistry, ref: str) -> bool:
             creds, ref_mode(parsed), account=parsed.account or "default", interactive=False
         )
     except Exception as exc:
-        print(f"  check: failed, {type(exc).__name__}: {exc}")
+        out(f"  check: failed, {type(exc).__name__}: {exc}")
         return False
     if not result.ok:
-        print(f"  check: failed, {result.error}")
+        out(f"  check: failed, {result.error}")
         return False
-    print(f"  check: ok, {result.identity or 'connected'}")
+    out(f"  check: ok, {result.identity or 'connected'}")
     return True
+
+
+def key_status(refs: Sequence[str]) -> list[tuple[str, str, str]]:
+    """For each connector ref, every credential it takes and where it's read from: (ref,
+    field, where). Never a value. Then each model provider's API key: set or not."""
+    from .surfaces.chat import PROVIDER_KEYS as MODEL_KEYS
+
+    connectors = connector_registry()
+    rows = []
+    for ref in dict.fromkeys(r for r in refs if r):
+        try:
+            parsed = ConnectorRef.parse(ref)
+            desc = connectors.get(parsed.connector).descriptor
+        except (ValueError, ConnectorError) as exc:
+            rows.append((ref, "", f"not installed: {exc}"))
+            continue
+        if not desc.auth_fields:
+            rows.append((str(parsed), "", "needs no keys"))
+        for field, source in credential_sources(desc, parsed.account):
+            rows.append((str(parsed), field.label, _key_source(field, source)))
+    for provider, name in MODEL_KEYS.items():
+        rows.append((f"{provider} models", name, "set" if os.environ.get(name) else "not set"))
+    return rows
 
 
 def check_connectors(refs: list[str]) -> int:
@@ -1010,20 +1043,31 @@ PROVIDER_KEYS = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 
 
 class Checkup:
-    """Collects doctor results: ok, warn (works, but worth knowing) or fail."""
+    """Collects doctor results: ok, warn (works, but worth knowing) or fail, and notes
+    between them. `echo` prints each as it comes (the terminal); the web UI keeps `lines`."""
 
-    def __init__(self) -> None:
+    def __init__(self, echo: Callable[[str], None] | None = print) -> None:
         self.failed = 0
+        self.echo = echo
+        self.lines: list[tuple[str, str]] = []  # (ok, warn, fail or note; text)
 
     def ok(self, what: str) -> None:
-        print(f"  ok    {what}")
+        self._add("ok", what, f"  ok    {what}")
 
     def warn(self, what: str) -> None:
-        print(f"  warn  {what}")
+        self._add("warn", what, f"  warn  {what}")
 
     def fail(self, what: str) -> None:
         self.failed += 1
-        print(f"  FAIL  {what}")
+        self._add("fail", what, f"  FAIL  {what}")
+
+    def note(self, text: str) -> None:
+        self._add("note", text, text)
+
+    def _add(self, level: str, what: str, line: str) -> None:
+        self.lines.append((level, what))
+        if self.echo is not None:
+            self.echo(line)
 
 
 def _doctor_model(model: str, check: Checkup, gateway: Any = None) -> None:
@@ -1053,7 +1097,7 @@ def _doctor_model(model: str, check: Checkup, gateway: Any = None) -> None:
         check.fail(f"model {model}: {type(exc).__name__}: {exc}")
         key = PROVIDER_KEYS.get(model.split(":", 1)[0])
         if key and not os.environ.get(key):
-            print(f"        {key} is not set")
+            check.note(f"        {key} is not set")
         return
     used = f" ({turn.usage.input_tokens + turn.usage.output_tokens} tokens)" if turn.usage else ""
     if any(c.name == "ping" for c in turn.tool_calls):
@@ -1075,10 +1119,12 @@ def doctor(
     symbol: str = "SPY",
     skip_model: bool = False,
     paper_state: str | None = None,
+    check: Checkup | None = None,
 ) -> int:
-    """Check every piece a chat needs, with real calls, before money depends on it."""
-    check = Checkup()
-    print("opentrader doctor")
+    """Check every piece a chat needs, with real calls, before money depends on it. The
+    web UI passes a quiet `check` and reads its lines."""
+    check = check or Checkup()
+    check.note("opentrader doctor")
     limits = RiskLimits()
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
@@ -1100,10 +1146,14 @@ def doctor(
     except Exception as exc:
         check.fail(f"journal at {journal_path}: {type(exc).__name__}: {exc}")
 
-    print(f"broker {broker_ref}")
-    if not check_connector(connector_registry(), broker_ref):
+    check.note(f"broker {broker_ref}")
+    quiet = check.echo is not print  # the web UI: every line goes in the checkup
+    if not check_connector(connector_registry(), broker_ref, check.note if quiet else print):
         check.fail(f"broker {broker_ref} did not pass its check")
-    data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
+    problems: list[str] | None = [] if quiet else None
+    data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref, problems)
+    for text in problems or []:
+        check.warn(text)
     if broker is not None:
         try:
             account = broker.account()
@@ -1137,14 +1187,14 @@ def doctor(
 
     model = model or os.environ.get("OPENTRADER_MODEL") or DEFAULT_MODEL
     if skip_model:
-        print(f"model {model}: skipped")
+        check.note(f"model {model}: skipped")
     else:
-        print(f"model {model}")
+        check.note(f"model {model}")
         _doctor_model(model, check)
     if check.failed:
-        print(f"{check.failed} problem{'s' if check.failed > 1 else ''} found")
+        check.note(f"{check.failed} problem{'s' if check.failed > 1 else ''} found")
         return 1
-    print("all good")
+    check.note("all good")
     return 0
 
 
@@ -1322,32 +1372,14 @@ def add_rule(journal_path: str, args: argparse.Namespace) -> int:
     if store is None:
         return 2
     try:
-        limit = Decimal(str(args.max_notional))
-    except InvalidOperation:
-        print(f"error: --max-notional {args.max_notional!r} is not a number", file=sys.stderr)
-        return 2
-    sides = [Side(args.side)] if args.side else [Side.BUY, Side.SELL]
-    expires = None
-    if args.days is not None:
-        try:
-            if not math.isfinite(args.days) or args.days <= 0:
-                raise ValueError
-            expires = datetime.now(UTC) + timedelta(days=args.days)
-        except (ValueError, OverflowError):
-            print(
-                f"error: --days must be a positive number of days, not {args.days}", file=sys.stderr
-            )
-            return 2
-    symbols = [s for group in args.symbol or [] for s in group.split(",")]
-    try:
-        rule = store.add(
-            limit,
-            symbols=symbols,
-            sides=sides,
+        rule = store.add_from_text(
+            args.max_notional,
+            days=args.days,
+            side=args.side,
+            symbols=args.symbol or [],
             account_ref=args.account,
             playbook=args.playbook,
             max_per_day=args.per_day,
-            expires_at=expires,
             note=args.note or "",
         )
     except ValueError as exc:
@@ -1433,6 +1465,14 @@ def summarize(event: JournalEvent) -> str:
     if event.kind == "signal_handled":
         tickets = ", ".join(p.get("tickets") or [])
         return f"{p['signal_id']}: " + (f"tickets {tickets}" if tickets else str(p["outcome"])[:80])
+    if event.kind == "risk_changed":
+        changes = "; ".join(
+            f"{c.get('name', '?')} {c.get('old') or 'none'} to {c.get('new') or 'none'}"
+            for c in p.get("changes") or []
+        )
+        return f"risk limits changed by {p.get('by', '?')}: {changes}"[:300]
+    if event.kind == "signal_retry":
+        return f"{p.get('signal_id', '?')} retried by {p.get('by', '?')}"
     if event.kind == "signal_failed":
         return f"{p.get('signal_id', '?')} failed: {str(p.get('error') or '')[:120]}"
     if event.kind == "order_error":
@@ -2834,6 +2874,50 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             raise BacktestError(str(exc)) from None
         return backtests.save(result)
 
+    automation_file = Path(args.config).expanduser()
+
+    def run_doctor(skip_model: bool, model: str | None) -> list[tuple[str, str]]:
+        check = Checkup(echo=None)
+        doctor(
+            model or args.model,
+            args.data,
+            args.data_dir,
+            args.broker,
+            risk,
+            journal_path,
+            skip_model=skip_model,
+            paper_state=_path(args.paper_state),
+            check=check,
+        )
+        return check.lines
+
+    def keys() -> list[tuple[str, str, str]]:
+        refs = [args.broker, args.data]
+        try:
+            config = AutomationConfig.load(automation_file)
+            refs += [source.ref for source in config.sources]
+            refs += [config.notify.ref] if config.notify else []
+        except (ValueError, OSError):
+            pass  # the Automation settings page says what's wrong with the file
+        return key_status([r for r in refs if r])
+
+    web_chat = WebChat(
+        start_chat,
+        lambda ticket: textwrap.dedent(format_ticket(ticket)),
+        store=store,
+        model=args.model,
+        playbook=args.playbook,
+        resolve_model=chat_model,
+    )
+
+    def risk_saved(limits: RiskLimits) -> None:
+        """A change to risk.toml applies to the open chat's next order too. Everything else
+        (Approve, Close, the signal loop) reads the file for each order."""
+        desk = web_chat.desk
+        if desk is not None and desk.gate is not None:
+            book = desk.playbook
+            desk.gate.set_limits(limits.tightened(book.risk) if book is not None else limits)
+
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args, desk_connectors),
@@ -2842,14 +2926,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         halt_path=halt_path(),
         limits=limits,
         describe=summarize,
-        chat=WebChat(
-            start_chat,
-            lambda ticket: textwrap.dedent(format_ticket(ticket)),
-            store=store,
-            model=args.model,
-            playbook=args.playbook,
-            resolve_model=chat_model,
-        ),
+        chat=web_chat,
         symbol_data=symbol_data,
         cancel=cancel,
         close=close,
@@ -2858,7 +2935,11 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         runner=runner,
         backtest=backtest,
         backtests=backtests,
-        automation_path=str(Path(args.config).expanduser()),
+        automation_path=str(automation_file),
+        risk_path=Path(risk) if risk else None,
+        on_risk_saved=risk_saved,
+        doctor=run_doctor,
+        keys=keys,
     )
 
 

@@ -31,6 +31,7 @@ from ..tools import ToolSpec
 
 APPROVAL_WAIT = 600.0  # seconds
 MAX_MESSAGE = 4000
+MAX_TITLE = 80
 MODEL = re.compile(r"^[\w.-]+:[\w.:/@-]{1,100}$")
 CHAT_ID = re.compile(r"^[0-9a-f]{12}$")
 # where each model provider's API key comes from (the environment, as aisuite reads it)
@@ -235,7 +236,8 @@ class ChatStore:
         self._lock = threading.Lock()
         self._summaries: dict[Path, tuple[tuple[int, int], ChatSummary | None]] = {}
 
-    def list(self, limit: int = 30) -> list[ChatSummary]:
+    def list(self, limit: int | None = 30) -> list[ChatSummary]:
+        """The newest `limit` chats (None for all of them), newest first."""
         out = []
         seen = set()
         for path in self.folder.glob("*.json") if self.folder.is_dir() else ():
@@ -290,6 +292,16 @@ class ChatStore:
     def delete(self, chat_id: str) -> None:
         if CHAT_ID.match(chat_id):
             (self.folder / f"{chat_id}.json").unlink(missing_ok=True)
+
+    def rename(self, chat_id: str, title: str) -> bool:
+        """Give a saved chat its own title. Its place in the list (when it was last used)
+        stays. False when there's no such chat."""
+        data = self.load(chat_id)
+        if data is None:
+            return False
+        data["title"] = data["custom_title"] = title
+        self.save(data)
+        return True
 
 
 def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]:
@@ -402,6 +414,7 @@ class WebChat:
         self._history: list[dict[str, Any]] = []  # the model's context, kept across rebuilds
         self._chat_id = secrets.token_hex(6)
         self._created = datetime.now(UTC)
+        self._custom_title: str | None = None  # the user's own title, from Rename
         self._thread: threading.Thread | None = None
 
     # -- the page's side -----------------------------------------------------------------
@@ -434,8 +447,14 @@ class WebChat:
                 return self.model
         return self.model
 
-    def chats(self) -> list[ChatSummary]:
-        return self.store.list() if self.store is not None else []
+    @property
+    def desk(self) -> Any:
+        """The agent session the chat runs on, once its first message started it."""
+        with self._lock:
+            return self._desk
+
+    def chats(self, limit: int | None = 30) -> list[ChatSummary]:
+        return self.store.list(limit) if self.store is not None else []
 
     def send(self, text: str) -> str | None:
         """Start the agent on `text`; returns why not when it can't take a message now."""
@@ -497,6 +516,7 @@ class WebChat:
             self._ended = False
             self._chat_id = secrets.token_hex(6)
             self._created = datetime.now(UTC)
+            self._custom_title = None
             self._version += 1
         return "New chat started."
 
@@ -519,6 +539,7 @@ class WebChat:
             ]
             self._history = list(data.get("messages", []))
             self._chat_id = data["id"]
+            self._custom_title = data.get("custom_title") or None
             self._created = datetime.fromisoformat(data.get("created") or data["updated"])
             self.model = data.get("model") or self.model
             self.playbook = data.get("playbook")
@@ -536,6 +557,24 @@ class WebChat:
                 return "That's the open chat; start a new one first."
         self.store.delete(chat_id)
         return "Deleted."
+
+    def rename(self, chat_id: str, title: str) -> str:
+        """Give a chat its own title, in place of its first message."""
+        title = " ".join(title.split())[:MAX_TITLE]
+        if not title:
+            return "Type a name for the chat."
+        if self.store is None:
+            return "Chats aren't saved."
+        if not CHAT_ID.match(chat_id):
+            return "That chat isn't saved here."
+        with self._lock:
+            current = chat_id == self._chat_id
+            if current:
+                self._custom_title = title
+                self._version += 1
+        if not self.store.rename(chat_id, title) and not current:
+            return "That chat isn't saved here."
+        return f"Renamed it {title}."
 
     def configure(self, model: str | None, playbook: str | None) -> str:
         """Change the model or playbook. The conversation carries on with its context."""
@@ -678,6 +717,7 @@ class WebChat:
             data = {
                 "id": self._chat_id,
                 "title": self._title(),
+                "custom_title": self._custom_title,
                 "created": self._created.isoformat(),
                 "updated": datetime.now(UTC).isoformat(),
                 "model": self.model,
@@ -695,6 +735,8 @@ class WebChat:
 
     def _title(self) -> str:
         """Callers hold the lock."""
+        if self._custom_title:
+            return self._custom_title
         first = next((e.text for e in self._entries if e.role == "you"), "")
         first = " ".join(first.split())
         return first if len(first) <= 60 else first[:57].rstrip() + "..."

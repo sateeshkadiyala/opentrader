@@ -99,6 +99,10 @@ class OrderGate:
         self.approved_by = approved_by
         self._clock = clock
 
+    def set_limits(self, limits: RiskLimits) -> None:
+        """Check proposals from now on against `limits` (risk.toml was changed)."""
+        self.risk = RiskEngine(limits, self._extra_rules)
+
     # -- proposals -------------------------------------------------------------------
     def propose(self, intent: OrderIntent) -> ProposalResult:
         self.sync()

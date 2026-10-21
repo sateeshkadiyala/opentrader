@@ -312,3 +312,48 @@ def test_bracket_intent_rules():
         OrderIntent("p", AAPL, Side.BUY, D(1), stop_loss=D(110), take_profit=D(100))
     with pytest.raises(ValueError, match="market or limit entry"):
         OrderIntent("p", AAPL, Side.BUY, D(1), OrderType.STOP, stop_price=D(1), stop_loss=D(1))
+
+
+def test_riskfile_edits_keep_comments_and_other_keys(tmp_path):
+    from opentrader.governance import riskfile
+
+    path = tmp_path / "risk.toml"
+    path.write_text(
+        "# mine\n"
+        "blocked_symbols = [\n  'GME', # meme\n  'AMC',\n]\n"
+        'symbols = ["A#B"]   # a symbol with a hash\n'
+        "max_daily_loss_pct = 3.0\n"
+    )
+    plan = riskfile.plan_change(
+        path, {"blocked_symbols": "GME, AMC, BBBY", "symbols": "A#B", "max_daily_loss_pct": "2.5"}
+    )
+    assert [(c.name, c.looser) for c in plan.changes] == [
+        ("blocked_symbols", False),
+        ("max_daily_loss_pct", False),
+    ]
+    assert riskfile.save(path, plan) is True
+    text = path.read_text()
+    assert text.startswith("# mine\nblocked_symbols = [")
+    assert 'symbols = ["A#B"]   # a symbol with a hash\n' in text
+    assert "max_daily_loss_pct = 2.5\n" in text
+    limits = RiskLimits.load(path)
+    assert limits.blocked_symbols == {"GME", "AMC", "BBBY"} and limits.symbols == {"A#B"}
+
+
+def test_riskfile_says_which_changes_loosen():
+    from opentrader.governance.riskfile import _looser
+
+    now = RiskLimits(symbols=frozenset({"AAPL"}))
+    for name, value, looser in (
+        ("max_order_notional", Decimal(20000), True),
+        ("max_order_notional", Decimal(500), False),
+        ("kill_switch", True, False),
+        ("require_stop_loss", True, False),
+        ("allow_covered_options", False, False),
+        ("allow_same_day_expiry", True, True),
+        ("symbols", frozenset(), True),
+        ("symbols", frozenset({"AAPL", "MSFT"}), True),
+        ("blocked_symbols", frozenset({"GME"}), False),
+    ):
+        new = dataclasses.replace(now, **{name: value})
+        assert _looser(now, name, new) is looser, (name, value)

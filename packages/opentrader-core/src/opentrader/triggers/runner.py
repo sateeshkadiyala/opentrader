@@ -79,7 +79,12 @@ class Automation:
             elif outcome.error and self.signals.failed(signal, outcome.error) < SIGNAL_TRIES:
                 outcome = replace(outcome, error=f"{outcome.error} (will try again)")
             else:
-                self.signals.mark_handled(signal, outcome.error or "handled", list(outcome.tickets))
+                self.signals.mark_handled(
+                    signal,
+                    outcome.error or "handled",
+                    list(outcome.tickets),
+                    failed=bool(outcome.error),
+                )
             outcomes.append(outcome)
         now = self._clock()
         for job in self.config.jobs:
