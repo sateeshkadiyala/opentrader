@@ -1508,6 +1508,11 @@ def summarize(event: JournalEvent) -> str:
         return f"live trading off by {p.get('by', '?')}"
     if event.kind == "tv_alert_added":
         return f"TradingView alert {p.get('name', '?')} for {', '.join(p.get('symbols') or [])}"
+    if event.kind == "mcp_tier_changed":
+        return (
+            f"MCP {p.get('server', '?')} {p.get('tool', '?')}: {p.get('old', '?')} to "
+            f"{p.get('new', '?')} by {p.get('by', '?')}"
+        )
     if event.kind == "tv_alert_revoked":
         return f"TradingView alert {p.get('name', '?')} revoked"
     if event.kind == "queued":
@@ -2924,6 +2929,22 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             book = desk.playbook
             desk.gate.set_limits(limits.tightened(book.risk) if book is not None else limits)
 
+    # the MCP page: the chats' own bridge (connected in the background), sign-in as
+    # `opentrader mcp login` does it, opening the browser on this machine
+    import webbrowser
+
+    from .surfaces.mcp_ui import McpPanel
+
+    mcp_file = mcp_path()
+    mcp_panel = McpPanel(
+        mcp_file,
+        bridge=lambda: shared_bridge(mcp_file, home() / "logs", start=False),
+        store=KeychainOAuthStore(),
+        open_browser=webbrowser.open,
+        log_dir=home() / "logs",
+        keychain=require_keychain,
+    )
+
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args, desk_connectors),
@@ -2948,6 +2969,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         doctor=run_doctor,
         keys=keys,
         trading=trader,
+        mcp=mcp_panel,
     )
 
 

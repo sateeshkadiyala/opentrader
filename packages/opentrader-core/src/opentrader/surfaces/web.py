@@ -73,6 +73,7 @@ from ..governance.risk import HARD_LIMITS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
 from ..journal import Journal, JournalEvent, Results, trade_results
+from ..tools.registry import Tier
 from ..triggers.config import AutomationConfig
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
@@ -80,6 +81,7 @@ from ..triggers.signals import SignalQueue, manual_signal
 from .charts import pnl_calendar, responsive_chart, sparkline
 from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
 from .markdown import render as markdown
+from .mcp_ui import McpPanel, ServerView
 from .runner import RunnerState, SignalRunner
 from .trading import OptionsView, Preview, UiTrader
 
@@ -389,6 +391,7 @@ class WebApp:
         doctor: Callable[[bool, str | None], Sequence[tuple[str, str]]] | None = None,
         keys: Callable[[], Sequence[tuple[str, str, str]]] | None = None,
         trading: UiTrader | None = None,
+        mcp: McpPanel | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
@@ -411,6 +414,7 @@ class WebApp:
         self.keys = keys  # () -> (connector or provider, key, where it's read from)
         self.rules = StandingRules(journal)
         self.trading = trading  # the order ticket, stops and option closes; None: none here
+        self.mcp = mcp  # the MCP page; None: off here
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._doctor_lock = threading.Lock()
         self._doctor_last: tuple[datetime, bool, Sequence[tuple[str, str]]] | None = None
@@ -501,6 +505,7 @@ class WebApp:
             "/settings/rules": self._rules_page,
             "/settings/automation": self._automation_page,
             "/settings/risk": self._risk,
+            "/settings/mcp": self._mcp_page,
         }
 
     def _safe_back(self, back: str) -> str:
@@ -574,7 +579,7 @@ class WebApp:
                 self.playbooks,
                 _chat_items(chats, self.chat, here, sheet=True) + _more_chats(older, len(chats)),
             )
-        live = path in ("/", "/inbox", "/activity")
+        live = path in ("/", "/inbox", "/activity", "/settings/mcp")
         loop = self.runner.state() if self.runner is not None else None
         mode = self.broker_mode() if self.broker_mode is not None else None
         side = _side(
@@ -806,11 +811,94 @@ class WebApp:
             except KeyError as exc:
                 return _back("/settings/rules", f"Nothing revoked: {exc.args[0]}.")
             return _back("/settings/rules", f"Revoked {rule.rule_id}. Those orders ask you again.")
+        if path.startswith("/settings/mcp/"):
+            return self._post_mcp(path, form)
         if path == "/settings/risk/save":
             return self._save_risk(form)
         if path == "/settings/risk/confirm":
             return self._confirm_risk(form)
         return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    def _post_mcp(self, path: str, form: dict[str, str]) -> Response:
+        if self.mcp is None:
+            return _back("/settings/mcp", "The MCP page is off in this UI.")
+        server = form.get("server", "")[:40]
+        if path == "/settings/mcp/reconnect":
+            return _back("/settings/mcp", self.mcp.reconnect(server))
+        if path == "/settings/mcp/login":
+            return _back("/settings/mcp", self.mcp.sign_in(server))
+        if path == "/settings/mcp/tier":
+            tool = form.get("tool", "")[:100]
+            try:
+                change = self.mcp.set_tier(
+                    server,
+                    tool,
+                    form.get("tier", "")[:20],
+                    form.get("confirm") == "1",
+                    form.get("seen", "")[:80],
+                )
+            except (ValueError, OSError) as exc:
+                return _back("/settings/mcp", f"Not changed: {exc}.")
+            if change.old == change.new:
+                return _back("/settings/mcp", f"{tool} is already {change.new.value}.")
+            self.journal.record(
+                "mcp_tier_changed",
+                {
+                    "by": "web:local",
+                    "server": server,
+                    "tool": tool,
+                    "old": change.old.value,
+                    "new": change.new.value,
+                    "looser": change.looser,
+                },
+            )
+            how = (
+                "it asks before every call"
+                if change.new is Tier.TRADE
+                else "it runs without asking"
+            )
+            return _back(
+                "/settings/mcp",
+                f"{server} {tool} is now {change.new.value}: {how}. Saved in mcp.toml.",
+            )
+        return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    def _mcp_page(self, query: dict[str, str]) -> tuple[str, str]:
+        parts = [_settings_tabs("/settings/mcp")]
+        if self.mcp is None:
+            parts.append(_empty("The MCP page is off in this UI. Use `opentrader mcp list`."))
+            return "MCP servers", "\n".join(parts)
+        views, seen, problem = self.mcp.views()
+        where = escape(str(self.mcp.path))
+        if problem:
+            parts.append(
+                f'<p class="bad">{escape(_mask(problem))}</p><p class="muted">Fix '
+                f"<code>{where}</code>, then reload this page.</p>"
+            )
+            return "MCP servers", "\n".join(parts)
+        if not views:
+            parts.append(
+                _empty(f"No MCP servers in {self.mcp.path}.")
+                + '<div class="card hint"><p>Add one there, such as:</p><pre>'
+                '[servers.research]\ncommand = "uvx"\nargs = ["some-mcp-server"]\n'
+                'tiers = { search_news = "read" }</pre><p>or run <code>opentrader mcp add '
+                "robinhood</code>, then reload this page.</p></div>"
+            )
+            return "MCP servers", "\n".join(parts)
+        soon = ' data-soon="1"' if self.mcp.busy() else ""
+        parts.append(
+            f'<p class="muted"{soon}>From <code>{where}</code>. A tool without a tier asks '
+            "before every call (trade); read, analyze and notify tools run without asking. "
+            "Here you can make a tool stricter; making one looser needs a ticked box, and a "
+            "tool the server hides stays hidden. Changes are saved in mcp.toml and apply to "
+            "open chats at once when they make a tool stricter.</p>"
+        )
+        login = self.mcp.login
+        if login is not None:
+            parts.append(_mcp_login_note(login))
+        for v in views:
+            parts.append(_mcp_server(v, seen))
+        return "MCP servers", "\n".join(parts)
 
     def _run_doctor(self, with_model: bool) -> Response:
         if self.doctor is None:
@@ -1760,6 +1848,8 @@ sell after this many days.</li></ul></details>"""
             "scheduled jobs and where it sends tickets, from automation.toml.",
             "/settings/risk": "The limits every order is checked against, from risk.toml. "
             "Change them here.",
+            "/settings/mcp": "The MCP servers in mcp.toml: up or down, each tool's tier, "
+            "sign-in, and making a tool stricter.",
         }
         cards = "".join(
             f'<div class="card"><a href="{href}"><strong>{name}</strong></a>'
@@ -2432,6 +2522,12 @@ td .sym:hover { color: var(--accent); }
 .hint pre { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: var(--hover);
   border-radius: 8px; padding: 8px 10px; overflow-x: auto; }
 .tabs { font-size: 13.5px; }
+.mcphead { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; }
+.mcphead code { overflow-wrap: anywhere; }
+.mcpacts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.card.mcp .table { margin-top: 8px; box-shadow: none; }
+form.tierform { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+form.tierform label.check { font-size: 12px; }
 .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 0 0 10px; }
 .filters label { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px;
   color: var(--muted); }
@@ -2641,6 +2737,7 @@ _SETTINGS = [
     ("/settings/rules", "Standing rules"),
     ("/settings/automation", "Signal sources and jobs"),
     ("/settings/risk", "Risk limits"),
+    ("/settings/mcp", "MCP servers"),
 ]
 
 # Our one script: send chat messages and answers in the background, poll the chat while the
@@ -3039,6 +3136,14 @@ _SCRIPT = r"""(() => {
     hovered = svg;
   });
   document.addEventListener("pointerleave", unhover);
+
+  // a page still waiting on something (an MCP server connecting) looks again soon
+  function soon() {
+    if (center && center.querySelector("[data-soon]")) {
+      setTimeout(() => { if (!document.hidden) refreshCenter().then(soon); }, 3000);
+    }
+  }
+  soon();
 
   const live = center && center.dataset.live === "1";
   if (live) setInterval(() => { if (!document.hidden) refreshCenter(); }, 30000);
@@ -4125,6 +4230,134 @@ def _today_tile(a: Account, snaps: Sequence[JournalEvent], now: datetime) -> str
         since = f"since {first.ts.astimezone(MARKET_TZ):%H:%M} New York time"
     move = a.equity - base
     return _tile("Today", _signed(move, colored=True), f"{move / base:+.2%} {since}")
+
+
+_MCP_STATUS = {
+    "up": ("good", "up"),
+    "down": ("bad", "down"),
+    "connecting": ("warn", "connecting"),
+    "idle": ("muted", "not connected yet"),
+    "new": ("muted", "not connected: added since the UI started"),
+}
+
+
+def _mcp_login_note(login: Any) -> str:
+    server = escape(login.server)
+    if not login.done:
+        link = (
+            f' If no browser window opened, <a href="{escape(login.url)}" target="_blank" '
+            'rel="noopener noreferrer">open the sign-in page</a>.'
+            if login.url
+            else ""
+        )
+        return (
+            f'<p class="flash">Signing in to {server}: finish in the browser on this machine. '
+            f"It comes back to 127.0.0.1 when you're done.{link}</p>"
+        )
+    if login.error:
+        return f'<p class="flash bad">Sign-in to {server} failed: {escape(_mask(login.error))}</p>'
+    return f'<p class="flash">Signed in to {server}. The tokens are in the OS keychain.</p>'
+
+
+def _mcp_server(v: ServerView, seen: str) -> str:
+    tone, word = _MCP_STATUS.get(v.status, ("muted", v.status))
+    name = escape(v.name)
+    head = (
+        f'<div class="mcphead"><strong>{name}</strong> <span class="{tone}">● {word}</span>'
+        f' <span class="muted">{escape(v.transport)}: <code>{escape(_mask(v.where))}</code>'
+        "</span></div>"
+    )
+    actions = []
+    hidden = f'<input type="hidden" name="server" value="{name}">'
+    if v.status in ("up", "down", "new", "idle"):
+        label = "Reconnect" if v.status in ("up", "down") else "Connect"
+        actions.append(
+            f'<form method="post" action="/settings/mcp/reconnect" class="inline">{hidden}'
+            f'<button class="small">{label}</button></form>'
+        )
+    if v.oauth:
+        again = v.signed_in.startswith("signed in")
+        actions.append(
+            f'<span class="muted">{escape(v.signed_in)}</span>'
+            f'<form method="post" action="/settings/mcp/login" class="inline">{hidden}'
+            f'<button class="small">{"Sign in again" if again else "Sign in"}</button></form>'
+        )
+    lines = [head]
+    if actions:
+        lines.append(f'<div class="mcpacts">{" ".join(actions)}</div>')
+    if v.error:
+        lines.append(f'<p class="bad">{escape(_mask(v.error))}</p>')
+    if v.secrets:
+        found = ", ".join(
+            f"<code>{escape(n)}</code> "
+            + (
+                f'<span class="bad">missing: run <code>opentrader mcp secret {name} '
+                f"{escape(n)}</code></span>"
+                if where == "missing"
+                else f'<span class="muted">from {escape(where)}</span>'
+            )
+            for n, where in v.secrets
+        )
+        lines.append(f"<p>Secrets: {found}</p>")
+    if v.read_only:
+        lines.append(
+            '<p class="muted">read_only is on: the agent gets only the tools the server marks '
+            "read-only. It can't be turned off here."
+            + (
+                " Robinhood's order tools stay hidden: they would trade real money without "
+                "opentrader's risk checks or journal."
+                if v.robinhood
+                else ""
+            )
+            + "</p>"
+        )
+    if v.wildcard is not None:
+        lines.append(
+            f'<p class="muted">tiers = {{ "*" = "{v.wildcard.value}" }}: every tool without '
+            "its own tier runs at that tier.</p>"
+        )
+    if v.tools:
+        rows = [_mcp_tool_row(v, t, seen) for t in v.tools]
+        lines.append(_table(["Tool", "Tier", "Change"], rows))
+    elif v.status == "up":
+        lines.append('<p class="muted">The server lists no tools.</p>')
+    return f'<div class="card mcp">{"".join(lines)}</div>'
+
+
+def _mcp_tool_row(v: ServerView, t: Any, seen: str) -> list[str]:
+    name = escape(t.name)
+    if t.tier is None:
+        return [f"<code>{name}</code>", f'<span class="muted">{escape(t.hidden)}</span>', ""]
+    tone = "warn" if t.tier is Tier.TRADE else "good"
+    hint = " · the server says it only reads" if t.read_only_hint else ""
+    running = (
+        f'<br><span class="warn">running as {t.running.value} until reconnected</span>'
+        if t.running is not None
+        else ""
+    )
+    tier = (
+        f'<strong class="{tone}">{t.tier.value}</strong> '
+        f'<span class="muted">{escape(t.source)}{hint}</span>{running}'
+    )
+    options = "".join(
+        f'<option value="{x.value}"{" selected" * (x is t.tier)}>{x.value}</option>'
+        for x in (Tier.TRADE, Tier.NOTIFY, Tier.ANALYZE, Tier.READ)
+    )
+    confirm = (
+        '<label class="check"><input type="checkbox" name="confirm" value="1"> '
+        "Let it run without asking</label>"
+        if t.can_loosen
+        else '<span class="muted">can only be made stricter here</span>'
+    )
+    form = (
+        '<form method="post" action="/settings/mcp/tier" class="inline tierform">'
+        f'<input type="hidden" name="server" value="{escape(v.name)}">'
+        f'<input type="hidden" name="tool" value="{name}">'
+        f'<input type="hidden" name="seen" value="{escape(seen)}">'
+        f'<select name="tier" aria-label="Tier for {name}">{options}</select>'
+        f'{confirm}<button class="small">Save</button></form>'
+    )
+    return [f"<code>{name}</code>", tier, form]
 
 
 def _settings_tabs(here: str) -> str:

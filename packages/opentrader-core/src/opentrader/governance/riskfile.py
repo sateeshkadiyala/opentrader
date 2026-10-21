@@ -254,10 +254,10 @@ def _extent(lines: list[str], start: int, offset: int) -> tuple[int, str]:
     return start, ""
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_atomic(path: Path, text: str, prefix: str = ".risk-") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
-    fd, tmp = tempfile.mkstemp(prefix=".risk-", suffix=".toml", dir=path.parent)
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".toml", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as fh:
             fh.write(text)
