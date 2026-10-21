@@ -386,6 +386,26 @@ def test_run_says_when_the_model_passes_without_a_reason(monkeypatch, capsys, tm
     assert "no order, and the model gave no reason" in capsys.readouterr().out
 
 
+def test_kill_stops_run_through_its_cleanup(monkeypatch, tmp_path):
+    import os
+    import signal
+
+    from opentrader.triggers import runner
+
+    def killed(self):
+        os.kill(os.getpid(), signal.SIGTERM)  # `kill`, or the UI ending (watch_parent)
+        return []
+
+    monkeypatch.setattr(runner.Automation, "run_once", killed)
+    journal = str(tmp_path / "journal.db")
+    config = str(tmp_path / "none.toml")
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["run", "--once", "--config", config, "--journal", journal, "--paper-state", ""])
+    assert stop.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
 def test_get_risk_limits_gives_the_agent_dollar_limits():
     gate, _, _, _ = queued_gate()
     tool = next(t for t in trade_tools(gate, "paper:main") if t.__name__ == "get_risk_limits")
@@ -440,6 +460,31 @@ def test_a_run_that_fails_after_queuing_is_not_retried():
     [outcome] = auto.run_once()
     assert outcome.tickets and "after queuing a ticket" in outcome.error
     assert auto.run_once() == [] and len(attempts) == 1 and len(inbox.pending(NOW)) == 1
+    [handled] = journal.events(kind="signal_handled")
+    assert handled.payload["tickets"] == list(outcome.tickets)
+
+
+def test_a_run_killed_after_queuing_is_not_run_again_on_restart():
+    gate, journal, inbox, _ = queued_gate()
+    attempts = []
+
+    class Killed:
+        def run(self, session, prompt):
+            gate.propose(buy())  # the ticket is queued, then the process is stopped
+            raise SystemExit(143)
+
+    def make_agent(playbook, model, origin, budget):
+        attempts.append(origin)
+        return Agent(Killed(), Session(model="m"))
+
+    auto = Automation(journal, AutomationConfig(), make_agent, clock=Clock())
+    auto.signals.submit(manual_signal("s1", "AAPL", Side.BUY, NOW))
+    with pytest.raises(SystemExit):
+        auto.run_once()
+    restarted = Automation(journal, AutomationConfig(), make_agent, clock=Clock())
+    [outcome] = restarted.run_once()
+    assert outcome.tickets and "interrupted after queuing a ticket" in outcome.error
+    assert restarted.run_once() == [] and len(attempts) == 1 and len(inbox.pending(NOW)) == 1
     [handled] = journal.events(kind="signal_handled")
     assert handled.payload["tickets"] == list(outcome.tickets)
 

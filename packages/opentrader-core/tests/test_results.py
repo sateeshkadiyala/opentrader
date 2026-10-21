@@ -142,3 +142,26 @@ def test_report_command(capsys, tmp_path):
     assert cli.main(["report", "--journal", str(tmp_path / "none.db")]) == 0
     assert "no journal yet" in capsys.readouterr().out
     assert cli.main(["report", "--journal", str(path), "--days", "-1"]) == 2
+
+
+def test_report_dates_are_new_york_days_wherever_the_machine_is(capsys, tmp_path, monkeypatch):
+    import time
+
+    from opentrader.governance.calendar import MARKET_TZ
+
+    path = tmp_path / "journal.db"
+    gate, data, _, journal = desk(path)
+    play_a_week(gate, data)
+    monkeypatch.setenv("TZ", "Asia/Tokyo")  # noon in New York is the next day here
+    time.tzset()
+    try:
+        assert cli.main(["report", "--journal", str(path), "--days", "0"]) == 0
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    out = capsys.readouterr().out
+    results = trade_results(journal)
+    for t in results.trades:
+        assert f"  {t.closed_at.astimezone(MARKET_TZ).date()}  {t.symbol}" in out
+    for lot in results.open_lots:
+        assert f"since {lot.opened_at.astimezone(MARKET_TZ).date()}" in out

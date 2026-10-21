@@ -1605,8 +1605,9 @@ def show_report(
         for t in results.trades[-limit:]:
             qty = f"{t.quantity.normalize():f}"
             r = f"  {t.r_multiple:+.2f}R" if t.r_multiple is not None else ""
+            closed = t.closed_at.astimezone(MARKET_TZ).date()  # the market's day, not the machine's
             print(
-                f"  {t.closed_at.astimezone().date()}  {t.symbol:<6} {qty} @ {t.entry_price}"
+                f"  {closed}  {t.symbol:<6} {qty} @ {t.entry_price}"
                 f" -> {t.exit_price}  {_signed(t.pnl)}{r}  {t.exit}"
                 + (f"  {t.playbook}" if t.playbook else "")
             )
@@ -1614,9 +1615,8 @@ def show_report(
         print("still open")
         for lot in results.open_lots:
             qty = f"{lot.quantity.normalize():f}"
-            print(
-                f"  {lot.symbol:<6} {qty} @ {lot.price} since {lot.opened_at.astimezone().date()}"
-            )
+            opened = lot.opened_at.astimezone(MARKET_TZ).date()
+            print(f"  {lot.symbol:<6} {qty} @ {lot.price} since {opened}")
     if results.unmatched_sells:
         print(
             f"  ({results.unmatched_sells} sells had no buy in the journal to match, such as "
@@ -2171,7 +2171,32 @@ def run_lock(journal_path: str) -> Any:
     return f
 
 
+def exit_on_sigterm() -> Callable[[], None]:
+    """Make SIGTERM (`kill`, or the UI ending: see watch_parent) raise SystemExit, so the
+    loop's `finally` cleanup runs instead of the process just vanishing. Returns a function
+    that puts the previous handler back. Only the main thread can set one; elsewhere it's a
+    no-op."""
+    import signal
+
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+
+    def terminated(signum: int, frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminated)
+    return lambda: signal.signal(signal.SIGTERM, previous)
+
+
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
+    restore = exit_on_sigterm()
+    try:
+        return _run_automation(args, journal_path)
+    finally:
+        restore()
+
+
+def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     from .surfaces.runner import watch_parent
 
     watch_parent()  # started by `opentrader ui`: stop when it does, even if it was killed
