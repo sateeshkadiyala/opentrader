@@ -1,10 +1,11 @@
-"""Interactive Brokers for opentrader: a paper account through TWS or IB Gateway.
+"""Interactive Brokers for opentrader: a paper or live account through TWS or IB Gateway.
 
 The connector speaks the TWS API through ib_async to a TWS or IB Gateway the user runs and
 logs in to themselves, so opentrader never sees an IBKR password. It serves the broker port
 only (quotes and bars come from the data feed, Yahoo Finance by default), for US stocks and
-options. Paper only: it refuses to open unless every account the login manages is a paper
-account (ids starting DU or DF).
+options. `ibkr:paper` refuses to open unless every account the login manages is a paper
+account (ids starting DU or DF); `ibkr:live` refuses unless none is, and its orders stay
+blocked until live trading is turned on for it (`opentrader live enable ibkr:live`).
 
 ib_async runs on asyncio. Every call goes to one private event loop thread, where the IB
 connection lives, so the terminal chat, the web UI and the signal loop can all use it.
@@ -46,6 +47,7 @@ from opentrader.core import (
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4002  # IB Gateway's paper port; TWS paper is 7497
+DEFAULT_PORTS = {"paper": DEFAULT_PORT, "live": 4001}  # TWS live is 7496
 DEFAULT_CLIENT_ID = 17
 CALL_TIMEOUT = 20.0
 CONNECT_TIMEOUT = 8.0
@@ -187,6 +189,7 @@ class IbkrAdapter:
         client_id: int = DEFAULT_CLIENT_ID,
         account: str | None = None,
         account_label: str = "paper",
+        mode: Literal["paper", "live"] = "paper",
         ib_factory: Callable[[], Any] = _default_ib,
         timeout: float = CALL_TIMEOUT,
         submit_wait: float = SUBMIT_WAIT,
@@ -195,16 +198,23 @@ class IbkrAdapter:
         self._host, self._port, self._client_id = host, port, client_id
         self._timeout, self._submit_wait = timeout, submit_wait
         self.account_ref = f"ibkr:{account_label}"
+        self.mode = mode
         self._ib = self._loop.run(ib_factory)
         self._lock = threading.Lock()
         self._connect()
         accounts = list(self._call(lambda: self._ib.managedAccounts()))
         live = [a for a in accounts if not a.startswith(PAPER_PREFIXES)]
-        if not accounts or live:
+        if mode == "paper" and (not accounts or live):
             self.close()
             raise IbkrError(
-                "this IBKR login manages live accounts; the IBKR connector works with paper "
-                "accounts only (log TWS or IB Gateway in to paper trading)"
+                "this IBKR login manages live accounts; use ibkr:live for those, or log TWS "
+                "or IB Gateway in to paper trading"
+            )
+        if mode == "live" and (not live or len(live) != len(accounts)):
+            self.close()
+            raise IbkrError(
+                "this IBKR login manages paper accounts; use ibkr:paper for those, or log TWS "
+                "or IB Gateway in with your live username"
             )
         if account and account not in accounts:
             self.close()
@@ -234,8 +244,8 @@ class IbkrAdapter:
             return
         raise IbkrError(
             f"could not reach TWS or IB Gateway at {self._host}:{self._port} "
-            f"({last or 'timed out'}); is it running, logged in to paper trading, with "
-            "the API enabled?"
+            f"({last or 'timed out'}); is it running, logged in to {self.mode} trading, "
+            "with the API enabled?"
         ) from None
 
     def _call(self, fn: Callable[[], Any], timeout: float | None = None) -> Any:
@@ -271,6 +281,7 @@ class IbkrAdapter:
             found.get("TotalCashValue", Decimal(0)),
             found.get("NetLiquidation", Decimal(0)),
             max(found.get("BuyingPower", Decimal(0)), Decimal(0)),
+            account_number=self.account_id,
         )
 
     def positions(self) -> list[Position]:
@@ -492,7 +503,7 @@ class IbkrConnector:
         title="Interactive Brokers",
         ports=frozenset({Port.BROKER}),
         asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
-        modes=frozenset({"paper"}),
+        modes=frozenset({"paper", "live"}),
         auth_fields=(
             AuthField(
                 "host", "TWS or IB Gateway host", required=False, help=f"default {DEFAULT_HOST}"
@@ -501,7 +512,8 @@ class IbkrConnector:
                 "port",
                 "API port",
                 required=False,
-                help=f"default {DEFAULT_PORT} (IB Gateway paper); TWS paper uses 7497",
+                help="default 4002 for paper, 4001 for live (IB Gateway); TWS uses 7497 "
+                "for paper, 7496 for live",
             ),
             AuthField(
                 "client_id",
@@ -513,11 +525,11 @@ class IbkrConnector:
                 "account_id",
                 "Account id",
                 required=False,
-                help="a paper account id such as DU1234567; default: the first one",
+                help="such as DU1234567 (paper) or U1234567 (live); default: the first one",
             ),
         ),
-        description="US stocks and options on an IBKR paper account, through TWS or IB "
-        "Gateway running on this machine.",
+        description="US stocks and options on an IBKR paper or live account, through TWS or "
+        "IB Gateway running on this machine.",
         docs_url="https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-doc/",
     )
 
@@ -528,17 +540,17 @@ class IbkrConnector:
         self._open_lock = threading.Lock()
 
     def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> IbkrAdapter:
-        if mode != "paper":
-            raise ValueError("the IBKR connector supports paper accounts only for now")
+        if mode not in DEFAULT_PORTS:
+            raise ValueError(f"unknown IBKR mode {mode!r}; use ibkr:paper or ibkr:live")
         try:
-            port = int(credentials.get("port") or DEFAULT_PORT)
+            port = int(credentials.get("port") or DEFAULT_PORTS[mode])
             client_id = int(credentials.get("client_id") or DEFAULT_CLIENT_ID)
         except ValueError:
             raise ValueError("the IBKR port and client id must be whole numbers") from None
         host = credentials.get("host") or DEFAULT_HOST
         account_id = credentials.get("account_id") or None
         label = context.get("account") or "default"
-        key = (host, port, client_id, account_id, label)
+        key = (mode, host, port, client_id, account_id, label)
         with self._open_lock:
             adapter = self._open.get(key)
             if adapter is None:
@@ -548,6 +560,7 @@ class IbkrConnector:
                     client_id=client_id,
                     account=account_id,
                     account_label=label,
+                    mode=mode,
                     ib_factory=self._ib_factory,
                 )
                 self._open[key] = adapter
@@ -560,7 +573,8 @@ class IbkrConnector:
             adapter = self.open(credentials, mode, **context)
         except Exception as exc:
             return ValidationResult(ok=False, error=f"{type(exc).__name__}: {exc}")
-        return ValidationResult(ok=True, identity=f"IBKR paper account {adapter.account_id}")
+        identity = f"IBKR {adapter.mode} account {adapter.account_id}"
+        return ValidationResult(ok=True, identity=identity)
 
 
 __all__ = ["IbkrAdapter", "IbkrConnector", "IbkrError", "contract_for", "instrument_of"]

@@ -72,7 +72,7 @@ class FakeIB:
             raise ConnectionRefusedError(f"Connect call failed ('{host}', {port})")
         if clientId in self.taken:  # TWS hangs up and ib_async times out
             raise TimeoutError()
-        self.connected, self.client_id = True, clientId
+        self.connected, self.client_id, self.port = True, clientId, port
         self.connects += 1
         return self
 

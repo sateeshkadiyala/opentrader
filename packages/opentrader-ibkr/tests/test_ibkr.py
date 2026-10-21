@@ -49,7 +49,7 @@ class TestIbkrBrokerContract(BrokerContract):
 
 
 def test_refuses_live_accounts_and_unknown_account_ids():
-    with pytest.raises(IbkrError, match="paper accounts only"):
+    with pytest.raises(IbkrError, match="use ibkr:live for those"):
         adapter(FakeIB(accounts=("DU1", "U7654321")))
     with pytest.raises(IbkrError, match="isn't one this login manages"):
         adapter(account="DU9")
@@ -204,8 +204,8 @@ def test_connector_registers_and_opens_without_keys(memory_keychain):
     assert all(not f.required for f in connector.descriptor.auth_fields)
     adapter_ = connector.open({"port": "7497", "client_id": "3"}, "paper", account="paper")
     assert adapter_.account_ref == "ibkr:paper" and fake.client_id == 3
-    with pytest.raises(ValueError, match="paper"):
-        connector.open({}, "live")
+    with pytest.raises(ValueError, match="unknown IBKR mode"):
+        connector.open({}, "margin")
     with pytest.raises(ValueError, match="whole numbers"):
         connector.open({"port": "abc"}, "paper")
     ok = IbkrConnector(ib_factory=lambda: FakeIB()).validate({}, "paper")
@@ -291,3 +291,48 @@ def test_chat_trades_on_ibkr_paper_end_to_end(monkeypatch, capsys, tmp_path):
     assert fake.positions["AAPL"][0] == D(3)
     (order,) = Journal(journal).events(kind="order")
     assert order.account_ref == "ibkr:paper" and order.payload["order"]["status"] == "filled"
+
+
+# --- live accounts ---------------------------------------------------------------------
+
+
+def test_live_opens_only_a_live_login_on_the_live_port():
+    fake = FakeIB(accounts=("U7654321",))
+    a = IbkrConnector(ib_factory=lambda: fake).open({}, "live", account="live")
+    assert (a.mode, a.account_ref, fake.port) == ("live", "ibkr:live", 4001)
+    assert a.account().account_number == "U7654321"
+    for accounts in (("DU1",), ("DU1", "U7654321")):
+        with pytest.raises(IbkrError, match="use ibkr:paper for those"):
+            adapter(FakeIB(accounts=accounts), mode="live")
+    paper, fake = adapter()
+    assert paper.mode == "paper" and paper.account().account_number == "DU1234567"
+    ok = IbkrConnector(ib_factory=lambda: FakeIB(accounts=("U1",))).validate({}, "live")
+    assert ok.ok and ok.identity == "IBKR live account U1"
+
+
+def test_live_orders_wait_for_live_enable():
+    from datetime import UTC, datetime
+
+    from opentrader.core import Quote
+    from opentrader.governance import LiveAccounts, OrderGate
+    from opentrader.journal import Journal
+
+    now = datetime.now(UTC)
+
+    class Prices:
+        def quote(self, instrument):
+            return Quote(instrument, D(100), D(100), D(100), now)
+
+        def bars(self, *args):
+            return []
+
+    fake = FakeIB(accounts=("U7654321",), AAPL=100)
+    a, _ = adapter(fake, mode="live", account_label="live")
+    journal = Journal(clock=lambda: now)
+    gate = OrderGate(a, Prices(), journal, approver=lambda t: True, clock=lambda: now)
+    intent = OrderIntent("ibkr:live", Instrument("AAPL"), Side.BUY, D(2), rationale="t")
+    blocked = gate.propose(intent)
+    assert blocked.outcome == "blocked" and "live enable ibkr:live" in blocked.message
+    LiveAccounts(journal).enable("ibkr:live", "U7654321")
+    assert gate.propose(intent).outcome == "submitted"
+    assert fake.positions["AAPL"][0] == D(2)
