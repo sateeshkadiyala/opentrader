@@ -114,7 +114,8 @@ the broker's real-money account. Until `live enable`, every order there is block
   stay blocked. The model has no tool for any of this.
 
 `allow_live = false` in `risk.toml` or a playbook turns live trading off everywhere, even for
-accounts you turned it on for. Interactive Brokers is still paper only.
+accounts you turned it on for. Interactive Brokers (`ibkr:live`) and Charles Schwab
+(`schwab:live`) work the same way; see their sections below.
 
 ## Charles Schwab
 
@@ -142,7 +143,7 @@ Stocks only for now: market, limit, stop and stop-limit orders, and brackets as 
 one-triggers-OCO orders. Quotes and bars come from Schwab. Orders you place in Schwab's own
 app show up too; options and other kinds opentrader can't read yet are skipped.
 
-## Interactive Brokers paper trading
+## Interactive Brokers
 
 opentrader talks to TWS or IB Gateway running on your machine, through the TWS API, so you
 log in there yourself and opentrader never sees your IBKR password.
@@ -158,8 +159,12 @@ uv run opentrader chat --broker ibkr:paper   # IB Gateway paper on port 4002
 uv run opentrader connect ibkr:paper         # optional: save a port, host, client id or account
 ```
 
-- **Paper only.** The connector refuses to start if the login manages any live account
-  (paper account ids start with DU).
+- **Paper and live kept apart.** `ibkr:paper` refuses to start if the login manages any live
+  account (paper account ids start with DU), and `ibkr:live` refuses a paper login.
+- **Live.** Log IB Gateway in with your live username (API port 4001, or 7496 for TWS), then
+  `opentrader live enable ibkr:live` and `chat --broker ibkr:live`. Its orders are blocked
+  until then, and every live-trading rule above applies. Save a different port with
+  `opentrader connect ibkr:live`; it's kept apart from the paper settings.
 - **Stocks and options.** Brackets go to IBKR as attached orders, which IBKR holds until the
   buy fills, and when one leg fills it cancels the other. Options go out as day limit orders.
   Crypto isn't supported on IBKR yet.

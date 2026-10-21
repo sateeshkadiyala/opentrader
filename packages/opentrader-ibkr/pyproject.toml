@@ -1,7 +1,7 @@
 [project]
 name = "opentrader-ibkr"
 version = "0.0.1"
-description = "Interactive Brokers paper trading for opentrader, through TWS or IB Gateway."
+description = "Interactive Brokers paper and live trading for opentrader, through TWS or IB Gateway."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
