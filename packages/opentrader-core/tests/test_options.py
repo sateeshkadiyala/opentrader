@@ -15,6 +15,7 @@ from opentrader.core import (
     OptionQuote,
     OptionRight,
     OptionsDataPort,
+    Order,
     OrderIntent,
     OrderStatus,
     OrderType,
@@ -371,3 +372,55 @@ def test_the_web_desk_values_contracts():
     html = _positions(Snapshot(None, [held], {CALL: quote}))
     assert "AAPL Nov 20 &#x27;26 190 call" in html and 'href="/symbol?s=AAPL"' in html
     assert "$600.00" in html and "+$200.00" in html  # 2 x 100 x 3.00, and the gain on $400
+
+
+def resting(i, order_id="o1"):
+    return Order(order_id, i, OrderStatus.OPEN)
+
+
+def test_a_cash_secured_put_is_secured_by_cash_less_puts_already_written():
+    put = order(Side.SELL, 1, symbol=PUT)  # $18,000 to set aside
+    margin = context(put, equity="10000", bp="40000")  # cash $10,000, margin buying power $40,000
+    assert "$10,000.00 of cash is free" in failures(margin)["option"]
+    written = context(put, equity="30000", positions=[position(PUT, -1)])
+    assert "after $18,000.00 for puts" in failures(written)["option"]
+    waiting = context(put, equity="30000", open_orders=[resting(order(Side.SELL, 1, symbol=PUT))])
+    assert "after $18,000.00 for puts" in failures(waiting)["option"]
+    assert failures(context(put, equity="36000", positions=[position(PUT, -1)])) == {}
+
+
+def test_shares_on_an_open_sell_cannot_also_cover_a_call():
+    shares = [position("AAPL", 100, "180")]
+    stop = OrderIntent(
+        "paper:main", Instrument("AAPL"), Side.SELL, D(100), OrderType.STOP, stop_price=D(170)
+    )
+    detail = failures(context(order(Side.SELL, 1), positions=shares, open_orders=[resting(stop)]))
+    assert "0 are free" in detail["option"]
+
+
+def test_selling_the_shares_under_a_written_call_is_refused():
+    covered = [position("AAPL", 150, "180"), position(CALL, -1)]
+
+    def sell(qty, open_orders=()):
+        i = OrderIntent(
+            "paper:main", Instrument("AAPL"), Side.SELL, D(qty), OrderType.LIMIT, limit_price=D(185)
+        )
+        return context(
+            i, positions=covered, bid="184.9", ask="185.1", open_orders=list(open_orders)
+        )
+
+    assert failures(sell(50)) == {}
+    assert "buy the calls back first" in failures(sell(51))["option"]
+    # an open call write counts as one written
+    assert "option" in failures(
+        sell(50, [resting(order(Side.SELL, 1, symbol="AAPL261120C00200000"))])
+    )
+
+
+def test_a_second_close_cannot_open_the_other_way():
+    held = [position(CALL, 1)]
+    first = resting(order(Side.SELL, 1, limit="2.50"))
+    detail = failures(
+        context(order(Side.SELL, 1, limit="2.45"), positions=held, open_orders=[first])
+    )
+    assert "at most 0, as 1 are on open orders" in detail["option"]

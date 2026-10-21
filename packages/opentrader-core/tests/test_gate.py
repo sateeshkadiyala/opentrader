@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -324,3 +325,36 @@ def test_a_bracket_risking_too_much_is_blocked():
     _, tool_msg = run_agent(gate, args)
     assert "risk_at_stop" in tool_msg["result"]["failed_checks"]
     assert broker.orders() == []
+
+
+def test_the_daily_loss_baseline_is_the_brokers_last_close():
+    gate, broker, journal, approver = setup()
+    opened = broker.account
+
+    def account():  # down 4% since yesterday's close before this process saw any equity
+        return dataclasses.replace(opened(), last_close_equity=D("104200"))
+
+    broker.account = account
+    res = gate.propose(buy())
+    assert res.outcome == "blocked" and "daily_loss: down 4.0%" in res.message
+
+
+def test_an_order_that_replaces_exits_is_checked_without_them_and_sent_once_they_are_gone():
+    roomy = RiskLimits(max_order_notional=D(50000), max_position_pct=D(50))
+    gate, broker, journal, approver = setup(limits=roomy)
+    assert gate.propose(buy(qty="300")).outcome == "submitted"  # $30,000 of AAPL
+    stop = OrderIntent(
+        "paper:main", Instrument("AAPL"), Side.SELL, D(300), OrderType.STOP, stop_price=D(90)
+    )
+    gate.set_limits(RiskLimits())  # $10,000 an order: a stop or a close only reduces, so passes
+    stop_id = gate.propose(stop).order.order_id
+    close = OrderIntent("paper:main", Instrument("AAPL"), Side.SELL, D(300), rationale="test")
+    # with the stop still there a second sell of the same shares could go short: capped
+    assert "order_notional" in gate.propose(close).message
+    # replacing it, the approver must cancel it first
+    res = gate.propose(close, replacing=[stop_id])
+    assert res.outcome == "declined" and "still open" in res.message
+    assert broker.positions()[0].quantity == D(300)
+    gate.approver = lambda ticket: gate.cancel(stop_id).status is OrderStatus.CANCELED
+    res = gate.propose(close, replacing=[stop_id])
+    assert res.outcome == "submitted" and broker.positions() == []

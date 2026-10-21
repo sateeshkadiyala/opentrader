@@ -78,7 +78,7 @@ class LiveAccounts:
     ) -> LiveAccount:
         if not is_live_ref(account_ref):
             raise ValueError(f"{account_ref} is not a live account ref (such as alpaca:live)")
-        if not 0 < max_order_notional <= HARD_MAX_ORDER:
+        if not max_order_notional.is_finite() or not 0 < max_order_notional <= HARD_MAX_ORDER:
             raise ValueError(f"the per-order cap must be above $0 and at most ${HARD_MAX_ORDER:,}")
         if not 0 < max_orders_per_day <= HARD_MAX_ORDERS_PER_DAY:
             raise ValueError(f"the daily order cap must be 1 to {HARD_MAX_ORDERS_PER_DAY}")

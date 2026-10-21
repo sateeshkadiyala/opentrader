@@ -64,7 +64,7 @@ from .connectors.mcp import (
     shared_bridge,
 )
 from .connectors.tools import broker_tools, market_data_tools
-from .core.models import Instrument, OrderIntent, Side
+from .core.models import Instrument, OrderIntent, OrderStatus, Side
 from .core.options import OptionsDataPort, describe_contract, resolve_instrument
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
@@ -1300,6 +1300,8 @@ def _enable_live(accounts: LiveAccounts, args: argparse.Namespace) -> int:
     try:
         max_order = Decimal(str(args.max_order))
         per_day = int(args.max_orders_per_day)
+        if not max_order.is_finite():  # nan or inf, which compare as an error, not a number
+            raise ValueError(args.max_order)
     except (InvalidOperation, ValueError):
         print("error: --max-order and --max-orders-per-day must be numbers", file=sys.stderr)
         return 2
@@ -1969,12 +1971,13 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     lost: list[str] = []
+    refused: list[str] = []  # not `lost`: a ticket refused here is released for the next try
     if args.yes:
 
         def approve(ticket: Ticket) -> bool:
             print("\n" + format_ticket(ticket))
             if ticket.mode == "live":
-                lost.append("a live order is never approved by --yes; run it without --yes")
+                refused.append("a live order is never approved by --yes; run it without --yes")
                 return False
             return True
     else:
@@ -1988,8 +1991,8 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
         status = result.order.status.value if result.order else "sent"
         print(f"placed: order {result.order.order_id if result.order else ''} is {status}")
         return 0
-    if lost:
-        print(f"not placed: {lost[0]}")
+    if lost or refused:
+        print(f"not placed: {(lost or refused)[0]}")
         return 1
     if result.outcome == "blocked":
         print(f"still in the inbox: {result.message}")
@@ -2778,12 +2781,27 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             # the position's own exits (its stop and target) would sell the same shares again;
             # orders to buy more are a separate decision and stay
             exit_side = Side.SELL if position.quantity > 0 else Side.BUY
-            cancelled = []
-            for order in gate.broker.orders():
-                still_open = order.status.value in ("pending", "open", "partially_filled")
-                mine = order.intent.instrument.symbol == symbol and order.intent.side == exit_side
-                if still_open and mine:
-                    cancelled.append(gate.cancel(order.order_id).order_id)
+            exits = [
+                order.order_id
+                for order in gate.broker.orders()
+                if order.status.value in ("pending", "open", "partially_filled")
+                and order.intent.instrument.symbol == symbol
+                and order.intent.side == exit_side
+            ]
+            cancelled: list[str] = []
+            refused: list[str] = []
+
+            def approve(ticket: Ticket) -> bool:
+                # only once the close passed every check, so a blocked close keeps its stop
+                for order_id in exits:
+                    old = gate.cancel(order_id)
+                    if old.status is not OrderStatus.CANCELED:
+                        refused.append(f"its exit order {order_id} is {old.status.value} now")
+                        return False
+                    cancelled.append(old.order_id)
+                return True
+
+            gate.approver = approve
             intent = OrderIntent(
                 position.account_ref,
                 position.instrument,
@@ -2792,9 +2810,10 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
                 rationale="closed from the web UI",
                 source="user",
             )
-            result = gate.propose(intent)
+            result = gate.propose(intent, replacing=exits)
         except Exception as exc:
-            return f"Not closed: {type(exc).__name__}: {exc}"
+            bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
+            return f"Not closed: {type(exc).__name__}: {exc}.{bare}"
         note = (
             f" Cancelled its {len(cancelled)} exit order{'s' * (len(cancelled) != 1)} first."
             if cancelled
@@ -2804,7 +2823,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             order = result.order
             return f"Closing {symbol}: order {order.order_id} is {order.status.value}.{note}"
         bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
-        return f"Not closed: {result.message}.{bare}"
+        return f"Not closed: {refused[0] if refused else result.message}.{bare}"
 
     def symbol_data(symbol: str, span: str = "6M") -> SymbolData:
         data, _ = charts.get()

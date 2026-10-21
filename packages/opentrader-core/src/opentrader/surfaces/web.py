@@ -763,7 +763,7 @@ class WebApp:
             except ValueError as exc:
                 preview = Preview(error=str(exc))
             else:
-                preview = self.trading.preview(intent, risk)
+                preview = self.trading.preview(intent, risk, [o.order_id for o in cancels])
         draft = Draft(page, kind, preview, typed, title, datetime.now(UTC), cancels, replaced)
         token = _remember(self._drafts, draft)
         return _back(f"/symbol?s={page}&review={token}", "")

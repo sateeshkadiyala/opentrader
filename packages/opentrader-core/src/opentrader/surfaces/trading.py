@@ -94,10 +94,16 @@ class UiTrader:
             return False
 
     # -- an order: preview, then place -------------------------------------------------
-    def preview(self, intent: OrderIntent, risk_dollars: Decimal | None = None) -> Preview:
+    def preview(
+        self,
+        intent: OrderIntent,
+        risk_dollars: Decimal | None = None,
+        replacing: Sequence[str] = (),
+    ) -> Preview:
         """Every risk check on `intent`, nothing sent. With `risk_dollars`, a buy is sized to
         lose about that much at its stop-loss, capped at the most the sizing checks allow
-        (`OrderGate.size_buy`, what `get_risk_limits` tells the agent)."""
+        (`OrderGate.size_buy`, what `get_risk_limits` tells the agent). `replacing`: the exit
+        orders Approve will cancel first, checked as gone."""
         try:
             gate = self._gate()
             account = gate.broker.account()
@@ -112,7 +118,7 @@ class UiTrader:
                 return Preview(error=sized)
             intent, note = sized
         try:
-            ticket = gate.check(intent)
+            ticket = gate.check(intent, replacing=replacing)
         except Exception as exc:
             return Preview(intent, error=f"Couldn't check it: {_why(exc)}")
         return Preview(intent, ticket, account.equity, note)
@@ -202,7 +208,7 @@ class UiTrader:
         gate.approved_by = "web:local"
         symbol = describe_contract(intent.instrument)
         try:
-            result = gate.propose(intent)
+            result = gate.propose(intent, replacing=cancel_first)
         except Exception as exc:
             return f"Not placed, the broker said {_why(exc)}.{_unprotected(symbol, cancelled)}"
         if result.outcome == "submitted" and result.order is not None:

@@ -104,7 +104,11 @@ class OrderGate:
         self.risk = RiskEngine(limits, self._extra_rules)
 
     # -- proposals -------------------------------------------------------------------
-    def propose(self, intent: OrderIntent) -> ProposalResult:
+    def propose(self, intent: OrderIntent, *, replacing: Sequence[str] = ()) -> ProposalResult:
+        """Check `intent`, get it approved and send it. `replacing`: open orders it takes the
+        place of (a changed stop, a closed position's exits). The checks see them as gone, so
+        the approver cancels them before it says yes; the order is sent only if none of them
+        is still open by then."""
         self.sync()
         ticket_id = f"t-{uuid.uuid4().hex[:10]}"
         account = intent.account_ref
@@ -115,7 +119,7 @@ class OrderGate:
             ticket_id=ticket_id,
         )
 
-        ctx = self._context(intent)
+        ctx = self._context(intent, replacing)
         report = self._engine(ctx).check(ctx)
         self.journal.record(
             "risk_check",
@@ -194,6 +198,20 @@ class OrderGate:
             )
         else:
             approved_by, note = self.approved_by, ""
+        still = self._still_open(replacing)
+        if still:
+            self.journal.record(
+                "decline",
+                {"by": "system", "reason": f"orders it replaces are still open: {still}"},
+                account_ref=account,
+                ticket_id=ticket_id,
+            )
+            return ProposalResult(
+                ticket_id,
+                "declined",
+                report,
+                message=f"the orders it replaces are still open ({', '.join(still)})",
+            )
 
         approval = Approval(approved_by, self._clock(), report.passed_names, note)
         self.journal.record(
@@ -246,11 +264,11 @@ class OrderGate:
                 changed.append(order)
         return changed
 
-    def check(self, intent: OrderIntent) -> Ticket:
+    def check(self, intent: OrderIntent, *, replacing: Sequence[str] = ()) -> Ticket:
         """The ticket `propose` would show for `intent` right now, with every risk check, but
         nothing journaled, approved or sent: for a screen that shows the user the ticket
         before they approve it. `propose` runs every check again when they do."""
-        ctx = self._context(intent)
+        ctx = self._context(intent, replacing)
         report = self._engine(ctx).check(ctx)
         return Ticket(
             "preview",
@@ -284,7 +302,13 @@ class OrderGate:
             return self.risk
         return RiskEngine(ctx.live.limits(self.risk.limits), self._extra_rules)
 
-    def _context(self, intent: OrderIntent) -> RiskContext:
+    def _still_open(self, order_ids: Sequence[str]) -> list[str]:
+        if not order_ids:
+            return []
+        open_now = {o.order_id for o in self.broker.orders() if o.status not in TERMINAL}
+        return [i for i in order_ids if i in open_now]
+
+    def _context(self, intent: OrderIntent, replacing: Sequence[str] = ()) -> RiskContext:
         now = self._clock()
         try:
             quote = self.data.quote(intent.instrument)
@@ -299,14 +323,19 @@ class OrderGate:
             mode=mode,
             account=account,
             positions=self.broker.positions(),
-            open_orders=[o for o in self.broker.orders() if o.status not in TERMINAL],
+            open_orders=[
+                o
+                for o in self.broker.orders()
+                if o.status not in TERMINAL and o.order_id not in replacing
+            ],
             quote=quote,
             orders_today=self.journal.count(
                 "approval", account_ref=intent.account_ref, since=day_start
             ),
-            start_of_day_equity=self._start_of_day_equity(
-                account.account_ref, account.equity, day_start
-            ),
+            # the broker's equity at the last close where it gives one: the first equity this
+            # process saw today may already be down on the day
+            start_of_day_equity=account.last_close_equity
+            or self._start_of_day_equity(account.account_ref, account.equity, day_start),
             now=now,
             halted=bool(self.halt_path and self.halt_path.exists()),
             live=live,

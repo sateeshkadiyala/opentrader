@@ -726,6 +726,26 @@ def test_close_and_cancel_on_the_paper_broker(monkeypatch, tmp_path):
     assert web.cancel("nope").startswith("Not cancelled")
 
 
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_a_blocked_close_keeps_the_positions_stop(monkeypatch, tmp_path):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4, "rationale": "t", "stop_loss": 9}
+    turns = [AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)), AssistantTurn("")]
+    web, journal = ui(monkeypatch, tmp_path, turns, str(tmp_path / "paper.json"))
+    web.chat.send("buy 4 abc with a stop at 9")
+    assert wait_for(lambda: asks(web))
+    web.chat.answer(asks(web)[0].ask_id, True)
+    web.chat.join(5)
+    cli.halt_path().parent.mkdir(parents=True, exist_ok=True)
+    cli.halt_path().touch()
+    message = web.close("ABC")
+    assert "kill_switch" in message and "no stop" not in message
+    latest = {e.order_id: e.payload["order"] for e in journal.events(kind="order")}
+    [stop] = [o for o in latest.values() if o["intent"]["order_type"] == "stop"]
+    assert stop["status"] == "open"
+
+
 # -- the signal loop ----------------------------------------------------------------------
 
 
@@ -2030,6 +2050,27 @@ def test_add_and_change_a_stop_on_the_paper_broker(monkeypatch, tmp_path):
     assert sorted(v for v in status.values() if v[0] == "open") == [("open", D("9.75"))]
     approvals = [e.payload["approval"]["approved_by"] for e in journal.events(kind="approval")]
     assert approvals == ["web:local"] * 3
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_stops_and_closes_of_a_position_over_the_per_order_cap(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    for _ in range(2):  # 1,904 shares at 10.50, about $20,000, over the $10,000 an order
+        post(web, "/trade/confirm", f"review={review_token(ticket(web, quantity='952'))}")
+    form = "kind=exit&page=ABC&what=stop&order=&price=9"
+    text = flash(
+        post(web, "/trade/confirm", f"review={review_token(post(web, '/trade/preview', form))}")
+    )
+    assert "Order to sell 1904 ABC (stop 9) is open." in text, text
+    _, orders = paper_orders(tmp_path)
+    [old] = [o for o in orders if o.status.value == "open"]
+    form = f"kind=exit&page=ABC&what=stop&order={old.order_id}&price=9.75"
+    text = flash(
+        post(web, "/trade/confirm", f"review={review_token(post(web, '/trade/preview', form))}")
+    )
+    assert "(stop 9.75) is open. It replaces" in text, text
+    message = web.close("ABC")
+    assert message.startswith("Closing ABC: order") and "Cancelled its 1 exit order" in message
 
 
 @pytest.mark.usefixtures("old_quotes_ok")

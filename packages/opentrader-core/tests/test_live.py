@@ -182,6 +182,8 @@ def test_inbox_approve_yes_never_places_a_live_ticket(monkeypatch, capsys):
     args = SimpleNamespace(ticket=ticket_id, yes=True)
     assert cli.approve_inbox(args, "x") == 1
     assert "never approved by --yes" in capsys.readouterr().out
+    # and the ticket is free for the run without --yes right away, not claimed for 15 minutes
+    assert inbox.claim(ticket_id, "user:local") is not None
 
 
 # --- the command -------------------------------------------------------------------------
@@ -205,6 +207,16 @@ def test_live_enable_list_and_disable(tmp_path, monkeypatch, capsys):
     assert cli.main(["live", "--journal", path, "disable", REF]) == 0
     assert "off for alpaca:live" in capsys.readouterr().out
     assert LiveAccounts(Journal(path)).all() == []
+
+
+@pytest.mark.parametrize("cap", ["nan", "inf", "Infinity", "snan"])
+def test_live_enable_refuses_a_cap_that_is_not_a_number(tmp_path, monkeypatch, capsys, cap):
+    monkeypatch.setattr(cli, "_open", lambda connectors, ref, explicit, **kw: LiveBroker())
+    path = str(tmp_path / "journal.db")
+    assert cli.main(["live", "--journal", path, "enable", REF, "--max-order", cap]) == 2
+    assert "must be numbers" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="per-order cap"):
+        LiveAccounts(Journal(path)).enable(REF, "N1", D(cap))
 
 
 def test_live_enable_refuses_a_paper_account(tmp_path, monkeypatch, capsys):
