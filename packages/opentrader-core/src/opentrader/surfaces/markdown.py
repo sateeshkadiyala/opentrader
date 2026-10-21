@@ -22,23 +22,35 @@ _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 
 def inline(text: str) -> str:
     """One line of text to HTML: escaped, then code spans, links, bold and italics."""
-    codes: list[str] = []
+    # Finished pieces (code spans, then links) wait as \x00n\x00 placeholders, so nothing
+    # later runs inside them. The text's own \x00s go first, so it can't fake one.
+    kept: list[str] = []
 
-    def keep(m: re.Match[str]) -> str:
-        codes.append(f"<code>{m.group(1)}</code>")
-        return f"\x00{len(codes) - 1}\x00"
+    def keep(html: str) -> str:
+        kept.append(html)
+        return f"\x00{len(kept) - 1}\x00"
 
-    out = _CODE.sub(keep, escape(text, quote=False))
-    out = _LINK.sub(
-        lambda m: (
-            f'<a href="{m.group(2).replace(chr(34), "%22")}" target="_blank" '
-            f'rel="noopener noreferrer">{m.group(1)}</a>'
-        ),
-        out,
-    )
-    out = _BOLD.sub(lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", out)
-    out = _ITALIC.sub(lambda m: f"<em>{m.group(1) or m.group(2)}</em>", out)
-    return re.sub("\x00(\\d+)\x00", lambda m: codes[int(m.group(1))], out)
+    def restore(html: str) -> str:
+        return re.sub("\x00(\\d+)\x00", lambda m: kept[int(m.group(1))], html)
+
+    def link(m: re.Match[str]) -> str:
+        url = m.group(2)
+        if "\x00" in url:  # a code span in the address: not a link
+            return m.group(0)
+        return keep(
+            f'<a href="{url.replace(chr(34), "%22")}" target="_blank" '
+            f'rel="noopener noreferrer">{restore(_emphasis(m.group(1)))}</a>'
+        )
+
+    out = escape(text.replace("\x00", ""), quote=False)
+    out = _CODE.sub(lambda m: keep(f"<code>{m.group(1)}</code>"), out)
+    out = _LINK.sub(link, out)
+    return restore(_emphasis(out))
+
+
+def _emphasis(text: str) -> str:
+    text = _BOLD.sub(lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", text)
+    return _ITALIC.sub(lambda m: f"<em>{m.group(1) or m.group(2)}</em>", text)
 
 
 def _cells(line: str) -> list[str]:

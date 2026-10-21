@@ -265,7 +265,7 @@ def test_the_web_inbox_asks_for_the_real_money_box(tmp_path):
     inbox = Inbox(journal)
     gate = OrderGate(LiveBroker(), Prices(), journal, queue=inbox.add)
     ticket_id = gate.propose(buy()).ticket_id
-    headers = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui=k3y"}
+    headers = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
     page = web.handle("GET", "/inbox", headers).body
     assert "LIVE: real money in alpaca:live" in page and 'name="real_money"' in page
     form = {"content-type": "application/x-www-form-urlencoded"}
@@ -341,7 +341,7 @@ def test_the_web_order_ticket_needs_the_box_on_a_live_account(tmp_path):
     web, journal, broker, trader = web_trader(tmp_path)
     assert trader.place(buy("2"), seen=D(100)).startswith("Not placed: this is a live account")
     assert not journal.events(kind="approval")
-    headers = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui=k3y"}
+    headers = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
     form = b"kind=order&page=AAPL&side=buy&order_type=market&quantity=2"
     location = dict(web.handle("POST", "/trade/preview", headers, form).headers)["Location"]
     token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["review"][0]

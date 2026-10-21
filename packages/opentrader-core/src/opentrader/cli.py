@@ -2832,8 +2832,9 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         with charts.use:
             return read_symbol(data, symbol, span)
 
-    # the symbol page's price poll: a quote each time, the previous close once an hour
-    closes: dict[str, tuple[float, Any]] = {}
+    # the symbol page's price poll: a quote each time, the previous close once an hour and
+    # again when the quote is from a new day (the open: yesterday's close is the previous one)
+    closes: dict[str, tuple[float, date, Any]] = {}
 
     def live_quote(symbol: str) -> SymbolData:
         data, _ = charts.get()
@@ -2845,11 +2846,13 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
                 quote = data.quote(instrument)
             except Exception:
                 return SymbolData(error="no quote")
+            ts = quote.ts if quote.ts.tzinfo else quote.ts.replace(tzinfo=UTC)
+            day = ts.astimezone(MARKET_TZ).date()
             seen = closes.get(symbol)
-            if seen is None or clock.monotonic() - seen[0] > 3600:
+            if seen is None or seen[1] != day or clock.monotonic() - seen[0] > 3600:
                 prev = read_symbol(data, symbol, "1M").prev_close
-                closes[symbol] = seen = (clock.monotonic(), prev)
-        return SymbolData(quote, (), prev_close=seen[1])
+                closes[symbol] = seen = (clock.monotonic(), day, prev)
+        return SymbolData(quote, (), prev_close=seen[2])
 
     store = ChatStore(home() / "chats")
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]

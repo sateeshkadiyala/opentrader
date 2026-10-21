@@ -361,7 +361,7 @@ def test_the_cli(tmp_path, monkeypatch, capsys):
 
 # -- the web page ----------------------------------------------------------------------------
 
-HOST = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui=k3y"}
+HOST = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
 
 
 def web_app(tmp_path, backtest):

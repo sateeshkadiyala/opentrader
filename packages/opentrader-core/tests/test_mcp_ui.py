@@ -28,7 +28,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 SERVER = str(FIXTURES / "mcp_server.py")
 OAUTH_SERVER = str(FIXTURES / "mcp_oauth_server.py")
 ENV = {"TEST_KEY": "hunter2-secret", "PATH": "/usr/bin"}
-HOST = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui=k3y"}
+HOST = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
 
 
 def wait_for(predicate, timeout=30.0):
