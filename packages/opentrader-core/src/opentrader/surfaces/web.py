@@ -2,16 +2,20 @@
 
 Three panes, like a chat app: pages on the left, the open page in the middle, and a chat with
 the agent on the right. The pages cover the account and positions, the inbox (approve or
-decline tickets), signals, the journal, results and risk limits. Nothing here can do more
-than the CLI can: approving a ticket goes through the same claim, re-check and price-drift
-guard as a Telegram tap, new signals wait for `opentrader run` like ones from `opentrader
-signal`, and the chat is `opentrader chat`, with its order prompts as buttons.
+decline tickets), signals, the journal, results and settings (doctor, standing rules,
+automation.toml and risk limits). Nothing here can do more than the CLI can: approving a
+ticket goes through the same claim, re-check and price-drift guard as a Telegram tap, new
+and retried signals wait for `opentrader run` like ones from `opentrader signal`, rules and
+risk limits go through the same checks and hard caps as `opentrader rules` and risk.toml
+(loosening a limit needs a ticked confirm, and live trading is turned on only in the
+terminal), and the chat is `opentrader chat`, with its order prompts as buttons.
 
 It listens on 127.0.0.1 only, and every request needs the session key from the link that
 `opentrader ui` prints, kept in a strict same-site cookie. Requests whose Host header isn't
 this machine are refused, so a web page can't reach the UI by rebinding a domain name to
 127.0.0.1. The pages are plain HTML from the standard library, and work without scripts; one
-small script of our own (no others may load) keeps the chat live.
+small script of our own (no others may load) keeps the chat live, counts waiting tickets in
+the tab's title and, if asked, shows a browser notification for each new one.
 """
 
 from __future__ import annotations
@@ -46,9 +50,13 @@ from ..core.models import (
 )
 from ..core.options import describe_contract, multiplier, resolve_instrument, underlying_of
 from ..core.serialize import order_from_json
+from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
-from ..governance.live import is_live_ref
+from ..governance.live import LiveAccounts, is_live_ref
+from ..governance.risk import HARD_LIMITS, RiskLimits
+from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..journal import Journal, JournalEvent, trade_results
+from ..triggers.config import AutomationConfig
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
@@ -62,6 +70,14 @@ MAX_FORM = 8 * 1024
 # a ticker (BRK.B, or BRK-B as Yahoo writes it), or a crypto pair such as BTC/USD
 SYMBOL = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|[A-Z0-9]{2,10}/USD)$")
 REPORT_DAYS = {"7": 7, "30": 30, "0": 0, "all": 0}
+SIDEBAR_CHATS = 30  # the sidebar lists the newest; the Chats page has the rest
+# what looks like a key or token, to blank out of settings shown on a page: a Telegram bot
+# token, a long run of letters and digits, or anything after key=, token= and the like
+_SECRET = re.compile(
+    r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b"
+    r"|\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{24,}\b"
+    r"|(?i:(?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)\S+"
+)
 QUIET_KINDS = {"model_turn", "tool_run", "session_start", "equity_snapshot"}
 # what the broker hooks say about an order, to put in words from the journal's record of it
 _ORDER_IS = re.compile(r"(?:Placed: |Closing \S+: )?[Oo]rder (\S+) is ([a-z_]+)\.")
@@ -139,6 +155,10 @@ class WebApp:
         backtests: BacktestStore | None = None,
         broker_mode: Callable[[], str | None] | None = None,
         automation_path: str | None = None,
+        risk_path: Path | None = None,
+        on_risk_saved: Callable[[RiskLimits], None] | None = None,
+        doctor: Callable[[bool, str | None], Sequence[tuple[str, str]]] | None = None,
+        keys: Callable[[], Sequence[tuple[str, str, str]]] | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
@@ -154,6 +174,17 @@ class WebApp:
         self.backtests = backtests
         self.broker_mode = broker_mode
         self.automation_path = automation_path
+        self.risk_path = risk_path  # None: risk limits are read-only here
+        self.on_risk_saved = on_risk_saved
+        self.doctor = doctor  # (skip_model, model) -> `opentrader doctor`'s lines
+        self.keys = keys  # () -> (connector or provider, key, where it's read from)
+        self.rules = StandingRules(journal)
+        self._doctor_lock = threading.Lock()
+        self._doctor_last: tuple[datetime, bool, Sequence[tuple[str, str]]] | None = None
+        # risk changes waiting for a confirm (they loosen a limit), and what was typed into
+        # a form that was refused, so it can be shown again; both by a one-off token
+        self._risk_reviews: dict[str, riskfile.RiskPlan] = {}
+        self._risk_drafts: dict[str, dict[str, str]] = {}
         self.inbox = Inbox(journal)
         self.signals = SignalQueue(journal)
         self.snapshot = snapshot
@@ -217,6 +248,12 @@ class WebApp:
             "/symbol": self._symbol,
             "/activity": self._activity,
             "/backtest": self._backtest,
+            "/chats": self._chats,
+            "/settings": self._settings,
+            "/settings/doctor": self._doctor_page,
+            "/settings/rules": self._rules_page,
+            "/settings/automation": self._automation_page,
+            "/settings/risk": self._risk,
         }
 
     def _safe_back(self, back: str) -> str:
@@ -244,6 +281,15 @@ class WebApp:
                 "halted": self.halt_path.exists(),  # so every page learns of a halt
             }
             return Response(200, json.dumps(data), (), "application/json")
+        if path == "/inbox/poll":
+            # every page asks: the count goes in the tab's title, and new tickets can notify
+            pending = self.inbox.pending(datetime.now(UTC))
+            tickets = [
+                {"id": i.ticket_id, "what": f"{_order_text(i)}, from {i.origin}"} for i in pending
+            ]
+            return Response(
+                200, json.dumps({"n": len(pending), "tickets": tickets}), (), "application/json"
+            )
         page = self._pages().get(path)
         if page is None:
             return Response(404, _page("Not found", "<p>No such page.</p>"))
@@ -257,22 +303,24 @@ class WebApp:
         here = self._safe_back(f"{path}?s={query.get('s', '')}") if path == "/symbol" else path
         waiting = len(self.inbox.pending(datetime.now(UTC)))
         chats: list[ChatSummary] = []
+        older = 0
         chat = ""
         if self.chat is not None:
             state = self.chat.state()
-            chats = self.chat.chats()
+            every = self.chat.chats(None)
+            chats, older = every[:SIDEBAR_CHATS], max(len(every) - SIDEBAR_CHATS, 0)
             chat = _chat_pane(
                 state,
                 here,
                 self.models,
                 self.playbooks,
-                _chat_items(chats, self.chat, here, sheet=True),
+                _chat_items(chats, self.chat, here, sheet=True) + _more_chats(older, len(chats)),
             )
         live = path in ("/", "/inbox", "/activity")
         loop = self.runner.state() if self.runner is not None else None
         mode = self.broker_mode() if self.broker_mode is not None else None
-        side = _side(path, waiting, halted, chats, self.chat, here, loop, mode)
-        return Response(200, _page(title, html, side=side, chat=chat, live=live))
+        side = _side(path, waiting, halted, chats, self.chat, here, loop, mode, older)
+        return Response(200, _page(title, html, side=side, chat=chat, live=live, waiting=waiting))
 
     def _order_words(self, text: str) -> str:
         """A result in words: "Placed: order paper-1f2e is filled." becomes "Bought 5 MSFT
@@ -320,6 +368,10 @@ class WebApp:
             return _back("/", "Trading resumed.")
         if path == "/signals/new":
             return self._new_signal(form)
+        if path == "/signals/retry":
+            return self._retry_signal(form.get("signal", "")[:100])
+        if path.startswith("/settings/"):
+            return self._post_settings(path, form)
         back = self._safe_back(form.get("back", "/"))
         if path in ("/signals/start", "/signals/stop") and self.runner is not None:
             done = self.runner.start() if path == "/signals/start" else self.runner.stop()
@@ -353,12 +405,144 @@ class WebApp:
                 return _back(back, chat.open(form.get("id", "")))
             if path == "/chat/delete":
                 return _back(back, chat.delete(form.get("id", "")))
+            if path == "/chat/rename":
+                return _back(back, chat.rename(form.get("id", ""), form.get("title", "")))
             if path == "/chat/settings":
                 playbook = form.get("playbook") or None
                 if playbook is not None and playbook not in self.playbooks:
                     return _back(back, "That playbook isn't installed.")
                 return _back(back, chat.configure(form.get("model"), playbook))
         return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    def _retry_signal(self, signal_id: str) -> Response:
+        """Put a signal the loop gave up on back in the queue, for the loop to handle again
+        with every check. Refused for one that put a ticket in the inbox."""
+        try:
+            signal = self.signals.retry(signal_id, "web:local")
+        except ValueError as exc:
+            return _back("/signals", str(exc))
+        what = f"{signal.side.value if signal.side else 'idea'} {signal.instrument.symbol}"
+        text = f"Queued {what} again. The signal loop hands it to the agent on its next pass."
+        if self.runner is not None and not self.runner.state().running:
+            text += " The loop isn't running: start it on Activity."
+        return _back("/signals", text)
+
+    def _post_settings(self, path: str, form: dict[str, str]) -> Response:
+        if path == "/settings/doctor/run":
+            return self._run_doctor(form.get("model") == "1")
+        if path == "/settings/rules/add":
+            if form.get("playbook") and form["playbook"] not in self.playbooks:
+                return _back("/settings/rules", "That playbook isn't installed.")
+            try:
+                rule = self.rules.add_from_text(
+                    form.get("max_notional", "")[:30],
+                    days=form.get("days", "")[:30] or None,
+                    side=form.get("side") or None,
+                    symbols=[form.get("symbols", "")[:500]],
+                    account_ref=form.get("account", "").strip()[:100] or None,
+                    playbook=form.get("playbook") or None,
+                    max_per_day=form.get("per_day", "")[:30] or None,
+                    note=form.get("note", "").strip()[:200],
+                    by="web:local",
+                )
+            except ValueError as exc:
+                return _back("/settings/rules", f"Not added: {exc}.")
+            return _back(
+                "/settings/rules",
+                f"Added {rule.rule_id}: {rule.describe()}. Orders it covers are placed without "
+                "asking, once every risk check passes.",
+            )
+        if path == "/settings/rules/revoke":
+            try:
+                rule = self.rules.revoke(form.get("rule", "")[:40], by="web:local")
+            except KeyError as exc:
+                return _back("/settings/rules", f"Nothing revoked: {exc.args[0]}.")
+            return _back("/settings/rules", f"Revoked {rule.rule_id}. Those orders ask you again.")
+        if path == "/settings/risk/save":
+            return self._save_risk(form)
+        if path == "/settings/risk/confirm":
+            return self._confirm_risk(form)
+        return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    def _run_doctor(self, with_model: bool) -> Response:
+        if self.doctor is None:
+            return _back("/settings/doctor", "The checks are off in this UI.")
+        if not self._doctor_lock.acquire(blocking=False):
+            return _back("/settings/doctor", "The checks are already running.")
+        try:
+            model = None
+            if self.chat is not None:
+                state = self.chat.state()
+                model = state.uses or state.model
+            lines = self.doctor(not with_model, model)
+        except Exception as exc:
+            lines = [("fail", f"the checks stopped: {type(exc).__name__}: {exc}")]
+        finally:
+            self._doctor_lock.release()
+        self._doctor_last = (datetime.now(UTC), with_model, list(lines))
+        failed = sum(1 for level, _ in lines if level == "fail")
+        return _back(
+            "/settings/doctor",
+            f"{_count(failed, 'problem')} found." if failed else "All good.",
+        )
+
+    def _save_risk(self, form: dict[str, str]) -> Response:
+        if self.risk_path is None:
+            return _back("/settings/risk", "Risk limits are read-only in this UI.")
+        typed = {k: form[k][:500] for k in riskfile.editable() if k in form}
+        try:
+            plan = riskfile.plan_change(self.risk_path, typed)
+        except (ValueError, OSError) as exc:
+            token = _remember(self._risk_drafts, typed)
+            return _back(f"/settings/risk?draft={token}", f"Not saved: {exc}.")
+        if not plan.changes:
+            return _back("/settings/risk", "Nothing changed.")
+        if plan.loosens:
+            token = _remember(self._risk_reviews, plan)
+            return _back(f"/settings/risk?review={token}", "")
+        return self._write_risk(plan)
+
+    def _confirm_risk(self, form: dict[str, str]) -> Response:
+        token = form.get("review", "")[:40]
+        plan = self._risk_reviews.get(token)
+        if plan is None:
+            return _back("/settings/risk", "That change is gone. Make it again.")
+        if form.get("confirm") != "1":
+            return _back(
+                f"/settings/risk?review={token}",
+                "Nothing saved: tick the box to loosen these limits.",
+            )
+        del self._risk_reviews[token]
+        return self._write_risk(plan)
+
+    def _write_risk(self, plan: riskfile.RiskPlan) -> Response:
+        assert self.risk_path is not None
+        try:
+            kept = riskfile.save(self.risk_path, plan)
+        except (ValueError, OSError) as exc:
+            return _back("/settings/risk", f"Not saved: {exc}")
+        if self.on_risk_saved is not None:
+            self.on_risk_saved(plan.limits)
+        self.journal.record(
+            "risk_changed",
+            {
+                "by": "web:local",
+                "path": str(self.risk_path),
+                "changes": [
+                    {"name": c.name, "old": c.old, "new": c.new, "looser": c.looser}
+                    for c in plan.changes
+                ],
+            },
+        )
+        what = "; ".join(
+            f"{c.name.replace('_', ' ')} {c.old or 'none'} to {c.new or 'none'}"
+            for c in plan.changes
+        )
+        note = "" if kept else " Its comments couldn't be kept, so it was written out fresh."
+        return _back(
+            "/settings/risk",
+            f"Saved to {self.risk_path}: {what}. The next order is checked against it.{note}",
+        )
 
     def _run_backtest(self, form: dict[str, str]) -> Response:
         if self.backtest is None or self.backtests is None:
@@ -676,6 +860,7 @@ class WebApp:
             parts.append(_empty("Nothing waiting. Tickets from signals and jobs show up here."))
         for item in pending:
             parts.append(self._ticket_card(item, now))
+        parts.append(_NOTIFY_CARD)
         done = [i for i in items if i.status != "pending"][-20:]
         if done:
             parts.append("<h2>Recent</h2>")
@@ -741,9 +926,9 @@ class WebApp:
 </div>"""
 
     def _signals(self, query: dict[str, str]) -> tuple[str, str]:
-        handled = {
-            e.payload["signal_id"]: e.payload for e in self.journal.events(kind="signal_handled")
-        }
+        handled = self.signals.handled()
+        retryable = self.signals.retryable()
+        retried = {e.payload["signal_id"] for e in self.journal.events(kind="signal_retry")}
         rows = []
         for e in self.journal.events(kind="signal", newest_first=True, limit=50):
             s = e.payload["signal"]
@@ -751,10 +936,20 @@ class WebApp:
             plan = " ".join(f"{k} {s[k]}" for k in ("entry", "stop") if s.get(k) is not None) + (
                 f" targets {', '.join(map(str, s['targets']))}" if s.get("targets") else ""
             )
-            outcome = "waiting for the signal loop"
+            sid = s["signal_id"]
+            outcome = "waiting for the signal loop" + (" (retried)" if sid in retried else "")
+            retry = ""
             if done:
                 tickets = ", ".join(done.get("tickets") or [])
                 outcome = f"tickets {tickets}" if tickets else str(done.get("outcome", ""))
+                if sid in retryable:
+                    outcome = f"Failed: {outcome}"
+                    retry = (
+                        '<form method="post" action="/signals/retry" class="inline">'
+                        f'<input type="hidden" name="signal" value="{escape(sid)}">'
+                        '<button class="small" title="Hand it to the agent again">Retry</button>'
+                        "</form>"
+                    )
             rows.append(
                 [
                     _when(e.ts),
@@ -763,6 +958,7 @@ class WebApp:
                     escape(plan),
                     escape(s.get("author") or ""),
                     _clipped(outcome, 120),
+                    retry,
                 ]
             )
         form = """
@@ -777,7 +973,7 @@ class WebApp:
   <button>Queue signal</button>
 </form>"""
         table = (
-            _table(["When", "Source", "Call", "Plan", "Author", "Outcome"], rows)
+            _table(["When", "Source", "Call", "Plan", "Author", "Outcome", ""], rows)
             if rows
             else _empty("No signals yet. Queue an idea above, or connect a source on Activity.")
         )
@@ -956,14 +1152,371 @@ sell after this many days.</li></ul></details>"""
             )
         return "Backtest", "\n".join(parts)
 
-    def _risk(self, query: dict[str, str]) -> tuple[str, str]:
+    # -- settings ------------------------------------------------------------------------
+    def _settings(self, query: dict[str, str]) -> tuple[str, str]:
+        about = {
+            "/settings/doctor": "The checks <code>opentrader doctor</code> runs: the broker, "
+            "the market data, the risk file, the journal and, if you ask, the model. Which "
+            "keys are set (never their values).",
+            "/settings/rules": "Paper orders you've agreed to approve in advance. Add or "
+            "revoke them.",
+            "/settings/automation": "Where the signal loop reads trade calls from, its "
+            "scheduled jobs and where it sends tickets, from automation.toml.",
+            "/settings/risk": "The limits every order is checked against, from risk.toml. "
+            "Change them here.",
+        }
+        cards = "".join(
+            f'<div class="card"><a href="{href}"><strong>{name}</strong></a>'
+            f'<div class="muted">{about[href]}</div></div>'
+            for href, name in _SETTINGS
+        )
+        return "Settings", cards + _NOTIFY_CARD
+
+    def _doctor_page(self, query: dict[str, str]) -> tuple[str, str]:
+        parts = [_settings_tabs("/settings/doctor")]
+        if self.doctor is None:
+            parts.append(
+                _empty("The checks are off in this UI. Run `opentrader doctor` in a terminal.")
+            )
+            return "Doctor", "\n".join(parts)
+        model = None
+        if self.chat is not None:
+            state = self.chat.state()
+            model = state.uses or state.model
+        about = f"the model {escape(model)}" if model else "the default model"
+        parts.append(
+            '<form method="post" action="/settings/doctor/run" class="card">'
+            "<p>Runs the same checks as <code>opentrader doctor</code>, with real calls: the "
+            "risk file, the keychain, the journal, the broker (its keys and an account read), "
+            "and a quote from the market data.</p>"
+            f'<label class="check"><input type="checkbox" name="model" value="1"> Also check '
+            f"{about}: one short call that uses a few tokens and can take a while</label>"
+            '<p><button class="primary">Run the checks</button></p></form>'
+        )
+        last = self._doctor_last
+        if last is not None:
+            when, with_model, lines = last
+            skipped = "" if with_model else " The model wasn't checked."
+            parts.append(
+                f'<h2>Last run</h2><p class="muted">{_when(when)} New York time.{skipped}</p>'
+            )
+            parts.append(_doctor_lines(lines))
+        if self.keys is not None:
+            try:
+                rows = list(self.keys())
+            except Exception as exc:
+                rows = []
+                parts.append(f'<p class="bad">Can\'t read the keys: {escape(str(exc))}</p>')
+            if rows:
+                parts.append("<h2>Keys</h2>")
+                parts.append(
+                    '<p class="muted">Where each connector\'s keys are read from: the '
+                    "environment or the OS keychain. Values are never shown. Add a connector's "
+                    "keys with <code>opentrader connect &lt;ref&gt;</code>; a model's from its "
+                    "environment variable, set before starting <code>opentrader ui</code>.</p>"
+                )
+                parts.append(
+                    _table(
+                        ["For", "Key", "Where"],
+                        [
+                            [
+                                escape(ref),
+                                escape(name),
+                                f'<span class="{_key_tone(where)}">{escape(where)}</span>',
+                            ]
+                            for ref, name, where in rows
+                        ],
+                    )
+                )
+        return "Doctor", "\n".join(parts)
+
+    def _rules_page(self, query: dict[str, str]) -> tuple[str, str]:
+        everything = query.get("all") == "1"
+        records = [r for r in self.rules.records() if everything or r.status == "active"]
+        parts = [
+            _settings_tabs("/settings/rules"),
+            "<p>A standing rule approves an order for you once every risk check has passed, "
+            "in place of the Approve button. Rules cover paper accounts only, at most "
+            f"${HARD_MAX_AUTO_NOTIONAL:,} an order, whatever they say. They never approve a live "
+            "order, an option or crypto order, or an order from a signal, and unattended runs "
+            "(signals and jobs) never use them: their tickets wait in the inbox.</p>",
+        ]
+        switch = (
+            '<a href="/settings/rules">Show active rules only</a>'
+            if everything
+            else '<a href="/settings/rules?all=1">Show revoked and expired rules too</a>'
+        )
+        rows = []
+        for r in reversed(records):
+            rule = r.rule
+            action = ""
+            if r.status == "active":
+                action = (
+                    '<form method="post" action="/settings/rules/revoke" class="inline">'
+                    f'<input type="hidden" name="rule" value="{escape(rule.rule_id)}">'
+                    '<button class="small">Revoke</button></form>'
+                )
+            status = r.status + (f" by {r.changed_by}" if r.changed_by else "")
+            rows.append(
+                [
+                    f'<span class="muted">{escape(rule.rule_id)}</span>',
+                    escape(rule.describe()),
+                    escape(rule.note),
+                    escape(f"{_when(rule.created_at)} by {rule.created_by}"),
+                    escape(status),
+                    action,
+                ]
+            )
+        parts.append(f"<h2>Rules</h2><p>{switch}</p>")
+        parts.append(
+            _table(["Rule", "Approves", "Note", "Added", "Status", ""], rows)
+            if rows
+            else _empty("No standing rules: every order asks you first.")
+        )
+        books = '<option value="">any or none</option>' + "".join(
+            f'<option value="{escape(p)}">{escape(p)}</option>' for p in self.playbooks
+        )
+        parts.append(
+            f"""<h2>Add a rule</h2>
+<form method="post" action="/settings/rules/add" class="grid">
+  <label>Up to, per order ($) <input name="max_notional" required inputmode="decimal"
+    placeholder="500" maxlength="20"></label>
+  <label>Symbols <input name="symbols" placeholder="any; or AAPL, MSFT" maxlength="500"></label>
+  <label>Side <select name="side"><option value="">buys and sells</option>
+    <option value="buy">buys only</option><option value="sell">sells only</option></select></label>
+  <label>Account <input name="account" placeholder="any paper account" maxlength="100"></label>
+  <label>Playbook <select name="playbook">{books}</select></label>
+  <label>At most a day <input name="per_day" inputmode="numeric" placeholder="no limit"
+    maxlength="6"></label>
+  <label>Expires after (days) <input name="days" inputmode="decimal" placeholder="never"
+    maxlength="10"></label>
+  <label>Note <input name="note" maxlength="200"></label>
+  <button class="primary">Add rule</button>
+</form>
+<p class="muted">The same as <code>opentrader rules add</code>; every rule added or revoked
+stays on record in the journal.</p>"""
+        )
+        return "Standing rules", "\n".join(parts)
+
+    def _automation_page(self, query: dict[str, str]) -> tuple[str, str]:
+        where = self.automation_path or "~/.opentrader/automation.toml"
+        path = Path(where).expanduser()
+        parts = [_settings_tabs("/settings/automation")]
+        how = (
+            f'<div class="card hint"><p>Read from <code>{escape(where)}</code>. To change them, '
+            "edit that file in a text editor, then stop and start the signal loop on "
+            '<a href="/activity">Activity</a> so it reads the file again. Keys and tokens '
+            "never go in this file: connectors keep theirs in the OS keychain or the "
+            "environment (<code>opentrader connect &lt;ref&gt;</code>). "
+            "<code>opentrader jobs</code> lists the jobs and when they last ran; "
+            "<code>opentrader chats &lt;ref&gt;</code> lists the chat ids a connector can read."
+            "</p></div>"
+        )
+        if not path.exists():
+            parts.append(how)
+            parts.append(_empty("There's no automation file yet, so no sources or jobs."))
+            return "Signal sources and jobs", "\n".join(parts)
         try:
-            limits = self.limits()
-        except Exception as exc:
-            return "Risk", f'<p class="bad">Can\'t read the risk settings: {escape(str(exc))}</p>'
-        rows = [[escape(k.replace("_", " ")), escape(v)] for k, v in limits.items()]
-        note = "<p>Change these in risk.toml; the hard caps in `opentrader risk` still apply.</p>"
-        return "Risk limits", note + _table(["Limit", "Value"], rows)
+            config = AutomationConfig.load(path)
+        except (ValueError, OSError) as exc:
+            parts.append(how)
+            parts.append(
+                f'<p class="bad">The signal loop can\'t read this file: {escape(_mask(str(exc)))}'
+                "</p>"
+            )
+            return "Signal sources and jobs", "\n".join(parts)
+        parts.append(how)
+        parts.append("<h2>[signals]</h2>")
+        ttl = int(config.inbox_ttl.total_seconds() // 60)
+        parts.append(
+            _table(
+                ["Setting", "Value"],
+                [
+                    ["playbook", escape(_mask(config.signal_playbook or "none"))],
+                    ["model", escape(_mask(config.signal_model or "the default"))],
+                    ["inbox ttl", f"{ttl} minutes"],
+                    ["token budget", f"{config.token_budget:,} per signal or job"],
+                ],
+            )
+        )
+        parts.append("<h2>[[sources]]</h2>")
+        parts.append(
+            _table(
+                ["Connector", "Chats", "Authors"],
+                [
+                    [
+                        escape(_mask(src.ref)),
+                        escape(_mask(", ".join(sorted(src.chats)))),
+                        escape(_mask(", ".join(sorted(src.authors)) or "everyone")),
+                    ]
+                    for src in config.sources
+                ],
+            )
+            if config.sources
+            else _empty("No sources: the loop reads no chat groups.")
+        )
+        parts.append("<h2>[[jobs]]</h2>")
+        parts.append(
+            _table(
+                ["Job", "At (New York)", "Days", "Playbook", "Model", "Prompt"],
+                [
+                    [
+                        escape(_mask(j.name)),
+                        j.at.strftime("%H:%M"),
+                        escape(j.days),
+                        escape(_mask(j.playbook or "")),
+                        escape(_mask(j.model or "")),
+                        _clipped(_mask(j.prompt), 120),
+                    ]
+                    for j in config.jobs
+                ],
+            )
+            if config.jobs
+            else _empty("No scheduled jobs.")
+        )
+        parts.append("<h2>[notify]</h2>")
+        n = config.notify
+        if n is None:
+            parts.append(_empty("Nothing is sent to you: tickets wait here and in the terminal."))
+        else:
+            brief = f"{n.brief.at:%H:%M} New York time, {n.brief.days} days" if n.brief else "none"
+            parts.append(
+                _table(
+                    ["Setting", "Value"],
+                    [
+                        ["connector", escape(_mask(n.ref))],
+                        ["chat", escape(_mask(n.chat))],
+                        ["Approve and Decline buttons", "yes" if n.approvals else "no"],
+                        ["morning brief", escape(brief)],
+                    ],
+                )
+            )
+        return "Signal sources and jobs", "\n".join(parts)
+
+    def _risk(self, query: dict[str, str]) -> tuple[str, str]:
+        if self.risk_path is None:
+            try:
+                limits = self.limits()
+            except Exception as exc:
+                return "Risk limits", (
+                    _settings_tabs("/settings/risk")
+                    + f'<p class="bad">Can\'t read the risk settings: {escape(str(exc))}</p>'
+                )
+            rows = [[escape(k.replace("_", " ")), escape(v)] for k, v in limits.items()]
+            note = (
+                "<p>Change these in risk.toml; the hard caps in `opentrader risk` still apply.</p>"
+            )
+            return "Risk limits", (
+                _settings_tabs("/settings/risk") + note + _table(["Limit", "Value"], rows)
+            )
+        parts = [_settings_tabs("/settings/risk")]
+        try:
+            current = RiskLimits.from_mapping(riskfile.read_file(self.risk_path))
+        except (ValueError, OSError) as exc:
+            parts.append(
+                f'<p class="bad">Can\'t read {escape(str(self.risk_path))}: '
+                f"{escape(str(exc))}. Fix it in a text editor; until then every order is "
+                "refused.</p>"
+            )
+            return "Risk limits", "\n".join(parts)
+        review = self._risk_reviews.get(query.get("review", ""))
+        typed = self._risk_drafts.get(query.get("draft", ""), {})
+        if review is not None:
+            parts.append(_risk_review(query["review"], review))
+            # the form below holds the change under review, to adjust and save again
+            typed = {n: riskfile.form_value(review.limits, n) for n in riskfile.editable()}
+        source = str(self.risk_path) if self.risk_path.exists() else "defaults (no file yet)"
+        parts.append(
+            f"<p>Every order is checked against these, from <code>{escape(source)}</code>. "
+            "Saving writes that file (its comments stay), and the next order is checked "
+            "against it. A change that loosens a limit asks you to confirm first. The hard "
+            "caps can't be passed, here or in the file.</p>"
+        )
+        parts.append(_risk_form(current, typed))
+        live = LiveAccounts(self.journal).all()
+        parts.append("<h2>Live accounts</h2>")
+        parts.append(
+            _table(
+                ["Account", "Since"],
+                [[escape(a.describe()), _when(a.enabled_at)] for a in live],
+            )
+            if live
+            else _empty("Live trading is off for every account.")
+        )
+        parts.append(
+            '<p class="muted">Live trading is turned on and off in the terminal only: '
+            "<code>opentrader live enable &lt;ref&gt;</code> shows the account and asks you to "
+            "type its number; <code>opentrader live disable &lt;ref&gt;</code> turns it off. "
+            "<code>allow_live = false</code> above turns it off for every account.</p>"
+        )
+        return "Risk limits", "\n".join(parts)
+
+    def _chats(self, query: dict[str, str]) -> tuple[str, str]:
+        if self.chat is None:
+            return "Chats", _empty("The chat is off in this UI.")
+        chats = self.chat.chats(None)
+        current = self.chat.state().chat_id
+        parts = []
+        doomed = next((c for c in chats if c.chat_id == query.get("delete")), None)
+        if doomed is not None and doomed.chat_id != current:
+            parts.append(
+                f'<div class="card confirm"><p><strong>Delete "{escape(doomed.title)}"?</strong> '
+                "The conversation is gone for good; orders and tickets from it stay in the "
+                "journal.</p>"
+                '<form method="post" action="/chat/delete" class="inline">'
+                f"{_back_field('/chats')}"
+                f'<input type="hidden" name="id" value="{escape(doomed.chat_id)}">'
+                '<button class="danger">Yes, delete it</button></form> '
+                '<a href="/chats">Keep it</a></div>'
+            )
+        if not chats:
+            parts.append(_empty("No saved chats yet."))
+            return "Chats", "\n".join(parts)
+
+        def rows(group: Sequence[ChatSummary]) -> list[list[str]]:
+            out = []
+            for c in group:
+                cid = escape(c.chat_id)
+                opener = (
+                    '<form method="post" action="/chat/open" class="inline">'
+                    f'{_back_field("/chats")}<input type="hidden" name="id" value="{cid}">'
+                    f'<button class="link" title="Open it">{escape(c.title)}</button></form>'
+                )
+                rename = (
+                    '<form method="post" action="/chat/rename" class="inline rename">'
+                    f'{_back_field("/chats")}<input type="hidden" name="id" value="{cid}">'
+                    f'<input name="title" value="{escape(c.title)}" maxlength="80" required '
+                    f'aria-label="New name for {escape(c.title)}">'
+                    '<button class="small">Rename</button></form>'
+                )
+                delete = (
+                    '<span class="muted">open now</span>'
+                    if c.chat_id == current
+                    else f'<a href="/chats?delete={quote(c.chat_id)}">Delete</a>'
+                )
+                out.append([opener, _when(c.updated), escape(c.model or ""), rename, delete])
+            return out
+
+        head = ["Chat", "Last used", "Model", "Name", ""]
+        parts.append(
+            "<p>The sidebar lists the newest 30. The open chat can't be deleted: "
+            "start a new chat first.</p>"
+        )
+        parts.append(
+            _table(head, rows(chats[:SIDEBAR_CHATS])).replace(
+                '<td data-label=""><a href="/chats?delete=',
+                '<td class="act" data-label=""><a href="/chats?delete=',
+            )
+        )
+        if len(chats) > SIDEBAR_CHATS:
+            parts.append(f'<h2 id="older">Older chats ({len(chats) - SIDEBAR_CHATS})</h2>')
+            parts.append(
+                _table(head, rows(chats[SIDEBAR_CHATS:])).replace(
+                    '<td data-label=""><a href="/chats?delete=',
+                    '<td class="act" data-label=""><a href="/chats?delete=',
+                )
+            )
+        return "Chats", "\n".join(parts)
 
 
 # -- the server ---------------------------------------------------------------------------
@@ -1168,6 +1721,20 @@ td .sym:hover { color: var(--accent); }
 .hint p:first-child { margin-top: 0; }
 .hint pre { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: var(--hover);
   border-radius: 8px; padding: 8px 10px; overflow-x: auto; }
+.tabs { font-size: 13.5px; }
+label.check { flex-direction: row; align-items: center; gap: 8px; font-size: 13.5px;
+  color: var(--fg); }
+label.check.live { color: var(--bad); font-weight: 600; margin: 10px 0; }
+.riskform .grid { align-items: start; }
+.riskform label .muted { font-size: 11.5px; }
+.doctor { list-style: none; padding: 12px 16px; font-size: 13.5px; }
+.doctor li { margin: 3px 0; overflow-wrap: anywhere; }
+.doctor .note-line { color: var(--muted); margin-top: 8px; }
+.doctor .tag { display: inline-block; min-width: 42px; font-weight: 600; font-size: 12px; }
+form.inline.rename { display: flex; gap: 6px; align-items: center; }
+form.rename input { min-width: 0; width: 14em; padding: 2px 8px; }
+td button.link { text-align: left; }
+.chats .more a { display: block; padding: 4px 10px; font-size: 12.5px; color: var(--muted); }
 .windows .chosen { color: var(--fg); border-bottom: 2px solid var(--accent); }
 .dot.warn { color: var(--warn); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
@@ -1211,9 +1778,12 @@ code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; background: var(--
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings summary::-webkit-details-marker { display: none; }
 .settings summary::after { content: " ▾"; }
-.settings form { position: absolute; z-index: 5; left: 0; right: -60px; top: 26px;
+.settings .menu { position: absolute; z-index: 5; left: 0; right: -60px; top: 26px;
   background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px;
-  display: flex; flex-direction: column; gap: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, .12); }
+  display: flex; flex-direction: column; gap: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, .12); }
+.settings form { display: flex; flex-direction: column; gap: 10px; margin: 0; }
+.settings .rename-open { border-top: 1px solid var(--line); padding-top: 12px; }
+.settings .rename-open a { font-size: 12.5px; }
 .log { flex: 1; overflow-y: auto; padding: 18px 16px; display: flex; flex-direction: column;
   gap: 12px; }
 .hello { color: var(--muted); margin: auto 0; text-align: center; padding: 0 12px; }
@@ -1260,7 +1830,7 @@ label.live input { margin-right: 6px; }
 .tk form { display: flex; gap: 8px; margin: 0; }
 .tk pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px;
   font: 12.5px/1.45 ui-monospace, Menlo, Consolas, monospace; }
-.tk.inboxcard { background: var(--card); box-shadow: var(--shadow); margin: 10px 0;
+.tk.inboxcard, .card.notify { background: var(--card); box-shadow: var(--shadow); margin: 10px 0;
   padding: 14px 16px; max-width: 620px; }
 .tk .from { margin: 0 0 10px; }
 .tk .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -1299,7 +1869,7 @@ label.live input { margin-right: 6px; }
   .sheet-list .chats button { display: flex; width: 100%; padding: 8px 10px; border: 0;
     border-radius: 8px; background: none; color: var(--fg); text-align: left; }
   .sheet-list .chats .here button { background: var(--hover); font-weight: 600; }
-  .chat-head .settings form { right: 0; } }
+  .chat-head .settings .menu { right: 0; } }
 /* a phone: each table row becomes a card, every column on its own line beside its name, so
    nothing (Close, Cancel, P&L) sits off-screen to the right */
 @media (max-width: 640px) {
@@ -1328,7 +1898,13 @@ _NAV = [
     ("/journal", "Journal"),
     ("/report", "Results"),
     ("/backtest", "Backtest"),
-    ("/risk", "Risk"),
+    ("/settings", "Settings"),
+]
+_SETTINGS = [
+    ("/settings/doctor", "Doctor"),
+    ("/settings/rules", "Standing rules"),
+    ("/settings/automation", "Signal sources and jobs"),
+    ("/settings/risk", "Risk limits"),
 ]
 
 # Our one script: send chat messages and answers in the background, poll the chat while the
@@ -1337,7 +1913,11 @@ _NAV = [
 # the reason under it. The chat poll also carries the kill switch, so a halt set from the
 # CLI or Telegram shows on any open page. A note after an action (?msg=) is dropped from the
 # address, so a reload or a refresh doesn't show it again; buttons that post a form are
-# disabled after the first click; and nothing polls while the tab is hidden.
+# disabled after the first click; and nothing polls while the tab is hidden. Every page also
+# asks the inbox for its count, for the tab's title ("(2) Desk") and the sidebar's badge;
+# with notifications turned on (a button on the Inbox and Settings pages) each new ticket
+# shows one browser notification, once: the ids already seen are kept in localStorage, and
+# the inbox is still asked, slower, while the tab is hidden.
 _SCRIPT = r"""(() => {
   const log = document.getElementById("log");
   const form = document.getElementById("compose");
@@ -1387,6 +1967,7 @@ _SCRIPT = r"""(() => {
         const fresh = doc.querySelector(part), here = document.querySelector(part);
         if (fresh && here) here.innerHTML = fresh.innerHTML;
       }
+      notifyButtons();
     } catch (e) {}
   }
 
@@ -1544,24 +2125,138 @@ _SCRIPT = r"""(() => {
     });
   });
 
+  // -- the inbox: a count in the title, and notifications for new tickets --------------
+  const ON = "opentrader.notify", SEEN = "opentrader.notified";
+  const saved = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+  };
+  const supported = "Notification" in window;
+  const notifying = () =>
+    supported && Notification.permission === "granted" && saved.get(ON) === "1";
+  const title = document.title.replace(/^\(\d+\) /, "");
+  let inboxTimer = null;
+  let quiet = false;  // just turned on: what's waiting now was seen already
+
+  function count(n) {
+    document.title = (n ? `(${n}) ` : "") + title;
+    const link = document.querySelector('.side nav a[href="/inbox"]');
+    if (!link) return;
+    let badge = link.querySelector(".badge");
+    if (!n) { if (badge) badge.remove(); return; }
+    if (!badge) {
+      badge = document.createElement("span");
+      badge.className = "badge";
+      link.appendChild(badge);
+    }
+    const label = `${n} ticket${n === 1 ? "" : "s"} waiting`;
+    badge.textContent = String(n);
+    badge.setAttribute("aria-label", label);
+    badge.title = label;
+  }
+
+  function seen() {
+    try { return JSON.parse(saved.get(SEEN) || "[]"); } catch (e) { return []; }
+  }
+
+  function arrived(tickets) {
+    const before = new Set(seen());
+    const fresh = tickets.filter((t) => !before.has(t.id));
+    if (!fresh.length) return;
+    saved.set(SEEN, JSON.stringify([...before, ...fresh.map((t) => t.id)].slice(-300)));
+    if (quiet || !notifying()) return;
+    for (const t of fresh.slice(0, 3)) {
+      try {
+        const n = new Notification("New ticket in the opentrader inbox", {body: t.what, tag: t.id});
+        n.onclick = () => { window.focus(); location.href = "/inbox"; n.close(); };
+      } catch (e) {}
+    }
+  }
+
+  async function inboxPoll() {
+    clearTimeout(inboxTimer);
+    inboxTimer = null;
+    if (document.hidden && !notifying()) return;  // picked up again when the tab shows
+    try {
+      const r = await fetch("/inbox/poll", {headers});
+      if (r.ok) {
+        const s = await r.json();
+        count(s.n);
+        arrived(s.tickets || []);
+        quiet = false;
+      }
+    } catch (e) {}
+    clearTimeout(inboxTimer);
+    inboxTimer = setTimeout(inboxPoll, document.hidden ? 60000 : 15000);
+  }
+
+  function notifyButtons() {
+    document.querySelectorAll("[data-notify-off]").forEach((s) => { s.hidden = supported; });
+    document.querySelectorAll("[data-notify]").forEach((b) => {
+      b.hidden = !supported;
+      if (!supported) return;
+      const blocked = Notification.permission === "denied";
+      b.disabled = blocked;
+      b.textContent = notifying() ? "Turn ticket notifications off"
+        : blocked ? "Notifications are blocked for this site in the browser's settings"
+        : "Notify me of new tickets";
+    });
+  }
+
+  document.addEventListener("click", async (e) => {
+    const b = e.target.closest ? e.target.closest("[data-notify]") : null;
+    if (!b || !supported) return;
+    if (notifying()) {
+      saved.set(ON, "0");
+    } else {
+      let answer = Notification.permission;
+      if (answer === "default") {
+        try { answer = await Notification.requestPermission(); } catch (err) {}
+      }
+      if (answer === "granted") {
+        saved.set(ON, "1");
+        quiet = true;
+        inboxPoll();
+      }
+    }
+    notifyButtons();
+  });
+
+  if (document.querySelector(".side")) {
+    notifyButtons();
+    inboxPoll();
+  }
+
   const live = center && center.dataset.live === "1";
   if (live) setInterval(() => { if (!document.hidden) refreshCenter(); }, 30000);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     if (log && !timer) poll();
+    if (!inboxTimer && document.querySelector(".side")) inboxPoll();
     if (live && Date.now() - refreshed > 30000) refreshCenter();
   });
 })();
 """
 
 
-def _page(title: str, body: str, *, side: str = "", chat: str = "", live: bool = False) -> str:
+def _page(
+    title: str,
+    body: str,
+    *,
+    side: str = "",
+    chat: str = "",
+    live: bool = False,
+    waiting: int = 0,
+) -> str:
+    """A whole page. `waiting` tickets in the inbox show in the tab's title, "(2) Desk ·
+    opentrader", which the script keeps current."""
     solo = "" if side else " solo"
     script = '<script src="/app.js"></script>' if chat or side else ""
+    badge = f"({waiting}) " if waiting else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{escape(title)} · opentrader</title><style>{_CSS}</style></head>"
+        f"<title>{badge}{escape(title)} · opentrader</title><style>{_CSS}</style></head>"
         f'<body><div class="app{solo}">{side}'
         f'<main class="center" data-live="{int(live)}"><div class="inner">'
         f"<h1>{escape(title)}</h1>{body}</div></main>{chat}</div>{script}</body></html>"
@@ -1585,14 +2280,17 @@ def _side(
     back: str = "/",
     loop: RunnerState | None = None,
     mode: str | None = None,
+    older: int = 0,
 ) -> str:
     links = []
+    settings = here == "/risk" or here.startswith("/settings")
     for href, name in _NAV:
         badge = ""
         if href == "/inbox" and waiting:
             label = f"{_count(waiting, 'ticket')} waiting"
             badge = f'<span class="badge" aria-label="{label}" title="{label}">{waiting}</span>'
-        cls = ' class="here" aria-current="page"' if href == here else ""
+        chosen = href == here or (href == "/settings" and settings)
+        cls = ' class="here" aria-current="page"' if chosen else ""
         links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')
     if chat is not None:  # on a phone the chat is a sheet over the page; this opens it
         links.append('<a href="#chat" class="chat-tab"><span>Chat</span></a>')
@@ -1613,7 +2311,8 @@ def _side(
         convo = (
             '<div class="section"><span>Chats</span><form method="post" action="/chat/new">'
             f'{_back_field(back)}<button class="small">New</button></form></div>'
-            f'<ul class="chats">{_chat_items(chats, chat, back)}</ul>'
+            f'<ul class="chats">{_chat_items(chats, chat, back)}'
+            f"{_more_chats(older, len(chats))}</ul>"
         )
     pill = (
         f'<span class="pill {"live" if mode == "live" else ""}">{escape(mode)}</span>'
@@ -1651,6 +2350,16 @@ def _loop_status(loop: RunnerState) -> str:
 
 def _back_field(back: str) -> str:
     return f'<input type="hidden" name="back" value="{escape(back)}">'
+
+
+def _more_chats(older: int, shown: int = 1) -> str:
+    """The link under the chat list: to the older chats when there are more than fit, else
+    to the page where chats are renamed and deleted (none while there are no chats)."""
+    if not shown:
+        return ""
+    if older:
+        return f'<li class="more"><a href="/chats#older">Older chats ({older})</a></li>'
+    return '<li class="more"><a href="/chats">Rename or delete chats</a></li>'
 
 
 def _chat_items(chats: Sequence[ChatSummary], chat: WebChat, back: str, sheet: bool = False) -> str:
@@ -1703,7 +2412,7 @@ def _chat_pane(
         else ""
     )
     settings = f"""<details class="settings"><summary title="The model the next reply uses">\
-<span class="model">{model}</span>{flag}</summary>
+<span class="model">{model}</span>{flag}</summary><div class="menu">
     <form method="post" action="/chat/settings{_SHEET}">{back_field}
       <label>Model <input name="model" list="models" value="{escape(state.model or "")}"
         placeholder="{escape(uses or "provider:model")}" maxlength="100"
@@ -1714,7 +2423,14 @@ def _chat_pane(
       <button class="primary">Use for this chat</button>
       <span class="muted">The chat keeps its history when you switch. New chat starts on the
         default again.</span>
-    </form></details>"""
+    </form>
+    <form method="post" action="/chat/rename{_SHEET}" class="rename-open">{back_field}
+      <input type="hidden" name="id" value="{escape(state.chat_id)}">
+      <label>Name <input name="title" value="{escape(state.title)}" maxlength="80" required
+        placeholder="Name this chat" autocomplete="off"></label>
+      <button class="small">Rename</button>
+      <a href="/chats">All chats: rename or delete</a>
+    </form></div></details>"""
     sheet_chats = (
         f'<details class="sheet-list"><summary>Chats</summary><ul class="chats sheet-chats">'
         f"{chats}</ul></details>"
@@ -2010,6 +2726,152 @@ def _today_tile(a: Account, snaps: Sequence[JournalEvent], now: datetime) -> str
         since = f"since {first.ts.astimezone(MARKET_TZ):%H:%M} New York time"
     move = a.equity - base
     return _tile("Today", _signed(move, colored=True), f"{move / base:+.2%} {since}")
+
+
+def _settings_tabs(here: str) -> str:
+    links = " · ".join(
+        f'<strong class="chosen" aria-current="page">{name}</strong>'
+        if href == here
+        else f'<a href="{href}">{name}</a>'
+        for href, name in _SETTINGS
+    )
+    return f'<p class="windows tabs"><a href="/settings">Settings</a>: {links}</p>'
+
+
+# the opt-in for browser notifications: the script shows the button where it can work
+_NOTIFY_CARD = (
+    '<div class="card notify"><strong>Ticket notifications</strong><div class="muted">The tab\'s '
+    "title counts the tickets waiting, as (2) Desk. A browser notification for each new ticket "
+    "too, while a page of this UI is open (a ticket expires if nobody approves it):</div>"
+    '<p><button type="button" class="small" data-notify hidden>Notify me of new tickets'
+    '</button><span class="muted" data-notify-off> Needs JavaScript and a browser that '
+    "shows notifications.</span></p></div>"
+)
+
+# a short word on what each risk limit does, for the form
+_RISK_HELP = {
+    "kill_switch": "true blocks every new order",
+    "allow_live": "false turns live trading off for every account",
+    "asset_classes": "equity, option, crypto",
+    "symbols": "allow list; empty allows any symbol",
+    "blocked_symbols": "never trade these",
+    "market_hours_only": "NYSE regular session only",
+    "market_closed_dates": "one-off closures, such as 2027-01-09",
+    "max_order_notional": "dollars per order",
+    "max_position_pct": "of equity, after the order",
+    "max_daily_loss_pct": "of start-of-day equity; blocks new buys",
+    "price_band_pct": "limit price from the latest quote",
+    "check_quote_age": "refuse old quotes while the market is open",
+    "max_risk_per_trade_pct": "of equity, lost if the stop is hit",
+    "require_stop_loss": "refuse buys without a stop-loss",
+    "max_options_pct": "long option premium, of equity",
+    "option_price_band_pct": "limit price from the midpoint",
+    "max_crypto_pct": "crypto held and open buys, of equity",
+}
+
+
+def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
+    numbers, switches, lists = [], [], []
+    for name in riskfile.editable():
+        value = typed.get(name, riskfile.form_value(current, name))
+        words = escape(name.replace("_", " "))
+        help_text = _RISK_HELP.get(name, "")
+        default = getattr(current, name)
+        if isinstance(default, bool):
+            if name == "allow_live" and not current.allow_live:
+                switches.append(
+                    f'<label>{words} <span class="nowrap"><strong>false</strong></span>'
+                    '<span class="muted">turned back on only in risk.toml</span></label>'
+                )
+                continue
+            options = "".join(
+                f"<option{' selected' if value == v else ''}>{v}</option>"
+                for v in ("true", "false")
+            )
+            switches.append(
+                f'<label>{words} <select name="{name}">{options}</select>'
+                f'<span class="muted">{escape(help_text)}</span></label>'
+            )
+        elif isinstance(default, frozenset):
+            lists.append(
+                f'<label>{words} <input name="{name}" value="{escape(value)}" maxlength="500">'
+                f'<span class="muted">{escape(help_text)}</span></label>'
+            )
+        else:
+            cap = HARD_LIMITS.get(name)
+            limit = f"at most {cap:,}" if cap is not None else ""
+            sub = "; ".join(t for t in (help_text, limit) if t)
+            numbers.append(
+                f'<label>{words} <input name="{name}" value="{escape(value)}" '
+                f'inputmode="decimal" maxlength="20"><span class="muted">{escape(sub)}</span>'
+                "</label>"
+            )
+    return (
+        '<form method="post" action="/settings/risk/save" class="riskform">'
+        f'<h2>Limits</h2><div class="grid">{"".join(numbers)}</div>'
+        f'<h2>Switches</h2><div class="grid">{"".join(switches)}</div>'
+        f'<h2>Lists</h2><div class="grid">{"".join(lists)}</div>'
+        '<p><button class="primary">Save limits</button> '
+        '<a href="/settings/risk">Undo my changes</a></p></form>'
+    )
+
+
+def _risk_review(token: str, plan: riskfile.RiskPlan) -> str:
+    """The confirm step for a change that loosens a limit: what changes, and a box to tick."""
+    rows = [
+        [
+            escape(c.name.replace("_", " ")),
+            escape(c.old or "none"),
+            escape(c.new or "none"),
+            '<span class="bad">looser</span>' if c.looser else '<span class="good">tighter</span>',
+        ]
+        for c in plan.changes
+    ]
+    n = len(plan.loosens)
+    return (
+        '<div class="card confirm" role="alert"><p><strong>'
+        f"This loosens {_count(n, 'limit')}.</strong> Orders the checks block today could go "
+        "through. Nothing is saved until you confirm.</p>"
+        f"{_table(['Limit', 'Now', 'New', ''], rows)}"
+        '<form method="post" action="/settings/risk/confirm">'
+        f'<input type="hidden" name="review" value="{escape(token)}">'
+        '<label class="check live"><input type="checkbox" name="confirm" value="1" required> '
+        "Yes, loosen these limits</label>"
+        '<button class="danger">Save the looser limits</button> '
+        '<a href="/settings/risk">Cancel</a></form></div>'
+    )
+
+
+def _doctor_lines(lines: Sequence[tuple[str, str]]) -> str:
+    tags = {"ok": ("good", "ok"), "warn": ("warn", "warn"), "fail": ("bad", "FAIL")}
+    out = []
+    for level, text in lines:
+        if level == "note":
+            out.append(f'<li class="note-line">{escape(text.strip())}</li>')
+        else:
+            tone, word = tags.get(level, ("muted", level))
+            out.append(f'<li><span class="tag {tone}">{word}</span> {escape(text.strip())}</li>')
+    return f'<ul class="doctor card">{"".join(out)}</ul>'
+
+
+def _key_tone(where: str) -> str:
+    if where.startswith("not set (optional)") or where == "needs no keys":
+        return "muted"
+    return "bad" if where.startswith(("not set", "not installed")) else "good"
+
+
+def _remember(store: dict[str, Any], value: Any, keep: int = 20) -> str:
+    """Keep `value` under a new token, and only the newest `keep` of them."""
+    token = secrets.token_urlsafe(9)
+    store[token] = value
+    for old in list(store)[:-keep]:
+        del store[old]
+    return token
+
+
+def _mask(text: str) -> str:
+    """`text` with anything that looks like a key or token blanked out."""
+    return _SECRET.sub("••••••", str(text))
 
 
 def _empty(text: str) -> str:

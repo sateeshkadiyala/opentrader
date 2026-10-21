@@ -16,7 +16,7 @@ from typing import Any
 from ..connectors.tools import to_jsonable
 from ..core.models import Instrument, Side, Signal
 from ..core.serialize import instrument_from_json
-from ..journal import Journal
+from ..journal import Journal, JournalEvent
 
 MAX_RAW_TEXT = 2000  # a chat message is short; anything longer is cut, not passed whole
 
@@ -34,27 +34,103 @@ class SignalQueue:
         return True
 
     def unhandled(self) -> list[Signal]:
-        handled = {e.payload["signal_id"] for e in self.journal.events(kind="signal_handled")}
+        handled = self.handled()
         return [
             signal_from_json(e.payload["signal"])
             for e in self.journal.events(kind="signal")
             if e.payload["signal"]["signal_id"] not in handled
         ]
 
+    def handled(self) -> dict[str, dict[str, Any]]:
+        """How each handled signal ended (its `signal_handled` record). A signal retried
+        since counts as waiting again."""
+        return {sid: e.payload for sid, e in self._handled().items()}
+
     def failed(self, signal: Signal, error: str) -> int:
-        """Record a failed attempt at a signal; returns how many attempts have failed."""
+        """Record a failed attempt at a signal; returns how many attempts have failed (since
+        the user last retried it)."""
         self.journal.record("signal_failed", {"signal_id": signal.signal_id, "error": error})
+        since = self._retried().get(signal.signal_id, 0)
         return sum(
             1
-            for e in self.journal.events(kind="signal_failed")
+            for e in self.journal.events(kind="signal_failed", after=since)
             if e.payload["signal_id"] == signal.signal_id
         )
 
-    def mark_handled(self, signal: Signal, outcome: str, tickets: list[str]) -> None:
-        self.journal.record(
-            "signal_handled",
-            {"signal_id": signal.signal_id, "outcome": outcome, "tickets": tickets},
+    def mark_handled(
+        self, signal: Signal, outcome: str, tickets: list[str], *, failed: bool = False
+    ) -> None:
+        """`failed` marks a signal given up on after its last try failed: the user may retry
+        it."""
+        payload: dict[str, Any] = {
+            "signal_id": signal.signal_id,
+            "outcome": outcome,
+            "tickets": tickets,
+        }
+        if failed:
+            payload["failed"] = True
+        self.journal.record("signal_handled", payload)
+
+    def retryable(self) -> set[str]:
+        """Signals the loop gave up on after failing, with no ticket from any try: retrying
+        one can't queue the same trade twice."""
+        retried = self._retried()
+        failures: dict[str, list[int]] = {}
+        for e in self.journal.events(kind="signal_failed"):
+            failures.setdefault(e.payload["signal_id"], []).append(e.id)
+        queued = {e.payload.get("origin") for e in self.journal.events(kind="queued")}
+        out = set()
+        for sid, e in self._handled().items():
+            if e.payload.get("tickets") or f"signal:{sid}" in queued:
+                continue
+            tried = [i for i in failures.get(sid, []) if retried.get(sid, 0) < i < e.id]
+            if e.payload.get("failed") or (tried and e.payload.get("outcome") != "handled"):
+                out.add(sid)
+        return out
+
+    def retry(self, signal_id: str, by: str) -> Signal:
+        """Put a failed signal back in the queue: the signal loop handles it again, with every
+        check, as if it had just arrived. Raises ValueError saying why not."""
+        found = next(
+            (
+                e
+                for e in self.journal.events(kind="signal")
+                if e.payload["signal"]["signal_id"] == signal_id
+            ),
+            None,
         )
+        if found is None:
+            raise ValueError("That signal isn't in the journal.")
+        done = self.handled().get(signal_id)
+        if done is None:
+            raise ValueError("That signal is already waiting for the signal loop.")
+        if signal_id not in self.retryable():
+            if done.get("tickets") or any(
+                e.payload.get("origin") == f"signal:{signal_id}"
+                for e in self.journal.events(kind="queued")
+            ):
+                raise ValueError(
+                    "That signal put a ticket in the inbox, so retrying it could place the "
+                    "same trade twice."
+                )
+            raise ValueError("That signal didn't fail: the agent looked at it and decided.")
+        self.journal.record(
+            "signal_retry", {"signal_id": signal_id, "by": by, "error": done.get("outcome")}
+        )
+        return signal_from_json(found.payload["signal"])
+
+    def _retried(self) -> dict[str, int]:
+        """The journal id of each signal's latest retry."""
+        return {e.payload["signal_id"]: e.id for e in self.journal.events(kind="signal_retry")}
+
+    def _handled(self) -> dict[str, JournalEvent]:
+        retried = self._retried()
+        out = {}
+        for e in self.journal.events(kind="signal_handled"):
+            sid = e.payload["signal_id"]
+            if e.id > retried.get(sid, 0):
+                out[sid] = e
+        return out
 
 
 def signal_from_json(d: dict[str, Any]) -> Signal:

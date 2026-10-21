@@ -1455,3 +1455,434 @@ def test_the_chat_list_reads_a_file_again_only_when_it_changed(tmp_path, monkeyp
     assert "renamed" in [s.title for s in store.list()] and len(reads) == 4
     store.delete(f"{2:012x}")
     assert len(store.list()) == 2
+
+
+# -- settings ------------------------------------------------------------------------------
+
+
+def location(resp):
+    return urllib.parse.unquote(dict(resp.headers)["Location"])
+
+
+def test_settings_pages_render_under_one_nav_entry(tmp_path):
+    web, _, _ = app(tmp_path)
+    web.risk_path = tmp_path / "risk.toml"
+    body = get(web, "/settings").body
+    assert '<a href="/settings" class="here" aria-current="page"><span>Settings</span>' in body
+    assert '<a href="/risk"' not in body  # the old Risk entry is under Settings now
+    for path in (
+        "/settings/doctor",
+        "/settings/rules",
+        "/settings/automation",
+        "/settings/risk",
+        "/risk",
+    ):
+        page = get(web, path)
+        assert page.status == 200, path
+        assert 'class="here" aria-current="page"><span>Settings</span>' in page.body, path
+        assert '<p class="windows tabs">' in page.body, path
+
+
+def test_the_doctor_runs_on_demand_and_the_model_check_only_when_asked(tmp_path):
+    web, _, _ = app(tmp_path)
+    calls = []
+
+    def doctor(skip_model, model):
+        calls.append((skip_model, model))
+        return [
+            ("note", "broker paper:main"),
+            ("ok", "account paper:main: equity $100,000.00"),
+            ("fail", "quote for ZZZZ: <b>no data</b>"),
+        ]
+
+    web.doctor = doctor
+    web.keys = lambda: [
+        ("alpaca:paper", "API key", "from ALPACA_PAPER_API_KEY"),
+        ("alpaca:paper", "Secret", "not set"),
+        ("anthropic models", "ANTHROPIC_API_KEY", "set"),
+    ]
+    page = get(web, "/settings/doctor").body
+    assert calls == []  # nothing runs on a page load: it makes real calls
+    assert "from ALPACA_PAPER_API_KEY" in page and '<span class="bad">not set</span>' in page
+    assert 'name="model" value="1"' in page and "Last run" not in page
+    resp = post(web, "/settings/doctor/run", "")
+    assert calls == [(True, None)] and "1 problem found" in location(resp)
+    page = get(web, "/settings/doctor").body
+    assert '<span class="tag good">ok</span> account paper:main' in page
+    assert '<span class="tag bad">FAIL</span> quote for ZZZZ: &lt;b&gt;no data' in page
+    assert "The model wasn't checked." in page
+    post(web, "/settings/doctor/run", "model=1")
+    assert calls[-1] == (False, None)
+    assert "The model wasn" not in get(web, "/settings/doctor").body
+
+
+def test_the_doctor_checkup_collects_lines_without_printing(capsys, tmp_path):
+    (tmp_path / "AAPL.csv").write_text(CSV)
+    check = cli.Checkup(echo=None)
+    code = cli.doctor(
+        None, "csv", str(tmp_path), "paper:main", None, None, "AAPL", True, "", check=check
+    )
+    assert code == 0 and capsys.readouterr().out == ""
+    assert ("ok", "account paper:main: equity $100,000.00, buying power $100,000.00") in (
+        check.lines
+    )
+    assert check.lines[-1] == ("note", "all good")
+    assert any(level == "note" and "skipped" in text for level, text in check.lines)
+
+
+def test_key_status_says_where_keys_come_from_never_their_values(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-very-secret")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    rows = cli.key_status(["paper:main", "nope:x"])
+    flat = repr(rows)
+    assert "sk-ant-very-secret" not in flat
+    assert ("anthropic models", "ANTHROPIC_API_KEY", "set") in rows
+    assert ("openai models", "OPENAI_API_KEY", "not set") in rows
+    assert ("paper:main", "", "needs no keys") in rows or any(r[0] == "paper:main" for r in rows)
+    assert any(r[0] == "nope:x" and r[2].startswith("not installed") for r in rows)
+
+
+def test_standing_rules_from_the_web_keep_the_cli_checks(tmp_path):
+    from opentrader.governance import StandingRules
+
+    web, journal, _ = app(tmp_path)
+    web.playbooks = ["swing"]
+    resp = post(web, "/settings/rules/add", "max_notional=500&symbols=aapl%2C+msft&side=buy")
+    assert "Added r-" in location(resp)
+    [rule] = StandingRules(journal).active()
+    assert rule.max_notional == 500 and rule.symbols == {"AAPL", "MSFT"}
+    assert rule.created_by == "web:local"
+    page = get(web, "/settings/rules").body
+    assert "paper orders up to $500.00, in AAPL, MSFT, buys only" in page
+    assert "never approve a live order" in page
+    # the hard cap and the CLI's own checks
+    for body, why in (
+        ("max_notional=30000", "at most $25,000 per order (a hard limit)"),
+        ("max_notional=lots", "is not a number"),
+        ("max_notional=5&days=0", "positive number of days"),
+        ("max_notional=5&per_day=0", "max_per_day must be at least 1"),
+        ("max_notional=5&playbook=nope", "That playbook isn't installed."),
+    ):
+        assert why in location(post(web, "/settings/rules/add", body)), body
+    assert len(StandingRules(journal).active()) == 1
+    resp = post(web, "/settings/rules/revoke", f"rule={rule.rule_id}")
+    assert f"Revoked {rule.rule_id}" in location(resp)
+    assert StandingRules(journal).active() == []
+    assert "already revoked" in location(
+        post(web, "/settings/rules/revoke", f"rule={rule.rule_id}")
+    )
+    assert "revoked by web:local" in get(web, "/settings/rules?all=1").body
+
+
+def test_the_automation_page_shows_the_file_and_masks_secrets(tmp_path):
+    web, _, _ = app(tmp_path)
+    path = tmp_path / "automation.toml"
+    web.automation_path = str(path)
+    assert "no automation file yet" in get(web, "/settings/automation").body.lower()
+    path.write_text(
+        '[signals]\nplaybook = "swing"\n\n'
+        '[[sources]]\nref = "telegram:main"\nchats = ["-1001234567890"]\nauthors = ["@caller"]\n\n'
+        '[[jobs]]\nname = "morning-review"\nat = "09:45"\n'
+        'prompt = "Review my positions. token=hunter2hunter2 and '
+        '123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"\n\n'
+        '[notify]\nref = "telegram:main"\nchat = "123456789"\nbrief = "09:00"\n'
+    )
+    page = get(web, "/settings/automation").body
+    assert str(path) in page and "telegram:main" in page and "-1001234567890" in page
+    assert "caller" in page and "morning-review" in page and "09:45" in page
+    assert "09:00 New York time, market days" in page and "swing" in page
+    assert "hunter2" not in page and "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw" not in page
+    assert "••••••" in page and "stop and start the signal loop" in page
+    path.write_text("[[sources]]\nref = 'telegram:main'\n")
+    assert "can't read this file" in get(web, "/settings/automation").body
+
+
+RISK = """# my limits
+max_order_notional = 5000   # dollars per order
+check_quote_age = true
+"""
+
+
+def risk_app(tmp_path):
+    web, journal, _ = app(tmp_path)
+    web.risk_path = tmp_path / "risk.toml"
+    web.risk_path.write_text(RISK)
+    saved = []
+    web.on_risk_saved = saved.append
+    return web, journal, saved
+
+
+def test_tightening_a_risk_limit_applies_at_once_and_keeps_the_file(tmp_path):
+    from opentrader.governance import RiskLimits
+
+    web, journal, saved = risk_app(tmp_path)
+    page = get(web, "/settings/risk").body
+    assert 'name="max_order_notional" value="5000"' in page and "at most 1,000,000" in page
+    resp = post(web, "/settings/risk/save", "max_order_notional=2500&max_position_pct=25")
+    assert "max order notional 5000 to 2500" in location(resp)
+    assert "review=" not in location(resp)
+    text = web.risk_path.read_text()
+    assert text == RISK.replace("5000", "2500")  # comments and layout kept
+    assert RiskLimits.load(web.risk_path).max_order_notional == 2500
+    assert [s.max_order_notional for s in saved] == [2500]
+    [event] = journal.events(kind="risk_changed")
+    assert event.payload["changes"][0]["looser"] is False
+    assert "risk limits changed by web:local" in cli.summarize(event)
+    assert "Nothing changed." in location(
+        post(web, "/settings/risk/save", "max_order_notional=2500")
+    )
+
+
+def test_loosening_a_risk_limit_shows_the_change_and_wants_the_box(tmp_path):
+    from opentrader.governance import RiskLimits
+
+    web, _, saved = risk_app(tmp_path)
+    resp = post(web, "/settings/risk/save", "max_order_notional=4000&max_position_pct=40")
+    where = location(resp)
+    assert where.startswith("/settings/risk?review=") and web.risk_path.read_text() == RISK
+    token = where.split("review=")[1]
+    page = get(web, where).body
+    assert "This loosens 1 limit." in page and 'name="confirm" value="1" required' in page
+    assert '<td data-label="Limit">max position pct</td>' in page and "looser" in page
+    assert "tighter" in page  # the other change in the same save
+    resp = post(web, "/settings/risk/confirm", f"review={token}")
+    assert "tick the box" in location(resp) and web.risk_path.read_text() == RISK and not saved
+    resp = post(web, "/settings/risk/confirm", f"review={token}&confirm=1")
+    assert "Saved to" in location(resp)
+    limits = RiskLimits.load(web.risk_path)
+    assert (limits.max_order_notional, limits.max_position_pct) == (4000, 40)
+    assert "# dollars per order" in web.risk_path.read_text()
+    assert "is gone" in location(post(web, "/settings/risk/confirm", f"review={token}&confirm=1"))
+
+
+def test_risk_edits_keep_the_hard_caps_and_live_stays_cli_only(tmp_path):
+    from opentrader.governance import RiskLimits
+
+    web, _, saved = risk_app(tmp_path)
+    resp = post(web, "/settings/risk/save", "max_order_notional=2000000")
+    where = location(resp)
+    assert "max_order_notional can be at most 1000000 (a hard limit)" in where
+    assert 'value="2000000"' in get(web, where.split("&msg=")[0]).body  # what you typed stays
+    for bad, why in (("max_open_positions=2.5", "whole number"), ("price_band_pct=-1", "")):
+        assert "Not saved" in location(post(web, "/settings/risk/save", bad)), why
+    assert web.risk_path.read_text() == RISK and not saved
+    # turning live off is a tightening; turning it back on is for the terminal
+    post(web, "/settings/risk/save", "allow_live=false")
+    assert RiskLimits.load(web.risk_path).allow_live is False
+    page = get(web, "/settings/risk").body
+    assert 'name="allow_live"' not in page and "turned back on only in risk.toml" in page
+    resp = post(web, "/settings/risk/save", "allow_live=true")
+    assert "can't be turned back on from the browser" in location(resp)
+    assert RiskLimits.load(web.risk_path).allow_live is False
+    assert "opentrader live enable" in page and "Live trading is off for every account" in page
+
+
+def test_a_risk_review_is_refused_when_the_file_changed_meanwhile(tmp_path):
+    web, _, _ = app(tmp_path)
+    web.risk_path = tmp_path / "risk.toml"  # no file yet: the defaults
+    where = location(post(web, "/settings/risk/save", "max_order_notional=20000"))
+    web.risk_path.write_text("max_order_notional = 100\n")
+    resp = post(web, "/settings/risk/confirm", f"review={where.split('review=')[1]}&confirm=1")
+    assert "changed since" in location(resp)
+    assert web.risk_path.read_text() == "max_order_notional = 100\n"
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_a_saved_risk_limit_reaches_the_open_chat(monkeypatch, tmp_path, old_quotes_ok):
+    web, _ = ui(monkeypatch, tmp_path, order_turns())
+    assert web.risk_path == old_quotes_ok
+    web.chat.send("buy 4 abc")
+    assert wait_for(lambda: asks(web))
+    web.chat.answer(asks(web)[0].ask_id, False)
+    web.chat.join(5)
+    assert web.chat.desk.gate.risk.limits.max_order_notional == 10000
+    post(web, "/settings/risk/save", "max_order_notional=5")
+    assert web.chat.desk.gate.risk.limits.max_order_notional == 5
+    assert "check_quote_age = false" in old_quotes_ok.read_text()
+
+
+# -- the inbox in the title, and notifications ------------------------------------------------
+
+
+def test_waiting_tickets_show_in_the_title_and_the_poll(tmp_path):
+    import json
+
+    web, journal, _ = app(tmp_path)
+    assert "<title>Desk · opentrader</title>" in get(web, "/").body
+    ticket = queue_ticket(journal)
+    for path in ("/", "/journal", "/settings"):
+        assert "<title>(1) " in get(web, path).body, path
+    data = json.loads(get(web, "/inbox/poll").body)
+    assert data["n"] == 1 and data["tickets"][0]["id"] == ticket
+    assert "BUY 10 AAPL" in data["tickets"][0]["what"]
+    assert get(web, "/inbox/poll", cookie=False).status == 401
+    inbox = get(web, "/inbox").body
+    assert '<button type="button" class="small" data-notify hidden>' in inbox
+    assert "<script>" not in inbox.split("</style>")[1]  # still one script, our own file
+
+
+def test_the_script_notifies_once_per_ticket_and_guards_storage(tmp_path):
+    web, _, _ = app(tmp_path)
+    script = get(web, "/app.js").body
+    assert 'fetch("/inbox/poll"' in script and "Notification.requestPermission()" in script
+    assert "try { return localStorage.getItem(k); } catch (e) { return null; }" in script
+    assert "try { localStorage.setItem(k, v); } catch (e) {}" in script
+    assert "!before.has(t.id)" in script and "tag: t.id" in script
+    assert 'document.title = (n ? `(${n}) ` : "") + title;' in script
+
+
+# -- chats: rename, delete, older --------------------------------------------------------------
+
+
+def saved_chats(tmp_path, n):
+    from datetime import timedelta
+
+    from opentrader.surfaces.chat import ChatStore
+
+    store = ChatStore(tmp_path / "chats")
+    for i in range(n):
+        when = (NOW - timedelta(hours=i)).isoformat()
+        store.save({"id": f"{i:012x}", "title": f"chat {i}", "updated": when, "entries": []})
+    return store
+
+
+def test_the_sidebar_lists_30_chats_and_links_the_older_ones(tmp_path):
+    from opentrader.surfaces.chat import WebChat
+
+    store = saved_chats(tmp_path, 34)
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str, store=store)
+    side = get(web, "/journal").body.split('<main class="center"')[0]
+    assert "chat 29" in side and "chat 30" not in side
+    assert '<a href="/chats#older">Older chats (4)</a>' in side
+    page = get(web, "/chats").body
+    assert '<h2 id="older">Older chats (4)</h2>' in page and "chat 33" in page
+    assert page.count('action="/chat/rename"') == 34
+
+
+def test_rename_and_delete_a_chat(tmp_path):
+    from opentrader.surfaces.chat import WebChat
+
+    store = saved_chats(tmp_path, 3)
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str, store=store)
+    first = f"{0:012x}"
+    resp = post(web, "/chat/rename", f"id={first}&title=++NVDA+%3Cplan%3E++&back=/chats")
+    assert location(resp) == "/chats?msg=Renamed it NVDA <plan>."
+    assert [s.title for s in store.list()] == ["NVDA <plan>", "chat 1", "chat 2"]  # same order
+    assert "Type a name" in location(post(web, "/chat/rename", f"id={first}&title=+"))
+    assert "isn't saved" in location(post(web, "/chat/rename", "id=../x&title=x"))
+    # delete asks first, then posts
+    page = get(web, f"/chats?delete={0:012x}").body
+    assert 'Delete "NVDA &lt;plan&gt;"?' in page and 'action="/chat/delete"' in page
+    resp = post(web, "/chat/delete", f"id={first}&back=/chats")
+    assert location(resp) == "/chats?msg=Deleted."
+    assert [s.title for s in store.list()] == ["chat 1", "chat 2"]
+
+
+def test_renaming_the_open_chat_lasts(tmp_path):
+    from opentrader.runtime.engine import TurnResult
+    from opentrader.surfaces.chat import ChatStore, WebChat
+
+    class Desk:
+        model = "m:1"
+        gate = None
+        broker = None
+        playbook = None
+        session = type("S", (), {"messages": [{"role": "system", "content": "s"}]})()
+
+        class engine:  # noqa: N801
+            @staticmethod
+            def run(session, text):
+                return TurnResult("ok", (), 1, "answered")
+
+    store = ChatStore(tmp_path / "chats")
+    chat = WebChat(lambda c: Desk, str, store=store)
+    chat.send("first question")
+    chat.join(5)
+    cid = chat.state().chat_id
+    assert chat.rename(cid, "My plan") == "Renamed it My plan."
+    assert chat.state().title == "My plan"
+    chat.send("second")
+    chat.join(5)
+    assert [s.title for s in store.list()] == ["My plan"]
+    chat.reset()
+    assert chat.state().title == ""
+    chat.open(cid)
+    assert chat.state().title == "My plan"
+    web, _, _ = app(tmp_path)
+    web.chat = chat
+    body = get(web, "/").body
+    assert 'action="/chat/rename#chat"' in body and 'value="My plan"' in body
+    assert '<span class="muted">open now</span>' in get(web, "/chats").body
+    assert 'Delete "My plan' not in get(web, f"/chats?delete={cid}").body
+
+
+# -- retrying a failed signal --------------------------------------------------------------------
+
+
+def failing_loop(journal, fail=True):
+    from opentrader.triggers.config import AutomationConfig
+    from opentrader.triggers.runner import Agent, Automation
+
+    runs = []
+
+    def make_agent(playbook, model, origin, budget):
+        runs.append(origin)
+        if fail:
+            raise ConnectionError("ollama is not running")
+
+        class engine:  # noqa: N801
+            @staticmethod
+            def run(session, prompt):
+                from opentrader.runtime.engine import TurnResult
+
+                return TurnResult("No trade: too extended.", (), 1, "answered")
+
+        return Agent(engine, None)
+
+    return Automation(journal, AutomationConfig(), make_agent), runs
+
+
+def test_a_failed_signal_can_be_retried_through_the_loop(tmp_path):
+    web, journal, _ = app(tmp_path)
+    SignalQueue(journal).submit(manual_signal("s1", "AAPL", Side.BUY, NOW))
+    loop, runs = failing_loop(journal)
+    for _ in range(4):
+        loop.run_once()
+    assert len(runs) == 3 and loop.signals.unhandled() == []
+    page = get(web, "/signals").body
+    assert "Failed: ConnectionError: ollama is not running" in page
+    assert 'action="/signals/retry"' in page and 'name="signal" value="s1"' in page
+    resp = post(web, "/signals/retry", "signal=s1")
+    assert "Queued buy AAPL again" in location(resp)
+    [event] = journal.events(kind="signal_retry")
+    assert event.payload["by"] == "web:local" and "retried by web:local" in cli.summarize(event)
+    assert [s.signal_id for s in SignalQueue(journal).unhandled()] == ["s1"]
+    assert "waiting for the signal loop (retried)" in get(web, "/signals").body
+    assert "already waiting" in location(post(web, "/signals/retry", "signal=s1"))
+    # the loop takes it again, with three fresh tries
+    loop.run_once()
+    loop.run_once()
+    assert len(runs) == 5 and [s.signal_id for s in loop.signals.unhandled()] == ["s1"]
+    ok_loop, ok_runs = failing_loop(journal, fail=False)
+    ok_loop.run_once()
+    assert ok_runs == ["signal:s1"] and ok_loop.signals.unhandled() == []
+    assert "didn't fail" in location(post(web, "/signals/retry", "signal=s1"))
+    assert 'action="/signals/retry"' not in get(web, "/signals").body
+    assert "isn't in the journal" in location(post(web, "/signals/retry", "signal=nope"))
+
+
+def test_a_signal_that_queued_a_ticket_is_never_retried(tmp_path):
+    web, journal, _ = app(tmp_path)
+    queue = SignalQueue(journal)
+    signal = manual_signal("s2", "AAPL", Side.BUY, NOW)
+    queue.submit(signal)
+    journal.record("queued", {"origin": "signal:s2"}, ticket_id="t-1")
+    queue.failed(signal, "boom")
+    queue.mark_handled(signal, "boom (after queuing a ticket)", [], failed=True)
+    assert queue.retryable() == set()
+    resp = post(web, "/signals/retry", "signal=s2")
+    assert "put a ticket in the inbox" in location(resp)
+    assert journal.events(kind="signal_retry") == []
+    assert queue.unhandled() == []
