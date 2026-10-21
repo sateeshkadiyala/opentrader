@@ -8,6 +8,7 @@ dependencies = [
     "opentrader-alpaca",
     "opentrader-discord",
     "opentrader-ibkr",
+    "opentrader-schwab",
     "opentrader-telegram",
     "opentrader-yfinance",
 ]
@@ -20,6 +21,7 @@ opentrader = { workspace = true }
 opentrader-alpaca = { workspace = true }
 opentrader-discord = { workspace = true }
 opentrader-ibkr = { workspace = true }
+opentrader-schwab = { workspace = true }
 opentrader-telegram = { workspace = true }
 opentrader-yfinance = { workspace = true }
 
