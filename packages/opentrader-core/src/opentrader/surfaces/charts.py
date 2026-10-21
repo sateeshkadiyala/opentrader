@@ -36,9 +36,12 @@ def price_chart(
     levels: Sequence[tuple[str, Decimal]] = (),
     width: int = 760,
     height: int = 260,
+    grid: int = 4,
+    size: str = "",
 ) -> str:
     """Daily closes as a line with a soft fill, a few price gridlines, the first and last
-    dates, and dashed lines for `levels` such as the average cost or a stop."""
+    dates, and dashed lines for `levels` such as the average cost or a stop. `size` is an
+    extra class for the svg (see `responsive_chart`)."""
     if len(closes) < 2:
         return '<p class="muted">Not enough price history for a chart.</p>'
     left, right, top, bottom = 8, width - 64, 10, height - 26
@@ -53,12 +56,13 @@ def price_chart(
     line = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys, strict=True))
     area = f"{left},{bottom} {line} {right},{bottom}"
     tone = "good" if vals[-1] >= vals[0] else "bad"
+    extra = f" {size}" if size else ""
     parts = [
-        f'<svg class="chart {tone}" viewBox="0 0 {width} {height}" width="100%" role="img" '
+        f'<svg class="chart {tone}{extra}" viewBox="0 0 {width} {height}" width="100%" role="img" '
         f'aria-label="price chart">'
     ]
-    for k in range(4):
-        price = lo + (hi - lo) * (k + 0.5) / 4
+    for k in range(grid):
+        price = lo + (hi - lo) * (k + 0.5) / grid
         (y,) = _scale([price], lo, hi, top, bottom)
         parts.append(
             f'<line class="grid" x1="{left}" x2="{right}" y1="{y:.1f}" y2="{y:.1f}"/>'
@@ -89,3 +93,18 @@ def price_chart(
         )
     parts.append("</svg>")
     return "".join(parts)
+
+
+def responsive_chart(
+    dates: Sequence[datetime],
+    closes: Sequence[Decimal],
+    levels: Sequence[tuple[str, Decimal]] = (),
+) -> str:
+    """The price chart twice: wide for a desktop, and drawn about a phone's width for a
+    phone, so its labels stay readable there instead of shrinking with a scaled-down wide
+    chart. The page's CSS shows one of them (`.chart.wide` and `.chart.narrow`)."""
+    if len(closes) < 2:
+        return price_chart(dates, closes, levels)
+    return price_chart(dates, closes, levels, size="wide") + price_chart(
+        dates, closes, levels, width=380, height=230, grid=3, size="narrow"
+    )

@@ -1,4 +1,5 @@
 import http.cookiejar
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -61,6 +62,9 @@ def post(web, path, body, **headers):
     return web.handle("POST", path, h, body.encode())
 
 
+INBOX_ORDER = '<span class="side-buy">BUY</span> 10 <a class="sym" href="/symbol?s=AAPL">AAPL</a>'
+
+
 def queue_ticket(journal):
     data = Prices()
     inbox = Inbox(journal)
@@ -120,7 +124,10 @@ def test_approve_and_decline_from_the_inbox(tmp_path):
     first = queue_ticket(journal)
     second = queue_ticket(journal)
     page = get(web, "/inbox").body
-    assert first in page and "BUY 10 AAPL market" in page
+    assert first in page and INBOX_ORDER in page
+    # the chat's ticket card: price, cost, what it risks, and the checks it passed
+    assert "<dt>Cost</dt><dd>$1,000.00</dd>" in page and "<dt>At risk</dt><dd>$50.00</dd>" in page
+    assert "risk checks passed" in page and "From signal:s1" in page
     assert "&lt;b&gt;breakout&lt;/b&gt;" in page and "<b>breakout" not in page
     resp = post(web, "/inbox/approve", f"ticket={first}")
     assert resp.status == 303 and placed == [(first, "web:local")]
@@ -831,7 +838,7 @@ def test_a_slow_broker_holds_up_only_its_own_page(tmp_path):
         assert inside.wait(5)
         started = time.monotonic()
         assert get(web, "/chat/log").status == 200
-        assert "BUY 10 AAPL" in get(web, "/inbox").body
+        assert INBOX_ORDER in get(web, "/inbox").body
         assert post(web, "/halt", "").status == 303
         assert time.monotonic() - started < 1
     finally:
@@ -1134,3 +1141,317 @@ def test_the_loop_ends_when_the_ui_is_killed(tmp_path):
         assert time.monotonic() - started < 3
     finally:
         parent.kill()
+
+
+# -- polish -----------------------------------------------------------------------------------
+
+
+def test_chat_errors_say_what_to_do(monkeypatch):
+    from opentrader.surfaces.chat import WebChat, explain_error
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    no_key = TypeError("Could not resolve authentication method. Expected either api_key ...")
+    text = explain_error(no_key, "anthropic:claude-sonnet-5-5")
+    assert "No Anthropic key" in text and "ANTHROPIC_API_KEY" in text and "another model" in text
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-SECRETSECRETSECRET")
+    refused = RuntimeError("Error code: 401 - invalid x-api-key sk-ant-api03-SECRETSECRETSECRET")
+    text = explain_error(refused, "anthropic:claude-sonnet-5-5")
+    assert "refused the key in ANTHROPIC_API_KEY" in text and "SECRET" not in text
+    down = RuntimeError("LLMError: Connection error")
+    assert "Can't reach Ollama at localhost:11434. Is it running?" in explain_error(
+        down, "ollama:qwen3.5"
+    )
+    assert "ollama pull qwen3.5" in explain_error(
+        RuntimeError("model 'qwen3.5' not found"), "ollama:qwen3.5"
+    )
+    other = ValueError("bad thing api_key=abcdef123456 and a token: zz-very-secret-value\nmore")
+    text = explain_error(other, "anthropic:x")
+    assert text.startswith("The reply failed (ValueError): bad thing")
+    assert "abcdef123456" not in text and "very-secret" not in text and "more" not in text
+
+    class SetupError(Exception):
+        pass
+
+    def start(chat):
+        raise SetupError("risk settings in risk.toml: bad")
+
+    chat = WebChat(start, str, resolve_model=lambda m, p: "anthropic:claude-sonnet-5-5")
+    chat.send("hi")
+    chat.join(5)
+    assert chat.state().entries[-1].text == "risk settings in risk.toml: bad"
+
+
+def test_the_sidebar_says_when_the_loops_last_pass_failed(tmp_path):
+    from opentrader.surfaces.runner import RunnerState
+
+    web, _, _ = app(tmp_path)
+    lines = [
+        "--- started Oct 21 09:30:00 New York time ---",
+        "opentrader run · signals and jobs (none) · tickets go to the inbox · Ctrl-C stops",
+        "09:31:00  signal:s1: t-1 waiting in `opentrader inbox`",
+        "09:32:00  signal:s2: failed, LLMError: Connection error to the model provider, after a "
+        "long wait and three tries",
+    ]
+
+    class Runner:
+        def __init__(self, lines):
+            self.lines = lines
+
+        def state(self):
+            return RunnerState(True, NOW, None, tuple(self.lines))
+
+    web.runner = Runner(lines)
+    side = get(web, "/journal").body
+    assert '<span class="warn">●</span> Signal loop running, last pass failed:' in side
+    assert "LLMError: Connection error to the model provider, after a…" in side
+    page = get(web, "/activity").body
+    assert 'class="dot warn"' in page and "The last pass failed: LLMError" in page
+    # no sources and no jobs: how to add one
+    assert "No signal sources or jobs yet" in page and "[[sources]]" in page
+    web.runner = Runner([*lines, "09:33:00  signal:s3: no order. Not a setup."])
+    side = get(web, "/journal").body
+    assert "last pass failed" not in side and '<span class="good">●</span> Signal loop' in side
+    web.runner = Runner([*lines[:1], "reading 1 chat(s) from telegram:main", *lines[1:]])
+    assert "No signal sources" not in get(web, "/activity").body
+
+
+def test_the_chat_names_its_model_and_flags_a_missing_key(monkeypatch, tmp_path):
+    from opentrader.surfaces.chat import WebChat
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(
+        lambda c: None, str, resolve_model=lambda m, p: m or "anthropic:claude-sonnet-5-5"
+    )
+    web.models = ["anthropic:claude-sonnet-5-5", "ollama:qwen3.5"]
+    page = get(web, "/").body
+    assert '<span class="model">anthropic:claude-sonnet-5-5</span>' in page
+    assert "Default model" not in page and 'ANTHROPIC_API_KEY is not set">· no key' in page
+    assert 'label="anthropic:claude-sonnet-5-5 (no ANTHROPIC_API_KEY set)"' in page
+    assert '<option value="ollama:qwen3.5">' in page  # needs no key
+    data = __import__("json").loads(get(web, "/chat/log").body)
+    assert data["model"] == "anthropic:claude-sonnet-5-5" and data["nokey"] == "ANTHROPIC_API_KEY"
+    web.chat.configure("ollama:qwen3.5", None)
+    page = get(web, "/").body
+    assert '<span class="model">ollama:qwen3.5</span>' in page and 'class="nokey"' not in page
+
+
+def test_a_broker_that_wont_open_says_why_once(monkeypatch, tmp_path, capsys):
+    captured = []
+    monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
+    journal = str(tmp_path / "j.db")
+    (tmp_path / "ABC.csv").write_text(CSV)
+    data = ["--data", "csv", "--data-dir", str(tmp_path), "--no-signals"]
+    cli.main(["ui", "--journal", journal, *data, "--broker", "nope"])
+    monkeypatch.setattr(cli.UiConnectors, "RETRY", 0.0)  # tried again on every page
+    web = cli.build_ui(captured[-1], journal)
+    web.key, web.port = "k3y", 8700
+    capsys.readouterr()
+    for _ in range(3):
+        body = get(web, "/").body
+    assert "unknown connector &#x27;nope&#x27; (installed:" in body and "paper:main" in body
+    assert "see the terminal" not in body
+    err = capsys.readouterr().err
+    assert err.count("warning: no broker") == 1
+
+
+def test_an_unknown_symbol_says_so(monkeypatch, tmp_path):
+    from opentrader.models import AssistantTurn
+
+    web, _ = ui(monkeypatch, tmp_path, [AssistantTurn("hi")])
+    body = get(web, "/symbol?s=ZZZZ").body
+    assert "No data for ZZZZ. Check the symbol." in body and "KeyError" not in body
+    known = get(web, "/symbol?s=ABC").body
+    assert "No data for" not in known and "10.50" in known
+
+
+def test_a_long_outcome_is_cut_at_a_word_with_the_rest_in_a_tooltip(tmp_path):
+    web, journal, _ = app(tmp_path)
+    signal = manual_signal("s1", "AAPL", Side.BUY, NOW, source="web")
+    queue = SignalQueue(journal)
+    queue.submit(signal)
+    why = "The model said: " + "nothing to do here today because " * 6 + "Or finally"
+    queue.mark_handled(signal, why, [])
+    body = get(web, "/signals").body
+    from html import escape
+
+    assert f'<span title="{escape(why)}">' in body
+    cut = body.split(f'<span title="{escape(why)}">')[1].split("</span>")[0]
+    assert cut.endswith("…") and len(cut) <= 120 and cut[:-1].split()[-1] in why.split()
+
+
+def test_the_journal_puts_more_events_in_words(tmp_path):
+    from opentrader.journal import JournalEvent
+
+    def say(kind, payload):
+        return cli.summarize(JournalEvent(1, NOW, "s", kind, None, None, None, payload))
+
+    assert say("signal_failed", {"signal_id": "s1", "error": "LLMError: down"}) == (
+        "s1 failed: LLMError: down"
+    )
+    assert "refused it" in say("order_error", {"error": "insufficient buying power"})
+    assert say("job_run", {"job": "review", "tickets": [], "error": None}) == "review ran, no order"
+    assert "morning brief" in say("brief_sent", {"ref": "telegram:main"})
+    assert say("live_disabled", {"by": "cli"}) == "live trading off by cli"
+    for kind in ("session_start", "inbox_released", "notice_sent", "tv_alert_revoked"):
+        assert not say(kind, {"name": "x", "ref": "r", "model": "m"}).startswith("{"), kind
+
+
+def test_empty_pages_say_so(tmp_path):
+    web, _, _ = app(tmp_path)
+    assert "Nothing in the journal yet" in get(web, "/journal").body
+    assert "<th>When</th>" not in get(web, "/journal").body
+    report = get(web, "/report").body
+    assert "No closed trades yet in the last 30 days" in report and "<th>Trades</th>" not in report
+    assert "Nothing waiting" in get(web, "/inbox").body
+
+
+def test_results_mark_the_window_and_counts_read_right(tmp_path):
+    web, _, _ = app(tmp_path)
+    body = get(web, "/report?days=7").body
+    assert '<strong class="chosen" aria-current="page">7 days</strong>' in body
+    assert '<a href="/report?days=30">30 days</a>' in body
+    body = get(web, "/report?days=all").body
+    assert '<strong class="chosen" aria-current="page">all time</strong>' in body
+    from opentrader.surfaces.web import _count
+
+    assert _count(1, "closed trade") == "1 closed trade" and _count(0, "ticket") == "0 tickets"
+    web, _, _ = app(tmp_path, snapshot=desk_snapshot)
+    assert "Last 30 days: 0 closed trades" in get(web, "/").body
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_results_of_clicks_are_in_words(monkeypatch, tmp_path):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4, "rationale": "t", "stop_loss": 9}
+    turns = [
+        AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)),
+        AssistantTurn("Bought."),
+    ]
+    web, _ = ui(monkeypatch, tmp_path, turns, str(tmp_path / "paper.json"))
+    web.chat.send("buy 4 abc with a stop at 9")
+    assert wait_for(lambda: asks(web))
+    web.chat.answer(asks(web)[0].ask_id, True)
+    web.chat.join(5)
+    resp = post(web, "/positions/close", "symbol=ABC")
+    location = urllib.parse.unquote(dict(resp.headers)["Location"])
+    assert "Sold 4 ABC at 10.50. Cancelled its 1 exit order first." in location, location
+    assert "paper-" not in location
+    script = get(web, "/app.js").body
+    assert 'searchParams.delete("msg")' in script and "history.replaceState" in script
+
+
+def test_an_order_in_a_sentence():
+    from opentrader.core import Order, OrderStatus, OrderType
+    from opentrader.surfaces.web import _order_sentence
+
+    intent = OrderIntent("paper:main", Instrument("MSFT"), Side.BUY, D(5))
+    assert _order_sentence(Order("o1", intent, OrderStatus.FILLED, D(5), D("462.54"))) == (
+        "Bought 5 MSFT at 462.54."
+    )
+    stop = OrderIntent(
+        "paper:main", Instrument("MSFT"), Side.SELL, D(5), OrderType.STOP, stop_price=D(450)
+    )
+    assert _order_sentence(Order("o2", stop, OrderStatus.OPEN)) == (
+        "Order to sell 5 MSFT (stop 450) is open."
+    )
+    assert _order_sentence(Order("o2", stop, OrderStatus.CANCELED)) == (
+        "Cancelled the order to sell 5 MSFT (stop 450)."
+    )
+
+
+def test_charts_are_drawn_for_a_phone_too(tmp_path):
+    from opentrader.surfaces.charts import responsive_chart
+    from opentrader.surfaces.web import _CSS
+
+    days = [datetime(2026, 1, d + 1, tzinfo=UTC) for d in range(10)]
+    svg = responsive_chart(days, [D(100 + d) for d in range(10)], [("stop", D(98))])
+    assert svg.count("<svg") == 2 and 'class="chart good wide"' in svg
+    assert 'class="chart good narrow" viewBox="0 0 380 230"' in svg
+    assert ".chart.wide { display: none; } .chart.narrow { display: block; }" in _CSS
+
+
+def test_the_chat_is_a_sheet_on_a_phone(tmp_path):
+    from opentrader.surfaces.chat import WebChat
+    from opentrader.surfaces.web import _CSS
+
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str)
+    body = get(web, "/inbox").body
+    assert '<a href="#chat" class="chat-tab">' in body and 'id="chat"' in body
+    assert 'class="chats sheet-chats"' in body and 'action="/chat/send#chat"' in body
+    assert 'placeholder="Ask about a stock or a trade"' in body
+    assert ".chat:target { display: flex; }" in _CSS
+
+
+def _contrast(a, b):
+    def lum(h):
+        c = [int(h[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+    hi, lo = sorted((lum(a), lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_faint_text_meets_wcag_aa_in_both_themes():
+    import re
+
+    from opentrader.surfaces.web import _CSS
+
+    light, dark = re.findall(r":root \{([^}]*)\}", _CSS)[:2]
+    for theme in (light, dark):
+        colors = dict(re.findall(r"--([a-z-]+): (#[0-9a-f]{6})", theme))
+        for background in ("card", "side", "bg"):
+            assert _contrast(colors["faint"], colors[background]) >= 4.5, background
+        assert colors["focus"] != colors["accent-soft"]
+    assert "outline: 2px solid var(--focus)" in _CSS
+
+
+def test_screen_readers_hear_the_chat_and_the_inbox(tmp_path):
+    from opentrader.surfaces.chat import ChatState, Entry, WebChat
+    from opentrader.surfaces.web import _chat_log
+
+    web, journal, _ = app(tmp_path)
+    queue_ticket(journal)
+    body = get(web, "/journal").body
+    assert 'aria-label="1 ticket waiting"' in body
+    assert '<button class="small" aria-label="Open symbol">Go</button>' in body
+    web.chat = WebChat(lambda c: None, str)
+    assert 'id="log" aria-live="polite"' in get(web, "/").body
+    busy = ChatState(1, (Entry("you", "hi"),), True, None, False)
+    assert '<div class="typing" role="status"' in _chat_log(busy)
+
+
+def test_the_script_rests_while_the_tab_is_hidden_and_takes_one_click(tmp_path):
+    web, _, _ = app(tmp_path)
+    script = get(web, "/app.js").body
+    assert "if (document.hidden) return;" in script and '"visibilitychange"' in script
+    assert "f.dataset.sent" in script and "b.disabled = true" in script
+    # pages without the chat still get it, for the notes and the buttons
+    assert '<script src="/app.js"></script>' in get(web, "/inbox").body
+
+
+def test_the_chat_list_reads_a_file_again_only_when_it_changed(tmp_path, monkeypatch):
+    import os
+
+    from opentrader.surfaces.chat import ChatStore
+
+    store = ChatStore(tmp_path)
+    for n in range(3):
+        store.save(
+            {"id": f"{n:012x}", "title": f"chat {n}", "updated": NOW.isoformat(), "model": "m:x"}
+        )
+    reads = []
+    real = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: reads.append(self) or real(self))
+    assert [s.title for s in store.list()] != [] and len(reads) == 3
+    assert store.list()[0].model == "m:x"
+    assert len(reads) == 3  # nothing changed: nothing read
+    path = tmp_path / f"{1:012x}.json"
+    store.save({"id": f"{1:012x}", "title": "renamed", "updated": NOW.isoformat()})
+    os.utime(path, ns=(1, 1))
+    assert "renamed" in [s.title for s in store.list()] and len(reads) == 4
+    store.delete(f"{2:012x}")
+    assert len(store.list()) == 2

@@ -33,18 +33,29 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..backtest import STRATEGIES, BacktestError, BacktestStore, journal_signals, symbols_from
-from ..core.models import Account, Bar, Order, OrderType, Position, Quote, Side, Signal
+from ..core.models import (
+    Account,
+    Bar,
+    Order,
+    OrderStatus,
+    OrderType,
+    Position,
+    Quote,
+    Side,
+    Signal,
+)
 from ..core.options import describe_contract, multiplier, resolve_instrument, underlying_of
+from ..core.serialize import order_from_json
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import is_live_ref
 from ..journal import Journal, JournalEvent, trade_results
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
-from .charts import price_chart, sparkline
-from .chat import ChatState, ChatSummary, Entry, WebChat
+from .charts import responsive_chart, sparkline
+from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
 from .markdown import render as markdown
-from .runner import SignalRunner
+from .runner import RunnerState, SignalRunner
 
 COOKIE = "opentrader_ui"
 MAX_FORM = 8 * 1024
@@ -52,6 +63,9 @@ MAX_FORM = 8 * 1024
 SYMBOL = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|[A-Z0-9]{2,10}/USD)$")
 REPORT_DAYS = {"7": 7, "30": 30, "0": 0, "all": 0}
 QUIET_KINDS = {"model_turn", "tool_run", "session_start", "equity_snapshot"}
+# what the broker hooks say about an order, to put in words from the journal's record of it
+_ORDER_IS = re.compile(r"(?:Placed: |Closing \S+: )?[Oo]rder (\S+) is ([a-z_]+)\.")
+_ORDER_DONE = re.compile(r"^(?:Bought|Sold|Order to|Cancelled the order|The broker rejected)")
 
 
 @dataclass(frozen=True)
@@ -124,6 +138,7 @@ class WebApp:
         backtest: Callable[[BacktestRequest], str] | None = None,
         backtests: BacktestStore | None = None,
         broker_mode: Callable[[], str | None] | None = None,
+        automation_path: str | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
@@ -138,6 +153,7 @@ class WebApp:
         self.backtest = backtest
         self.backtests = backtests
         self.broker_mode = broker_mode
+        self.automation_path = automation_path
         self.inbox = Inbox(journal)
         self.signals = SignalQueue(journal)
         self.snapshot = snapshot
@@ -222,7 +238,8 @@ class WebApp:
                 "v": state.version,
                 "busy": state.busy,
                 "stopping": state.stopping,
-                "model": state.model,
+                "model": state.uses or state.model,
+                "nokey": missing_key(state.uses or state.model),
                 "html": _chat_log(state),
                 "halted": self.halt_path.exists(),  # so every page learns of a halt
             }
@@ -244,12 +261,33 @@ class WebApp:
         if self.chat is not None:
             state = self.chat.state()
             chats = self.chat.chats()
-            chat = _chat_pane(state, here, self.models, self.playbooks)
+            chat = _chat_pane(
+                state,
+                here,
+                self.models,
+                self.playbooks,
+                _chat_items(chats, self.chat, here, sheet=True),
+            )
         live = path in ("/", "/inbox", "/activity")
-        loop = self.runner.state().summary if self.runner is not None else None
+        loop = self.runner.state() if self.runner is not None else None
         mode = self.broker_mode() if self.broker_mode is not None else None
         side = _side(path, waiting, halted, chats, self.chat, here, loop, mode)
         return Response(200, _page(title, html, side=side, chat=chat, live=live))
+
+    def _order_words(self, text: str) -> str:
+        """A result in words: "Placed: order paper-1f2e is filled." becomes "Bought 5 MSFT
+        at 462.54.", from the order the journal recorded. Unchanged when it isn't known."""
+        m = _ORDER_IS.search(text)
+        if m is None:
+            return text
+        try:
+            events = self.journal.events(
+                kind="order", order_id=m.group(1), newest_first=True, limit=1
+            )
+            words = _order_sentence(order_from_json(events[0].payload["order"]))
+        except (IndexError, KeyError, TypeError, ValueError):
+            return text
+        return text[: m.start()] + words + text[m.end() :]
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
         if path in ("/inbox/approve", "/inbox/decline"):
@@ -257,16 +295,19 @@ class WebApp:
             item = self.inbox.get(ticket, self.journal.clock())
             if item is None:
                 return _back("/inbox", "That ticket isn't in the inbox.")
+            what = _order_text(item)
             if item.status != "pending":
-                return _back("/inbox", f"Nothing done: {ticket} is {item.status}.")
+                return _back("/inbox", f"Nothing done: that ticket ({what}) is {item.status}.")
             if path == "/inbox/decline":
                 done = self.inbox.decline(ticket, "web:local")
-                text = "Declined." if done else "Nothing done: it is being placed elsewhere."
-            else:
-                live = is_live_ref(item.intent.account_ref)
-                extra = {"live_ok": form.get("real_money") == "1"} if live else {}
-                text = self.place(item, "web:local", **extra)
-            return _back("/inbox", f"{ticket}: {text}")
+                text = (
+                    f"Declined {what}." if done else "Nothing done: it is being placed elsewhere."
+                )
+                return _back("/inbox", text)
+            live = is_live_ref(item.intent.account_ref)
+            extra = {"live_ok": form.get("real_money") == "1"} if live else {}
+            text = self._order_words(self.place(item, "web:local", **extra))
+            return _back("/inbox", text if _ORDER_DONE.match(text) else f"{what}: {text}")
         if path == "/halt":
             self.halt_path.parent.mkdir(parents=True, exist_ok=True)
             self.halt_path.touch()
@@ -284,13 +325,13 @@ class WebApp:
             done = self.runner.start() if path == "/signals/start" else self.runner.stop()
             return _back("/activity", done)
         if path == "/orders/cancel" and self.cancel is not None:
-            return _back(back, self.cancel(form.get("order", "")[:100]))
+            return _back(back, self._order_words(self.cancel(form.get("order", "")[:100])))
         if path == "/positions/close" and self.close is not None:
             symbol = form.get("symbol", "").strip().upper()
             if not SYMBOL.match(symbol):
                 return _back(back, "That isn't a symbol.")
             extra = {"live_ok": True} if form.get("real_money") == "1" else {}
-            return _back(f"/symbol?s={symbol}", self.close(symbol, **extra))
+            return _back(f"/symbol?s={symbol}", self._order_words(self.close(symbol, **extra)))
         if path.startswith("/chat/") and self.chat is not None:
             chat = self.chat
             if path == "/chat/send":
@@ -428,7 +469,7 @@ class WebApp:
         month = trade_results(self.journal, since=now - timedelta(days=30)).summary
         rate = f", {month.win_rate:.0f}% won" if month.win_rate is not None else ""
         parts.append(
-            f'<p class="muted">Last 30 days: {month.trades} closed trades{rate}, P&amp;L '
+            f'<p class="muted">Last 30 days: {_count(month.trades, "closed trade")}{rate}, P&amp;L '
             f'{_signed(month.pnl)}. <a href="/report">Results</a></p>'
         )
         return "Desk", "\n".join(parts)
@@ -491,7 +532,9 @@ class WebApp:
                         f"({move / prev:+.2%})</span>"
                     )
             parts.append(f'<div class="quote"><span class="big">{last:,.2f}</span> {change}</div>')
-        if data.error:
+        if data.error and last is None and not bars:
+            parts.append(_empty(data.error))
+        elif data.error:
             parts.append(f'<p class="muted">{escape(data.error)}</p>')
         levels: list[tuple[str, Decimal]] = []
         if position is not None:
@@ -503,7 +546,7 @@ class WebApp:
                 levels.append((f"{o.intent.side.value} limit", o.intent.limit_price))
         if bars:
             recent = bars[-130:]
-            chart = price_chart([b.ts for b in recent], [b.close for b in recent], levels[:5])
+            chart = responsive_chart([b.ts for b in recent], [b.close for b in recent], levels[:5])
             parts.append(f'<div class="card chartbox">{chart}</div>')
         if self.chat is not None:
             ask = (
@@ -581,10 +624,18 @@ class WebApp:
             since = (
                 state.started.astimezone(MARKET_TZ).strftime("%b %d %H:%M") if state.started else ""
             )
+            failed = state.last_failure
+            dot = "warn" if failed else "good"
+            last = (
+                f' <strong class="warn">The last pass failed: {escape(shorten(failed, 200))}'
+                "</strong>"
+                if failed
+                else ""
+            )
             head = (
-                f'<div class="bar"><span><span class="dot good"></span>The signal loop is '
+                f'<div class="bar"><span><span class="dot {dot}"></span>The signal loop is '
                 f"running (since {since} New York time). It reads your signal sources, hands "
-                "each signal to the agent and puts its orders in the inbox.</span>"
+                f"each signal to the agent and puts its orders in the inbox.{last}</span>"
                 '<form method="post" action="/signals/stop" class="switch">'
                 "<button>Stop the loop</button></form></div>"
             )
@@ -595,9 +646,23 @@ class WebApp:
                 '<form method="post" action="/signals/start" class="switch">'
                 '<button class="primary">Start the loop</button></form></div>'
             )
+        hint = ""
+        if state.no_sources:
+            where = escape(self.automation_path or "~/.opentrader/automation.toml")
+            hint = (
+                '<div class="card hint"><p><strong>No signal sources or jobs yet.</strong> The '
+                'loop still handles ideas queued on <a href="/signals">Signals</a>, from '
+                "<code>opentrader signal</code> and from TradingView alerts. To read trade calls "
+                f"from a chat or run a daily review, add an entry to <code>{where}</code> and "
+                'restart the loop:</p><pre>[[sources]]\nref = "telegram:main"\n'
+                'chats = ["-1001234567890"]\n\n[[jobs]]\nname = "morning-review"\n'
+                'at = "09:45"\nprompt = "Review my open positions."</pre>'
+                '<p class="muted"><code>opentrader chats telegram:main</code> lists the chat ids '
+                "a connector can read.</p></div>"
+            )
         lines = "\n".join(state.lines[-200:]) or "Nothing yet."
         zone = '<p class="muted">Times below are New York time.</p>'
-        return "Activity", head + zone + f'<pre class="console">{escape(lines)}</pre>'
+        return "Activity", head + hint + zone + f'<pre class="console">{escape(lines)}</pre>'
 
     def _inbox(self, query: dict[str, str]) -> tuple[str, str]:
         now = datetime.now(UTC)
@@ -608,9 +673,9 @@ class WebApp:
             "price moved more than 2% since the ticket.</p>"
         ]
         if not pending:
-            parts.append("<p>Nothing waiting.</p>")
+            parts.append(_empty("Nothing waiting. Tickets from signals and jobs show up here."))
         for item in pending:
-            parts.append(_ticket_card(item, now))
+            parts.append(self._ticket_card(item, now))
         done = [i for i in items if i.status != "pending"][-20:]
         if done:
             parts.append("<h2>Recent</h2>")
@@ -630,6 +695,51 @@ class WebApp:
             )
         return "Inbox", "\n".join(parts)
 
+    def _ticket_card(self, item: InboxItem, now: datetime) -> str:
+        """An inbox ticket as the chat shows tickets: price, cost, what it risks (also as a
+        share of the equity last recorded) and the risk checks it passed, then Approve and
+        Decline. Read from the journal only, so a slow broker can't hold up the inbox."""
+        i = item.intent
+        live = is_live_ref(i.account_ref)
+        checks = self.journal.events(kind="risk_check", ticket_id=item.ticket_id, limit=1)
+        equity_at = self.journal.events(
+            kind="equity_snapshot", account_ref=i.account_ref, newest_first=True, limit=1
+        )
+        equity = None
+        if equity_at:
+            try:
+                equity = Decimal(str(equity_at[0].payload["equity"]))
+            except (KeyError, InvalidOperation):
+                pass
+        card = order_card(
+            i,
+            item.ticket_id,
+            "live" if live else "paper",
+            est_price=item.est_price,
+            est_notional=item.est_notional,
+            checks=len(checks[0].payload.get("checks") or []) if checks else None,
+            equity=equity,
+            playbook=item.playbook,
+        )
+        left = int((item.expires_at - now).total_seconds() // 60)
+        expires = f"{left // 60}h {left % 60:02d}m" if left >= 60 else f"{left}m"
+        ticket = escape(item.ticket_id)
+        banner = (
+            f'<div class="live">LIVE: real money in {escape(i.account_ref)}</div>' if live else ""
+        )
+        return f"""
+<div class="tk inboxcard">{banner}{_card_body(card)}
+  <div class="muted from">From {escape(item.origin)} · expires in {expires}</div>
+  <div class="acts">
+  <form method="post" action="/inbox/approve" class="inline">
+    <input type="hidden" name="ticket" value="{ticket}">{_REAL_MONEY if live else ""}
+    <button class="primary">Approve</button>
+  </form>
+  <form method="post" action="/inbox/decline" class="inline">
+    <input type="hidden" name="ticket" value="{ticket}"><button>Decline</button>
+  </form></div>
+</div>"""
+
     def _signals(self, query: dict[str, str]) -> tuple[str, str]:
         handled = {
             e.payload["signal_id"]: e.payload for e in self.journal.events(kind="signal_handled")
@@ -644,7 +754,7 @@ class WebApp:
             outcome = "waiting for the signal loop"
             if done:
                 tickets = ", ".join(done.get("tickets") or [])
-                outcome = f"tickets {tickets}" if tickets else str(done.get("outcome", ""))[:120]
+                outcome = f"tickets {tickets}" if tickets else str(done.get("outcome", ""))
             rows.append(
                 [
                     _when(e.ts),
@@ -652,7 +762,7 @@ class WebApp:
                     escape(f"{s.get('side') or 'idea'} {s['instrument']['symbol']}"),
                     escape(plan),
                     escape(s.get("author") or ""),
-                    escape(outcome),
+                    _clipped(outcome, 120),
                 ]
             )
         form = """
@@ -669,7 +779,7 @@ class WebApp:
         table = (
             _table(["When", "Source", "Call", "Plan", "Author", "Outcome"], rows)
             if rows
-            else "<p>No signals yet.</p>"
+            else _empty("No signals yet. Queue an idea above, or connect a source on Activity.")
         )
         return "Signals", form + "<h2>Recent signals</h2>" + table
 
@@ -696,6 +806,13 @@ class WebApp:
             else '<a href="/journal?all=1">Show model turns and tool runs</a>'
         )
         head = f"<p>Everything for ticket {escape(ticket)}.</p>" if ticket else f"<p>{switch}</p>"
+        if not rows:
+            return "Journal", head + _empty(
+                f"Nothing recorded for ticket {ticket}."
+                if ticket
+                else "Nothing in the journal yet. Orders, signals, approvals and halts show up "
+                "here as they happen."
+            )
         return "Journal", head + _table(["When", "What", "Ticket", "Detail"], rows)
 
     def _report(self, query: dict[str, str]) -> tuple[str, str]:
@@ -707,14 +824,27 @@ class WebApp:
         pf = f"{s.profit_factor:.2f}" if s.profit_factor is not None else "-"
         avg_r = f"{s.average_r:+.2f}R" if s.average_r is not None else "-"
         window = f"the last {days} days" if since else "all time"
-        parts = [
-            f'<p>Results for {window}. <a href="/report?days=7">7 days</a> · '
-            '<a href="/report?days=30">30 days</a> · <a href="/report?days=0">all time</a></p>',
+        choices = " · ".join(
+            f'<strong class="chosen" aria-current="page">{name}</strong>'
+            if n == days
+            else f'<a href="/report?days={n}">{name}</a>'
+            for n, name in ((7, "7 days"), (30, "30 days"), (0, "all time"))
+        )
+        parts = [f'<p class="windows">Results for {window}. {choices}</p>']
+        if not s.trades:
+            parts.append(
+                _empty(
+                    f"No closed trades yet in {window}. A trade counts here once its position "
+                    "is closed."
+                )
+            )
+            return "Results", "\n".join(parts)
+        parts.append(
             _table(
                 ["Trades", "Won", "Win rate", "P&L", "Profit factor", "Average R"],
                 [[str(s.trades), str(s.wins), rate, _signed(s.pnl), pf, avg_r]],
-            ),
-        ]
+            )
+        )
         groups = results.by_playbook()
         if groups:
             parts.append("<h2>By playbook</h2>")
@@ -921,15 +1051,18 @@ _LOCKED = (
 )
 
 _CSS = """
-:root { --bg: #fbfbf9; --fg: #1c1c1a; --muted: #6e6d68; --faint: #9a9993; --line: #e6e5df;
+/* --faint is for small print: at least 4.5:1 on the cards, the page and the sidebar */
+:root { --bg: #fbfbf9; --fg: #1c1c1a; --muted: #6e6d68; --faint: #6c6b66; --line: #e6e5df;
   --card: #ffffff; --side: #f4f3ef; --hover: #ebeae4; --accent: #2f5bd3; --accent-soft: #e8eefc;
   --good: #1e7b45; --good-soft: #e6f4ea; --bad: #b42318; --bad-soft: #fdecea;
+  --warn: #9a5b00; --warn-soft: #fdf3e1; --focus: #2f5bd3;
   --shadow: 0 1px 2px rgba(20, 20, 18, .05), 0 1px 1px rgba(20, 20, 18, .03); }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #1b1b1a; --fg: #ecebe6; --muted: #a3a29b; --faint: #77766f; --line: #32322f;
+  :root { --bg: #1b1b1a; --fg: #ecebe6; --muted: #a3a29b; --faint: #93928b; --line: #32322f;
     --card: #222220; --side: #161615; --hover: #2c2c29; --accent: #8aa8f5;
     --accent-soft: #24304d; --good: #6fcf97; --good-soft: #1d3326; --bad: #f2877c;
-    --bad-soft: #3d2220; --shadow: none; } }
+    --bad-soft: #3d2220; --warn: #e0a54a; --warn-soft: #3a2e1a; --focus: #8aa8f5;
+    --shadow: none; } }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg);
@@ -968,6 +1101,7 @@ body { margin: 0; background: var(--bg); color: var(--fg);
   border-top: 1px solid var(--line); line-height: 1.8; }
 .status .loop { color: var(--muted); text-decoration: none; }
 .status .loop:hover { color: var(--fg); }
+.status .loop .why { color: var(--warn); }
 .console { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
   padding: 12px 14px; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
   white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; overflow-y: auto; }
@@ -998,10 +1132,11 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
 .spark { display: block; margin-top: 4px; }
 .spark.good, .chart.good { color: var(--good); } .spark.bad, .chart.bad { color: var(--bad); }
 .chart { display: block; }
+.chart.narrow { display: none; }
 .chart .line { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
 .chart .area { fill: currentColor; opacity: .08; }
 .chart .grid { stroke: var(--line); stroke-width: 1; }
-.chart .axis { fill: var(--faint); font-size: 11px; }
+.chart .axis { fill: var(--muted); font-size: 11px; }
 .chart .level { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 4; }
 .chart .level-label { fill: var(--muted); font-size: 11px; paint-order: stroke;
   stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
@@ -1030,6 +1165,11 @@ td .sym { font-weight: 600; text-decoration: none; color: var(--fg); }
 td .sym:hover { color: var(--accent); }
 .empty { color: var(--muted); background: var(--card); border: 1px dashed var(--line);
   border-radius: 12px; padding: 18px; text-align: center; }
+.hint p:first-child { margin-top: 0; }
+.hint pre { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: var(--hover);
+  border-radius: 8px; padding: 8px 10px; overflow-x: auto; }
+.windows .chosen { color: var(--fg); border-bottom: 2px solid var(--accent); }
+.dot.warn { color: var(--warn); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
   padding: 14px 16px; margin: 10px 0; box-shadow: var(--shadow); }
 .card .order { font-weight: 600; } .muted { color: var(--muted); font-size: 13px; }
@@ -1038,7 +1178,7 @@ td .sym:hover { color: var(--accent); }
 .halted { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad);
   border-radius: 10px; padding: 9px 14px; margin: 0 0 16px; }
 .halted a { color: inherit; font-weight: 600; }
-.good { color: var(--good); } .bad { color: var(--bad); }
+.good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
 button { font: inherit; font-size: 13.5px; padding: 6px 14px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
 button:hover { border-color: var(--faint); }
@@ -1054,8 +1194,10 @@ form.inline { display: inline; }
 label { display: flex; flex-direction: column; font-size: 12.5px; color: var(--muted); gap: 3px; }
 input, select, textarea { font: inherit; padding: 6px 10px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--card); color: var(--fg); }
-input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft);
-  border-color: var(--accent); }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus);
+  outline-offset: 1px; border-color: var(--accent); }
+a:focus-visible, button:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
 code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; background: var(--hover);
   border-radius: 4px; padding: 1px 4px; }
 /* right: the chat */
@@ -1118,24 +1260,46 @@ label.live input { margin-right: 6px; }
 .tk form { display: flex; gap: 8px; margin: 0; }
 .tk pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px;
   font: 12.5px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+.tk.inboxcard { background: var(--card); box-shadow: var(--shadow); margin: 10px 0;
+  padding: 14px 16px; max-width: 620px; }
+.tk .from { margin: 0 0 10px; }
+.tk .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.tk .acts form.inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.nokey { color: var(--warn); }
+.nokey-note { color: var(--warn); font-size: 12.5px; margin: 0; }
+.side nav a.chat-tab, .chat-close, .sheet-list { display: none; }
 .compose { padding: 10px 12px 12px; }
 .compose .box { display: flex; gap: 8px; align-items: flex-end; border: 1px solid var(--line);
   border-radius: 14px; padding: 6px 6px 6px 12px; background: var(--bg); }
-.compose .box:focus-within { border-color: var(--accent); }
+.compose .box:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
 .compose textarea { flex: 1; resize: none; min-height: 40px; max-height: 200px; border: 0;
   background: none; padding: 6px 0; outline: none; }
 .compose .hint { color: var(--faint); font-size: 11.5px; margin: 5px 4px 0; }
 .compose .said { color: var(--bad); font-size: 12.5px; margin: 0 4px 6px; }
 @media (max-width: 1250px) { .app { grid-template-columns: 200px minmax(0, 1fr) 360px; } }
+/* a narrow screen: the sidebar becomes a bar on top, and the chat a full-screen sheet that
+   the Chat tab opens (#chat) and Close shuts, with the saved chats in a list at its top */
 @media (max-width: 900px) {
   .app { display: block; height: auto; }
   .side { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px;
     border-right: none; border-bottom: 1px solid var(--line); padding: 10px 8px; }
   .side nav { flex-direction: row; flex-wrap: wrap; }
-  .side nav a { width: auto; }
-  .section, .chats, .status { display: none; }
+  .side nav a { width: auto; gap: 6px; }
+  .section, .side .chats, .status { display: none; }
   .center { overflow: visible; padding: 18px 16px; }
-  .chat { border-left: none; border-top: 1px solid var(--line); height: 88vh; } }
+  .side nav a.chat-tab { display: flex; background: var(--accent); color: var(--card);
+    font-weight: 600; }
+  .chat { display: none; position: fixed; inset: 0; z-index: 30; border-left: none;
+    height: 100%; height: 100dvh; }
+  .chat:target { display: flex; }
+  .chat-close { display: inline-block; margin-left: auto; font-size: 13px; }
+  .sheet-list { display: block; border-bottom: 1px solid var(--line); padding: 6px 12px; }
+  .sheet-list summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  .sheet-list .chats { max-height: 40vh; overflow-y: auto; padding: 6px 0; }
+  .sheet-list .chats button { display: flex; width: 100%; padding: 8px 10px; border: 0;
+    border-radius: 8px; background: none; color: var(--fg); text-align: left; }
+  .sheet-list .chats .here button { background: var(--hover); font-weight: 600; }
+  .chat-head .settings form { right: 0; } }
 /* a phone: each table row becomes a card, every column on its own line beside its name, so
    nothing (Close, Cancel, P&L) sits off-screen to the right */
 @media (max-width: 640px) {
@@ -1151,7 +1315,9 @@ label.live input { margin-right: 6px; }
     font-size: 12.5px; text-align: left; }
   .table.stack td[data-label=""] { justify-content: flex-end; }
   .table.stack td[data-label=""]::before { content: none; }
-  .table.stack td:empty { display: none; } }
+  .table.stack td:empty { display: none; }
+  .chart.wide { display: none; } .chart.narrow { display: block; }
+  .tk dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 """
 
 _NAV = [
@@ -1169,7 +1335,9 @@ _NAV = [
 # agent works, and refresh the open page now and then. Every page works without it. A
 # message the UI refuses (the chat is busy, or used its budget) goes back in the box, with
 # the reason under it. The chat poll also carries the kill switch, so a halt set from the
-# CLI or Telegram shows on any open page.
+# CLI or Telegram shows on any open page. A note after an action (?msg=) is dropped from the
+# address, so a reload or a refresh doesn't show it again; buttons that post a form are
+# disabled after the first click; and nothing polls while the tab is hidden.
 _SCRIPT = r"""(() => {
   const log = document.getElementById("log");
   const form = document.getElementById("compose");
@@ -1178,7 +1346,15 @@ _SCRIPT = r"""(() => {
   let version = log ? log.dataset.v : null;
   let busy = log ? log.dataset.busy === "1" : false;
   let timer = null;
+  let refreshed = Date.now();
   const open = new Set();
+
+  // the note is on the page now; keep it out of the address, history and later refreshes
+  const url = new URL(location.href);
+  if (url.searchParams.has("msg")) {
+    url.searchParams.delete("msg");
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }
 
   const said = document.getElementById("said");
   const say = (text) => { if (said) { said.textContent = text || ""; said.hidden = !text; } };
@@ -1195,14 +1371,19 @@ _SCRIPT = r"""(() => {
   }
 
   async function refreshCenter() {
+    refreshed = Date.now();
     if (!center || center.contains(document.activeElement)) return;
     try {
       const r = await fetch(location.pathname + location.search, {headers});
       if (!r.ok) return;
       const doc = new DOMParser().parseFromString(await r.text(), "text/html");
       const fresh = doc.querySelector(".center");
-      if (fresh) center.innerHTML = fresh.innerHTML;
-      for (const part of [".side nav", ".chats", ".side .status", ".brand"]) {
+      if (fresh) {
+        const note = fresh.querySelector(".flash");
+        if (note) note.remove();
+        center.innerHTML = fresh.innerHTML;
+      }
+      for (const part of [".side nav", ".side .chats", ".sheet-chats", ".side .status", ".brand"]) {
         const fresh = doc.querySelector(part), here = document.querySelector(part);
         if (fresh && here) here.innerHTML = fresh.innerHTML;
       }
@@ -1223,8 +1404,17 @@ _SCRIPT = r"""(() => {
     } else if (!on && banner) banner.remove();
   }
 
+  function model(name, nokey) {
+    const label = document.querySelector(".settings summary .model");
+    if (name && label) label.textContent = name;
+    const flag = document.querySelector(".settings summary .nokey");
+    if (flag) flag.hidden = !nokey;
+  }
+
   async function poll() {
     clearTimeout(timer);
+    timer = null;
+    if (document.hidden) return;  // picked up again when the tab shows
     try {
       const r = await fetch("/chat/log", {headers});
       if (r.ok) {
@@ -1241,8 +1431,7 @@ _SCRIPT = r"""(() => {
           });
           version = String(s.v);
           if (follow) toBottom();
-          const label = document.querySelector(".settings summary");
-          if (s.model && label) label.textContent = s.model;
+          model(s.model, s.nokey);
         }
         const settled = busy && !s.busy;
         busy = s.busy;
@@ -1250,7 +1439,8 @@ _SCRIPT = r"""(() => {
         if (settled) setTimeout(refreshCenter, 300);  // after the chat is saved
       }
     } catch (e) {}
-    timer = setTimeout(poll, busy ? 800 : 5000);
+    clearTimeout(timer);
+    if (!document.hidden) timer = setTimeout(poll, busy ? 800 : 5000);
   }
 
   // Resolves to what the UI said back: "" when it took the message, else why not.
@@ -1264,7 +1454,7 @@ _SCRIPT = r"""(() => {
     } catch (e) {
       msg = "Couldn't reach the UI. Is opentrader ui still running?";
     }
-    poll();
+    if (log) poll();
     return msg;
   }
 
@@ -1334,14 +1524,40 @@ _SCRIPT = r"""(() => {
     buttons(log.dataset.stopping === "1");
     poll();
   }
-  if (center && center.dataset.live === "1") setInterval(refreshCenter, 30000);
+
+  // Every other form that posts loads a new page: one click is enough. Its buttons are
+  // disabled once the browser has read the form (so the clicked button's value still goes),
+  // and a second submit before the page changes is dropped.
+  document.addEventListener("submit", (e) => {
+    const f = e.target;
+    if (e.defaultPrevented || (f.method || "").toLowerCase() !== "post") return;
+    if (f.dataset.sent) { e.preventDefault(); return; }
+    f.dataset.sent = "1";
+    setTimeout(() => f.querySelectorAll("button").forEach((b) => { b.disabled = true; }), 0);
+  });
+  // a page shown again from the back/forward cache gets its buttons back
+  window.addEventListener("pageshow", (e) => {
+    if (!e.persisted) return;
+    document.querySelectorAll("form[data-sent]").forEach((f) => {
+      delete f.dataset.sent;
+      f.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+    });
+  });
+
+  const live = center && center.dataset.live === "1";
+  if (live) setInterval(() => { if (!document.hidden) refreshCenter(); }, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    if (log && !timer) poll();
+    if (live && Date.now() - refreshed > 30000) refreshCenter();
+  });
 })();
 """
 
 
 def _page(title: str, body: str, *, side: str = "", chat: str = "", live: bool = False) -> str:
     solo = "" if side else " solo"
-    script = '<script src="/app.js"></script>' if chat else ""
+    script = '<script src="/app.js"></script>' if chat or side else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
@@ -1353,6 +1569,7 @@ def _page(title: str, body: str, *, side: str = "", chat: str = "", live: bool =
 
 
 _NO_CHATS = '<li class="muted none">None yet</li>'
+_SHEET = "#chat"  # on a phone, a chat form's redirect comes back to the open chat sheet
 _HALTED = (
     '<div class="halted" role="alert"><strong>Trading is halted.</strong> Every new order is '
     'blocked until you resume trading on the <a href="/">Desk</a>.</div>'
@@ -1366,46 +1583,37 @@ def _side(
     chats: Sequence[ChatSummary] = (),
     chat: WebChat | None = None,
     back: str = "/",
-    loop: str | None = None,
+    loop: RunnerState | None = None,
     mode: str | None = None,
 ) -> str:
     links = []
     for href, name in _NAV:
-        badge = f'<span class="badge">{waiting}</span>' if href == "/inbox" and waiting else ""
-        cls = ' class="here"' if href == here else ""
+        badge = ""
+        if href == "/inbox" and waiting:
+            label = f"{_count(waiting, 'ticket')} waiting"
+            badge = f'<span class="badge" aria-label="{label}" title="{label}">{waiting}</span>'
+        cls = ' class="here" aria-current="page"' if href == here else ""
         links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')
+    if chat is not None:  # on a phone the chat is a sheet over the page; this opens it
+        links.append('<a href="#chat" class="chat-tab"><span>Chat</span></a>')
     status = (
         '<span class="bad">● Trading halted</span>'
         if halted
         else '<span class="good">●</span> Trading allowed'
     )
     if loop is not None:
-        tone = "good" if loop == "running" else "bad"
-        word = "running" if loop == "running" else ("off" if loop == "off" else "stopped")
-        status += (
-            f'<br><a href="/activity" class="loop" title="{escape(loop)}">'
-            f'<span class="{tone}">●</span> Signal loop {word}</a>'
-        )
+        status += "<br>" + _loop_status(loop)
     search = (
-        '<form method="get" action="/symbol" class="search"><input name="s" '
-        'placeholder="Symbol" maxlength="10" aria-label="Open a symbol" '
-        'autocomplete="off"></form>'
+        '<form method="get" action="/symbol" class="search" role="search"><input name="s" '
+        'placeholder="Symbol" maxlength="10" aria-label="Symbol to open" '
+        'autocomplete="off"><button class="small" aria-label="Open symbol">Go</button></form>'
     )
     convo = ""
     if chat is not None:
-        current = chat.state().chat_id
-        back_field = f'<input type="hidden" name="back" value="{escape(back)}">'
-        items = "".join(
-            f"<li{' class=here' if c.chat_id == current else ''}>"
-            f'<form method="post" action="/chat/open">{back_field}'
-            f'<input type="hidden" name="id" value="{escape(c.chat_id)}">'
-            f'<button title="{escape(c.title)}"><span>{escape(c.title)}</span></button></form></li>'
-            for c in chats
-        )
         convo = (
             '<div class="section"><span>Chats</span><form method="post" action="/chat/new">'
-            f'{back_field}<button class="small">New</button></form></div>'
-            f'<ul class="chats">{items or _NO_CHATS}</ul>'
+            f'{_back_field(back)}<button class="small">New</button></form></div>'
+            f'<ul class="chats">{_chat_items(chats, chat, back)}</ul>'
         )
     pill = (
         f'<span class="pill {"live" if mode == "live" else ""}">{escape(mode)}</span>'
@@ -1418,39 +1626,117 @@ def _side(
     )
 
 
+def _loop_status(loop: RunnerState) -> str:
+    """The signal loop in the sidebar: running (and whether its last pass worked), off or
+    stopped."""
+    summary = loop.summary
+    if summary == "running":
+        failed = loop.last_failure
+        if failed:
+            return (
+                f'<a href="/activity" class="loop" title="{escape(shorten(failed, 300))}">'
+                '<span class="warn">●</span> Signal loop running, last pass failed: '
+                f'<span class="why">{escape(shorten(failed, 60))}</span></a>'
+            )
+        return (
+            '<a href="/activity" class="loop" title="running">'
+            '<span class="good">●</span> Signal loop running</a>'
+        )
+    word = "off" if summary == "off" else "stopped"
+    return (
+        f'<a href="/activity" class="loop" title="{escape(summary)}">'
+        f'<span class="bad">●</span> Signal loop {word}</a>'
+    )
+
+
+def _back_field(back: str) -> str:
+    return f'<input type="hidden" name="back" value="{escape(back)}">'
+
+
+def _chat_items(chats: Sequence[ChatSummary], chat: WebChat, back: str, sheet: bool = False) -> str:
+    """The saved chats, each a button that opens it. In the phone's chat sheet (`sheet`)
+    the forms come back to the sheet: a redirect keeps the action's #chat."""
+    current = chat.state().chat_id
+    to = _SHEET if sheet else ""
+    items = "".join(
+        f"<li{' class=here' if c.chat_id == current else ''}>"
+        f'<form method="post" action="/chat/open{to}">{_back_field(back)}'
+        f'<input type="hidden" name="id" value="{escape(c.chat_id)}">'
+        f'<button title="{escape(c.title)}"><span>{escape(c.title)}</span></button></form></li>'
+        for c in chats
+    )
+    return items or _NO_CHATS
+
+
 def _chat_pane(
-    state: ChatState, back: str, models: Sequence[str] = (), playbooks: Sequence[str] = ()
+    state: ChatState,
+    back: str,
+    models: Sequence[str] = (),
+    playbooks: Sequence[str] = (),
+    chats: str = "",
 ) -> str:
-    model = escape(state.model) if state.model else "Default model"
-    back_field = f'<input type="hidden" name="back" value="{escape(back)}">'
-    options = "".join(f'<option value="{escape(m)}">' for m in models)
+    """The chat. `chats` is the list of saved chats (HTML), shown in the pane on a phone,
+    where the sidebar's list doesn't fit."""
+    uses = state.uses or state.model
+    nokey = missing_key(uses)
+    model = escape(uses) if uses else "Default model"
+    flag = (
+        f' <span class="nokey" title="{escape(nokey)} is not set">· no key</span>' if nokey else ""
+    )
+    back_field = _back_field(back)
+
+    def option(m: str) -> str:
+        key = missing_key(m)
+        label = f' label="{escape(m)} (no {escape(key)} set)"' if key else ""
+        return f'<option value="{escape(m)}"{label}>'
+
+    options = "".join(option(m) for m in models)
     books = '<option value="">No playbook</option>' + "".join(
         f"<option{' selected' if p == state.playbook else ''}>{escape(p)}</option>"
         for p in playbooks
     )
-    settings = f"""<details class="settings"><summary>{model}</summary>
-    <form method="post" action="/chat/settings">{back_field}
+    warn = (
+        f'<p class="nokey-note">{escape(uses or "")} needs {escape(nokey)}, which isn\'t '
+        "set: replies will fail. Set it before starting <code>opentrader ui</code>, or pick "
+        "another model.</p>"
+        if nokey
+        else ""
+    )
+    settings = f"""<details class="settings"><summary title="The model the next reply uses">\
+<span class="model">{model}</span>{flag}</summary>
+    <form method="post" action="/chat/settings{_SHEET}">{back_field}
       <label>Model <input name="model" list="models" value="{escape(state.model or "")}"
-        placeholder="provider:model" maxlength="100" autocomplete="off"></label>
+        placeholder="{escape(uses or "provider:model")}" maxlength="100"
+        autocomplete="off"></label>
       <datalist id="models">{options}</datalist>
+      {warn}
       <label>Playbook <select name="playbook">{books}</select></label>
       <button class="primary">Use for this chat</button>
       <span class="muted">The chat keeps its history when you switch. New chat starts on the
         default again.</span>
     </form></details>"""
+    sheet_chats = (
+        f'<details class="sheet-list"><summary>Chats</summary><ul class="chats sheet-chats">'
+        f"{chats}</ul></details>"
+        if chats
+        else ""
+    )
     return f"""
-<section class="chat" aria-label="Chat with the agent">
+<section class="chat" id="chat" aria-label="Chat with the agent">
   <div class="chat-head"><strong>Agent</strong>{settings}
-    <form method="post" action="/chat/new">{back_field}<button class="small">New chat</button>
-    </form></div>
-  <div class="log" id="log" data-v="{state.version}" data-busy="{int(state.busy)}"
-    data-stopping="{int(state.stopping)}">{_chat_log(state)}</div>
-  <form method="post" action="/chat/send" class="compose" id="compose">{back_field}
+    <form method="post" action="/chat/new{_SHEET}">{
+        back_field
+    }<button class="small">New chat</button>
+    </form><a href="#" class="chat-close" aria-label="Close the chat">Close</a></div>
+  {sheet_chats}
+  <div class="log" id="log" aria-live="polite" data-v="{state.version}"
+    data-busy="{int(state.busy)}" data-stopping="{int(state.stopping)}">{_chat_log(state)}</div>
+  <form method="post" action="/chat/send{_SHEET}" class="compose" id="compose">{back_field}
     <div class="said" id="said" role="status" hidden></div>
     <div class="box"><textarea name="text" rows="1" maxlength="4000" required
-      placeholder="Ask about a stock, your positions, or a trade"></textarea>
+      aria-label="Message to the agent" placeholder="Ask about a stock or a trade"></textarea>
     <button class="primary send"{" hidden" if state.busy else ""}>Send</button>
-    <button class="stop" formaction="/chat/stop" formnovalidate{
+    <button class="stop" formaction="/chat/stop{_SHEET}" formnovalidate{
         "" if state.busy else " hidden"
     }>Stop</button></div>
     <div class="hint">Enter to send, Shift+Enter for a new line. Orders wait for your Approve.</div>
@@ -1489,7 +1775,7 @@ def _chat_log(state: ChatState) -> str:
     if state.busy:
         label = "Stopping" if state.stopping else "Working"
         parts.append(
-            f'<div class="typing" aria-label="{label}">'
+            f'<div class="typing" role="status" aria-label="{label}">'
             "<span></span><span></span><span></span></div>"
         )
     return "".join(parts)
@@ -1511,7 +1797,7 @@ def _chat_entry(e: Entry) -> str:
             ask = escape(e.ask_id or "")
             live = _REAL_MONEY if (e.card or {}).get("live") else ""
             action = (
-                '<form method="post" action="/chat/answer" class="answer">'
+                f'<form method="post" action="/chat/answer{_SHEET}" class="answer">'
                 f'<input type="hidden" name="ask" value="{ask}">{live}'
                 '<button class="primary" name="yes" value="1">Approve</button>'
                 '<button name="yes" value="0">Decline</button></form>'
@@ -1527,9 +1813,11 @@ _REAL_MONEY = (
 
 
 def _ticket_body(e: Entry) -> str:
-    c = e.card
-    if not c:
-        return f"<pre>{escape(e.text)}</pre>"
+    return _card_body(e.card) if e.card else f"<pre>{escape(e.text)}</pre>"
+
+
+def _card_body(c: dict[str, str]) -> str:
+    """A ticket card's head, order, figures and checks (see `chat.order_card`)."""
     side = c["side"]
     facts = [
         ("Price", c.get("price")),
@@ -1667,7 +1955,7 @@ def _backtest_result(d: dict[str, Any]) -> str:
         dates = [datetime.fromisoformat(day) for day, _ in curve]
         values = [Decimal(str(v)) for _, v in curve]
         start_eq = Decimal(str(d.get("starting_equity") or values[0]))
-        chart = price_chart(dates, values, [("start", start_eq)])
+        chart = responsive_chart(dates, values, [("start", start_eq)])
         parts.append(f'<div class="card chartbox">{chart}</div>')
     facts = []
     if d.get("sized_by"):
@@ -1830,37 +2118,6 @@ def _orders(orders: Sequence[Order], back: str) -> str:
     return _table(head, rows, num=(2,))
 
 
-def _ticket_card(item: InboxItem, now: datetime) -> str:
-    i = item.intent
-    left = int((item.expires_at - now).total_seconds() // 60)
-    expires = f"{left // 60}h {left % 60:02d}m" if left >= 60 else f"{left}m"
-    stops = ", ".join(
-        f"{name} {value}"
-        for name, value in (("stop-loss", i.stop_loss), ("take-profit", i.take_profit))
-        if value is not None
-    )
-    est = f", about {_money(item.est_notional)}" if item.est_notional is not None else ""
-    why = f"<p>Why: {escape(i.rationale)}</p>" if i.rationale else ""
-    ticket = escape(item.ticket_id)
-    live = is_live_ref(i.account_ref)
-    return f"""
-<div class="card">
-  {'<div class="live">LIVE: real money in ' + escape(i.account_ref) + "</div>" if live else ""}
-  <div class="order">{escape(_order_text(item))}{est}</div>
-  <div class="muted">{escape(stops)}{" · " if stops else ""}from {escape(item.origin)}
-    {f" · {escape(item.playbook)} playbook" if item.playbook else ""} · {ticket}
-    · expires in {expires}</div>
-  {why}
-  <form method="post" action="/inbox/approve" class="inline">
-    <input type="hidden" name="ticket" value="{ticket}">{_REAL_MONEY if live else ""}
-    <button class="primary">Approve</button>
-  </form>
-  <form method="post" action="/inbox/decline" class="inline">
-    <input type="hidden" name="ticket" value="{ticket}"><button>Decline</button>
-  </form>
-</div>"""
-
-
 def _order_text(item: InboxItem) -> str:
     i = item.intent
     how = f"limit {i.limit_price}" if i.limit_price is not None else i.order_type.value
@@ -1955,3 +2212,47 @@ def _back(path: str, message: str) -> Response:
     joiner = "&" if "?" in path else "?"
     location = f"{path}{joiner}msg={quote(message)}" if message else path
     return Response(303, "", (("Location", location),))
+
+
+def _count(n: int, noun: str) -> str:
+    """ "1 ticket", "2 tickets"."""
+    return f"{n} {noun}{'s' * (n != 1)}"
+
+
+def _clipped(text: str, limit: int) -> str:
+    """`text` shortened at a word, with all of it in a tooltip."""
+    short = shorten(text, limit)
+    if short == " ".join(text.split()):
+        return escape(short)
+    return f'<span title="{escape(text)}">{escape(short)}</span>'
+
+
+def _order_sentence(o: Order) -> str:
+    """An order in a sentence: "Bought 5 MSFT at 462.54.", "Order to sell 4 ABC (stop 9)
+    is open."."""
+    i = o.intent
+    buy = i.side == Side.BUY
+    qty = f"{i.quantity.normalize():f}"
+    what = f"{qty} {describe_contract(i.instrument)}"
+    price = f"{o.avg_fill_price:,.2f}" if o.avg_fill_price is not None else None
+    if o.status == OrderStatus.FILLED:
+        at = f" at {price}" if price else ""
+        return f"{'Bought' if buy else 'Sold'} {what}{at}."
+    if o.status == OrderStatus.PARTIALLY_FILLED:
+        done = f"{o.filled_quantity.normalize():f}"
+        at = f", at {price}" if price else ""
+        verb = "Bought" if buy else "Sold"
+        return f"{verb} {done} of {what} so far{at}; the rest is still open."
+    how = {
+        OrderType.LIMIT: f" (limit {i.limit_price})",
+        OrderType.STOP: f" (stop {i.stop_price})",
+        OrderType.STOP_LIMIT: f" (stop {i.stop_price} limit {i.limit_price})",
+    }.get(i.order_type, "")
+    order = f"the order to {i.side.value} {what}{how}"
+    if o.status == OrderStatus.CANCELED:
+        return f"Cancelled {order}."
+    if o.status == OrderStatus.REJECTED:
+        return f"The broker rejected {order}."
+    if o.status == OrderStatus.EXPIRED:
+        return f"{order[0].upper()}{order[1:]} expired."
+    return f"Order to {i.side.value} {what}{how} is {o.status.value}."

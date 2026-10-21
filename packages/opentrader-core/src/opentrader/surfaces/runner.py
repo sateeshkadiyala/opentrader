@@ -15,6 +15,7 @@ every second that its parent is still the UI.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -30,6 +31,11 @@ from ..governance.calendar import MARKET_TZ
 KEEP_LINES = 300
 PARENT_ENV = "OPENTRADER_PARENT_PID"  # set for the child: the UI's process id
 PR_SET_PDEATHSIG = 1
+# what `opentrader run` prints for each signal or job it handled: "09:31:02  signal:s1: ..."
+_OUTCOME = re.compile(
+    r"^\d\d:\d\d:\d\d  (?P<origin>\S+): (?:failed, (?P<error>.*)|.*waiting in `opentrader inbox`"
+    r"|no order.*)$"
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,29 @@ class RunnerState:
             return "off"
         said = [line for line in self.lines if line.strip() and not line.startswith("---")]
         return f"stopped: {said[-1]}" if said else f"stopped (exit {self.exit_code})"
+
+    def _this_run(self) -> tuple[str, ...]:
+        starts = [i for i, line in enumerate(self.lines) if line.startswith("--- started")]
+        return self.lines[starts[-1] :] if starts else self.lines
+
+    @property
+    def last_failure(self) -> str | None:
+        """Why the latest signal or job the loop handled failed; None when it worked, or
+        when nothing has been handled yet in this run."""
+        for line in reversed(self._this_run()):
+            m = _OUTCOME.match(line)
+            if m:
+                error = m.group("error")
+                return None if error is None else (error.strip() or "no reason given")
+        return None
+
+    @property
+    def no_sources(self) -> bool:
+        """The loop started with no chat sources and no jobs: it only handles signals typed
+        in, sent by `opentrader signal` or by a webhook."""
+        lines = self._this_run()
+        none = any("signals and jobs (none)" in line for line in lines)
+        return none and not any(line.startswith("reading ") for line in lines)
 
 
 class SignalRunner:
