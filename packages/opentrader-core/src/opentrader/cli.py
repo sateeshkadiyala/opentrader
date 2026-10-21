@@ -44,6 +44,7 @@ from .connectors import (
     ConnectorRegistry,
     KeychainUnavailableError,
     MissingCredentialsError,
+    UnknownConnectorError,
     credential_sources,
     forget_credentials,
     require_keychain,
@@ -200,18 +201,27 @@ def open_connectors(
     data_dir: str | None,
     paper_state: str | None,
     broker_ref: str = DEFAULT_BROKER,
+    problems: list[str] | None = None,
 ) -> tuple[MarketDataPort | None, BrokerPort | None]:
     """Open the market data feed and the broker. A `:live` broker ref opens a real-money
     account, whose orders stay blocked until `opentrader live enable` turns it on.
 
     With no data feed named, a broker that also serves market data (Alpaca) is used for both;
-    otherwise the default feed is Yahoo Finance.
+    otherwise the default feed is Yahoo Finance. What couldn't be opened, and how to fix it,
+    goes to `problems` when given (the web UI shows it), else to stderr.
     """
+
+    def warn(text: str) -> None:
+        if problems is None:
+            print(f"warning: {text}", file=sys.stderr)
+        else:
+            problems.append(text)
+
     connectors = connector_registry()
     try:
         broker_desc = connectors.get(ConnectorRef.parse(broker_ref).connector).descriptor
     except Exception as exc:
-        print(f"warning: no broker ({exc}); trading is off", file=sys.stderr)
+        warn(f"no broker ({connector_problem(broker_ref, exc)}); trading is off")
         broker_desc = None
     if data_ref is None:
         serves_data = broker_desc is not None and Port.MARKET_DATA in broker_desc.ports
@@ -219,7 +229,7 @@ def open_connectors(
     try:
         data = _open(connectors, data_ref, {"directory": data_dir} if data_dir else {})
     except Exception as exc:
-        print(f"warning: no market data ({exc}); quotes and trading are off", file=sys.stderr)
+        warn(f"no market data ({connector_problem(data_ref, exc)}); quotes and trading are off")
         return None, None
     if broker_desc is None:
         return data, None
@@ -229,9 +239,20 @@ def open_connectors(
     try:
         broker = _open(connectors, broker_ref, explicit, market_data=data)
     except Exception as exc:
-        print(f"warning: could not open {broker_ref} ({exc}); trading is off", file=sys.stderr)
+        warn(f"could not open {broker_ref} ({connector_problem(broker_ref, exc)}); trading is off")
         return data, None
     return data, broker
+
+
+def connector_problem(ref: str, exc: BaseException) -> str:
+    """Why `ref` couldn't be opened, and what fixes it."""
+    if isinstance(exc, UnknownConnectorError):
+        return f"{exc.args[0] if exc.args else exc}; name an installed one, such as paper:main"
+    if isinstance(exc, MissingCredentialsError):
+        return f"{exc}; or run `opentrader connect {ref}`"
+    if isinstance(exc, ValueError) and "invalid connector ref" in str(exc):
+        return f"{exc}; for example alpaca:paper or paper:main"
+    return f"{type(exc).__name__}: {exc}; check it with `opentrader connectors --check {ref}`"
 
 
 def _confirm(prompt: str) -> bool:
@@ -1412,6 +1433,43 @@ def summarize(event: JournalEvent) -> str:
     if event.kind == "signal_handled":
         tickets = ", ".join(p.get("tickets") or [])
         return f"{p['signal_id']}: " + (f"tickets {tickets}" if tickets else str(p["outcome"])[:80])
+    if event.kind == "signal_failed":
+        return f"{p.get('signal_id', '?')} failed: {str(p.get('error') or '')[:120]}"
+    if event.kind == "order_error":
+        return f"the broker refused it: {str(p.get('error') or '')[:120]}"
+    if event.kind == "job_run":
+        tickets = ", ".join(p.get("tickets") or [])
+        if p.get("error"):
+            return f"{p.get('job', '?')} failed: {str(p['error'])[:120]}"
+        return f"{p.get('job', '?')} ran" + (f": tickets {tickets}" if tickets else ", no order")
+    if event.kind == "session_start":
+        book = f", {p['playbook']} playbook" if p.get("playbook") else ""
+        return f"{p.get('source', '?')} session on {p.get('model', '?')}{book}"
+    if event.kind == "equity_snapshot":
+        return f"equity {p.get('equity')}"
+    if event.kind == "inbox_released":
+        return "back in the inbox (not placed)"
+    if event.kind in ("notice_sent", "notice_refused", "notice_closed"):
+        if event.kind == "notice_sent":
+            return f"sent to {p.get('ref', '?')}"
+        if event.kind == "notice_closed":
+            return f"message updated: {p.get('status', '?')}"
+        return f"refused a tap from {p.get('sender', '?')} on {p.get('ref', '?')}"
+    if event.kind in ("brief_sent", "brief_failed"):
+        if event.kind == "brief_sent":
+            return f"morning brief sent to {p.get('ref', '?')}"
+        return f"morning brief to {p.get('ref', '?')} failed: {str(p.get('error') or '')[:120]}"
+    if event.kind == "live_enabled":
+        return (
+            f"live trading on by {p.get('by', '?')}, up to ${p.get('max_order_notional')} an "
+            f"order, {p.get('max_orders_per_day')} orders a day"
+        )
+    if event.kind == "live_disabled":
+        return f"live trading off by {p.get('by', '?')}"
+    if event.kind == "tv_alert_added":
+        return f"TradingView alert {p.get('name', '?')} for {', '.join(p.get('symbols') or [])}"
+    if event.kind == "tv_alert_revoked":
+        return f"TradingView alert {p.get('name', '?')} revoked"
     if event.kind == "queued":
         return f"waiting in the inbox (from {p.get('origin', '?')})"
     if event.kind == "inbox_added":
@@ -1493,7 +1551,8 @@ def show_report(
         print("by playbook")
         for name, g in sorted(groups.items(), key=lambda kv: kv[0] or ""):
             rate = f"{g.win_rate:.0f}% won" if g.win_rate is not None else ""
-            print(f"  {name or '(none)':<12} {g.trades:>4} trades  {rate:>8}  {_signed(g.pnl)}")
+            noun = "trade " if g.trades == 1 else "trades"
+            print(f"  {name or '(none)':<12} {g.trades:>4} {noun}  {rate:>8}  {_signed(g.pnl)}")
     if results.trades:
         print("recent trades")
         for t in results.trades[-limit:]:
@@ -2510,16 +2569,20 @@ def show_parse(text: str) -> int:
 class UiConnectors:
     """The web UI's market data and broker, opened once and kept: pages ask on every load.
     A broker that failed to open is tried again at most every RETRY seconds. `use` holds
-    them for one page at a time, since an adapter needn't take calls from two threads."""
+    them for one page at a time, since an adapter needn't take calls from two threads.
+    `problem` says why something couldn't be opened; it is printed once, not on every try."""
 
     RETRY = 30.0
 
-    def __init__(self, args: argparse.Namespace) -> None:
+    def __init__(self, args: argparse.Namespace, quiet: bool = False) -> None:
         self.args = args
+        self.quiet = quiet  # a second set for the same settings: the first one warns
         self.use = threading.Lock()
         self._open_lock = threading.Lock()
         self._pair: tuple[MarketDataPort | None, BrokerPort | None] | None = None
         self._tried = 0.0
+        self.problem: str | None = None
+        self._said: set[str] = set()
 
     def get(self) -> tuple[MarketDataPort | None, BrokerPort | None]:
         with self._open_lock:
@@ -2528,8 +2591,16 @@ class UiConnectors:
             )
             if stale:
                 a = self.args
-                self._pair = open_connectors(a.data, a.data_dir, _path(a.paper_state), a.broker)
+                problems: list[str] = []
+                self._pair = open_connectors(
+                    a.data, a.data_dir, _path(a.paper_state), a.broker, problems
+                )
                 self._tried = clock.monotonic()
+                self.problem = "; ".join(problems) or None
+                for text in problems:
+                    if text not in self._said and not self.quiet:
+                        print(f"warning: {text}", file=sys.stderr)
+                    self._said.add(text)
             assert self._pair is not None
             return self._pair
 
@@ -2548,7 +2619,8 @@ def ui_snapshot(args: argparse.Namespace, connectors: UiConnectors | None = None
     connectors = connectors or UiConnectors(args)
     data, broker = connectors.get()
     if broker is None:
-        return Snapshot(error=f"{args.broker} could not be opened; see the terminal")
+        why = connectors.problem or f"{args.broker} could not be opened"
+        return Snapshot(error=f"{why}. Restart `opentrader ui` once it's fixed.")
     with connectors.use:
         return _read_snapshot(data, broker)
 
@@ -2584,7 +2656,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     risk = _path(args.risk)
     # Opened once, not per page. Charts get their own, so a slow price history doesn't hold
     # up the desk.
-    desk_connectors, charts = UiConnectors(args), UiConnectors(args)
+    desk_connectors, charts = UiConnectors(args), UiConnectors(args, quiet=True)
 
     def limits() -> dict[str, str]:
         return RiskLimits.load(Path(risk) if risk else None).describe()
@@ -2682,7 +2754,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     def symbol_data(symbol: str) -> SymbolData:
         data, _ = charts.get()
         if data is None:
-            return SymbolData(error="no market data connector")
+            return SymbolData(error=f"No market data: {charts.problem or 'no data connector'}.")
         with charts.use:
             return read_symbol(data, symbol)
 
@@ -2690,25 +2762,41 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         instrument = resolve_instrument(symbol)
         quote = None
         bars: list[Any] = []
-        errors = []
         try:
             quote = data.quote(instrument)
-        except Exception as exc:
-            errors.append(f"no quote ({type(exc).__name__})")
+        except Exception:
+            pass
         try:
             end = datetime.now(UTC)
-            bars = data.bars(instrument, Timeframe.D1, end - timedelta(days=200), end)
-        except Exception as exc:
-            errors.append(f"no price history ({type(exc).__name__})")
-        return SymbolData(quote, bars, "; ".join(errors) or None)
+            bars = list(data.bars(instrument, Timeframe.D1, end - timedelta(days=200), end))
+        except Exception:
+            pass
+        if quote is None and not bars:
+            return SymbolData(error=f"No data for {symbol}. Check the symbol.")
+        if quote is None:
+            return SymbolData(
+                None, bars, "No live quote right now; the chart shows the last close."
+            )
+        if not bars:
+            return SymbolData(quote, bars, "No price history for a chart.")
+        return SymbolData(quote, bars)
 
     store = ChatStore(home() / "chats")
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
-    for summary in store.list():
-        saved = store.load(summary.chat_id) or {}
-        if saved.get("model"):
-            models.append(saved["model"])
+    models += [summary.model for summary in store.list() if summary.model]
     lib = load_library(home())
+
+    def chat_model(model: str | None, playbook: str | None) -> str:
+        """The model a chat's next reply goes to, as `build_desk` picks it."""
+        book = lib.playbooks.get(playbook) if playbook else None
+        return (
+            model
+            or args.model
+            or (book.model if book is not None else None)
+            or os.environ.get("OPENTRADER_MODEL")
+            or DEFAULT_MODEL
+        )
+
     runner = None
     if not args.no_signals:
         # `opentrader run` with the same settings, as a child process
@@ -2760,6 +2848,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             store=store,
             model=args.model,
             playbook=args.playbook,
+            resolve_model=chat_model,
         ),
         symbol_data=symbol_data,
         cancel=cancel,
@@ -2769,6 +2858,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         runner=runner,
         backtest=backtest,
         backtests=backtests,
+        automation_path=str(Path(args.config).expanduser()),
     )
 
 

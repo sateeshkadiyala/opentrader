@@ -22,6 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..core.models import OrderIntent
 from ..core.options import describe_contract
 from ..governance import StandingRule, Ticket
 from ..models.gateway import ToolCall
@@ -32,6 +33,153 @@ APPROVAL_WAIT = 600.0  # seconds
 MAX_MESSAGE = 4000
 MODEL = re.compile(r"^[\w.-]+:[\w.:/@-]{1,100}$")
 CHAT_ID = re.compile(r"^[0-9a-f]{12}$")
+# where each model provider's API key comes from (the environment, as aisuite reads it)
+PROVIDER_KEYS = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "xai": "XAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "together": "TOGETHER_API_KEY",
+    "fireworks": "FIREWORKS_API_KEY",
+    "cohere": "CO_API_KEY",
+}
+PROVIDER_NAMES = {
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "gemini": "Gemini",
+    "groq": "Groq",
+    "mistral": "Mistral",
+    "deepseek": "DeepSeek",
+    "xai": "xAI",
+    "openrouter": "OpenRouter",
+    "together": "Together",
+    "fireworks": "Fireworks",
+    "cohere": "Cohere",
+    "ollama": "Ollama",
+    "lmstudio": "LM Studio",
+}
+PICK_ANOTHER = "pick another model in the menu above"
+
+
+def missing_key(model: str | None) -> str | None:
+    """The environment variable a model's provider needs and doesn't have, or None (also
+    for providers that need no key, such as Ollama)."""
+    provider = (model or "").split(":", 1)[0].lower()
+    key = PROVIDER_KEYS.get(provider)
+    return key if key and not os.environ.get(key) else None
+
+
+def shorten(text: str, limit: int = 120) -> str:
+    """`text` on one line, cut at a word boundary with an ellipsis when it is too long."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    space = cut.rfind(" ")
+    if space > limit // 2:
+        cut = cut[:space]
+    return cut.rstrip(" ,;:.-") + "…"
+
+
+_SECRETS = [
+    # provider key prefixes: sk-ant-..., sk-proj-..., gsk_..., xai-..., AIza...
+    (re.compile(r"\b(?:sk|pk|rk|xai|gsk)[-_][A-Za-z0-9_-]{8,}|\bAIza[A-Za-z0-9_-]{20,}"), ""),
+    # key=value, "api_key": "value", Bearer value
+    (
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|x-api-key|access[_-]?token|token|secret|password)"
+            r"['\"]?\s*[:=]\s*['\"]?|bearer\s+)[^\s'\",}]+"
+        ),
+        r"\1",
+    ),
+    # anything long and random-looking
+    (re.compile(r"\b[A-Za-z0-9_-]{32,}\b"), ""),
+]
+
+
+def redact(text: str) -> str:
+    """Hide anything that looks like a key or token, so an error can be shown."""
+    for pattern, keep in _SECRETS:
+        text = pattern.sub((keep + "[hidden]") if keep else "[hidden]", text)
+    return text
+
+
+_KEY_TROUBLE = re.compile(
+    r"(invalid|incorrect|missing|no) api[_ ]?key|api[_ ]?key (client option|not (valid|set|found)"
+    r"|is (invalid|required|missing))"
+)
+
+
+def explain_error(exc: BaseException, model: str | None) -> str:
+    """What went wrong with a reply, in words the user can act on: which key to set, which
+    server to start, or else a short reason. Never echoes a key or token."""
+    name = type(exc).__name__
+    raw = str(exc)
+    text = f"{name}: {raw}".lower()
+    if name == "SetupError":  # ours, and already says what to fix
+        return shorten(redact(raw), 300)
+    provider, _, model_name = (model or "").partition(":")
+    provider = provider.lower()
+    who = PROVIDER_NAMES.get(provider, provider or "The model provider")
+    key = PROVIDER_KEYS.get(provider)
+    if "invalid provider" in text or ("provider" in text and "not" in text and "support" in text):
+        return (
+            f"There's no model provider called {provider!r}. A model is provider:name, such "
+            f"as anthropic:claude-sonnet-5-5 or ollama:qwen3.5; {PICK_ANOTHER}."
+        )
+    auth = any(
+        w in text
+        for w in (
+            "authentication",
+            "x-api-key",
+            "unauthorized",
+            "permission_denied",
+            "error code: 401",
+            "error code: 403",
+        )
+    ) or bool(_KEY_TROUBLE.search(text))
+    if auth:
+        if key and not os.environ.get(key):
+            return (
+                f"No {who} key: set {key} in the terminal you start `opentrader ui` from, "
+                f"then restart it, or {PICK_ANOTHER}."
+            )
+        where = f" in {key}" if key else ""
+        return f"{who} refused the key{where}. Check it, or {PICK_ANOTHER}."
+    if provider == "ollama" and any(
+        w in text for w in ("connect", "refused", "unreachable", "timed out", "timeout")
+    ):
+        host = os.environ.get("OLLAMA_API_URL", "localhost:11434").split("://")[-1].rstrip("/")
+        return (
+            f"Can't reach Ollama at {host}. Is it running? Start it with `ollama serve`, "
+            f"or {PICK_ANOTHER}."
+        )
+    if "connection" in text or "connecterror" in text or "timed out" in text:
+        return f"Can't reach {who}: check your network connection, or {PICK_ANOTHER}."
+    if any(w in text for w in ("credit balance", "insufficient_quota", "quota", "billing")):
+        return (
+            f"{who} says this account is out of credit or over its quota. Add credit, or "
+            f"{PICK_ANOTHER}."
+        )
+    if "rate_limit" in text or "rate limit" in text or "error code: 429" in text:
+        return (
+            f"{who} is limiting requests right now. Wait a minute and try again, or {PICK_ANOTHER}."
+        )
+    if "not_found" in text or "not found" in text or "error code: 404" in text:
+        if provider == "ollama" and model_name:
+            return (
+                f"Ollama doesn't have {model_name}. Run `ollama pull {model_name}`, or "
+                f"{PICK_ANOTHER}."
+            )
+        return f"{who} has no model {model_name or model!r}. {PICK_ANOTHER.capitalize()}."
+    if "overloaded" in text or "error code: 529" in text or "error code: 503" in text:
+        return f"{who} is overloaded right now. Try again in a moment, or {PICK_ANOTHER}."
+    reason = shorten(redact(raw.splitlines()[0] if raw.strip() else name), 200)
+    return f"The reply failed ({name}): {reason}"
 
 
 @dataclass
@@ -49,6 +197,9 @@ class Entry:
 
 @dataclass(frozen=True)
 class ChatState:
+    """`model` is what the user picked (None for the default); `uses` is the model the next
+    reply goes to, the default resolved."""
+
     version: int
     entries: tuple[Entry, ...]
     busy: bool
@@ -58,6 +209,7 @@ class ChatState:
     title: str = ""
     playbook: str | None = None
     stopping: bool = False
+    uses: str | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +217,7 @@ class ChatSummary:
     chat_id: str
     title: str
     updated: datetime
+    model: str | None = None
 
 
 class Stopped(BaseException):
@@ -73,22 +226,49 @@ class Stopped(BaseException):
 
 
 class ChatStore:
-    """One JSON file per conversation, in a folder only the user can read."""
+    """One JSON file per conversation, in a folder only the user can read. `list` runs on
+    every page, so each file's summary is kept, and a file is read again only when it
+    changed (its modification time or size)."""
 
     def __init__(self, folder: Path) -> None:
         self.folder = folder
+        self._lock = threading.Lock()
+        self._summaries: dict[Path, tuple[tuple[int, int], ChatSummary | None]] = {}
 
     def list(self, limit: int = 30) -> list[ChatSummary]:
         out = []
+        seen = set()
         for path in self.folder.glob("*.json") if self.folder.is_dir() else ():
             try:
-                data = json.loads(path.read_text())
-                updated = datetime.fromisoformat(data["updated"])
-                out.append(ChatSummary(data["id"], data.get("title") or "Chat", updated))
-            except (OSError, ValueError, KeyError, TypeError):
+                st = path.stat()
+            except OSError:
                 continue
+            stamp = (st.st_mtime_ns, st.st_size)
+            seen.add(path)
+            with self._lock:
+                cached = self._summaries.get(path)
+            if cached is None or cached[0] != stamp:
+                cached = (stamp, self._summary(path))
+                with self._lock:
+                    self._summaries[path] = cached
+            if cached[1] is not None:
+                out.append(cached[1])
+        with self._lock:
+            for gone in set(self._summaries) - seen:
+                del self._summaries[gone]
         out.sort(key=lambda s: s.updated, reverse=True)
         return out[:limit]
+
+    @staticmethod
+    def _summary(path: Path) -> ChatSummary | None:
+        try:
+            data = json.loads(path.read_text())
+            updated = datetime.fromisoformat(data["updated"])
+            return ChatSummary(
+                data["id"], data.get("title") or "Chat", updated, data.get("model") or None
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def load(self, chat_id: str) -> dict[str, Any] | None:
         if not CHAT_ID.match(chat_id):
@@ -114,7 +294,30 @@ class ChatStore:
 
 def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]:
     """The parts of a ticket the chat shows as a card: what, how much, and what it risks."""
-    i = ticket.intent
+    return order_card(
+        ticket.intent,
+        ticket.ticket_id,
+        ticket.mode,
+        est_price=ticket.est_price,
+        est_notional=ticket.est_notional,
+        checks=len(ticket.report.checks),
+        equity=equity,
+        playbook=ticket.playbook,
+    )
+
+
+def order_card(
+    i: OrderIntent,
+    ticket_id: str,
+    mode: str,
+    *,
+    est_price: Decimal | None = None,
+    est_notional: Decimal | None = None,
+    checks: int | None = None,
+    equity: Decimal | None = None,
+    playbook: str | None = None,
+) -> dict[str, str]:
+    """A card's parts from an order and its estimates: the chat's tickets and the inbox's."""
     if i.stop_price is not None and i.limit_price is not None:
         how = f"stop {i.stop_price} limit {i.limit_price}"
     elif i.stop_price is not None:
@@ -124,37 +327,41 @@ def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]
     else:
         how = "market"
     card = {
-        "ticket": ticket.ticket_id,
+        "ticket": ticket_id,
         "side": i.side.value.upper(),
         "qty": f"{i.quantity.normalize():f}",
         "symbol": describe_contract(i.instrument),
         "how": how,
-        "account": f"{ticket.mode} account {i.account_ref}",
-        "checks": f"All {len(ticket.report.checks)} risk checks passed",
+        "account": f"{mode} account {i.account_ref}",
+        "checks": (
+            f"All {checks} risk check{'s' * (checks != 1)} passed"
+            if checks
+            else "Risk checks passed"
+        ),
     }
-    if ticket.mode == "live":
+    if mode == "live":
         card["live"] = "1"
-    if ticket.est_notional is not None:
-        card["est"] = f"${ticket.est_notional:,.2f}"
-    if ticket.est_price is not None:
-        card["price"] = f"{ticket.est_price}"
+    if est_notional is not None:
+        card["est"] = f"${est_notional:,.2f}"
+    if est_price is not None:
+        card["price"] = f"{est_price}"
     if i.stop_loss is not None:
         card["stop"] = f"{i.stop_loss}"
-        if ticket.est_price is not None:
-            loss = abs(ticket.est_price - i.stop_loss) * i.quantity
+        if est_price is not None:
+            loss = abs(est_price - i.stop_loss) * i.quantity
             card["risk"] = f"${loss:,.2f}"
             if equity:
                 card["risk_pct"] = f"{loss / equity:.2%} of equity"
     if i.take_profit is not None:
         card["target"] = f"{i.take_profit}"
-        if ticket.est_price is not None and i.stop_loss is not None:
-            risk = abs(ticket.est_price - i.stop_loss)
+        if est_price is not None and i.stop_loss is not None:
+            risk = abs(est_price - i.stop_loss)
             if risk:
-                card["reward"] = f"{abs(i.take_profit - ticket.est_price) / risk:.1f}R"
+                card["reward"] = f"{abs(i.take_profit - est_price) / risk:.1f}R"
     if i.rationale:
         card["why"] = i.rationale
-    if ticket.playbook:
-        card["playbook"] = ticket.playbook
+    if playbook:
+        card["playbook"] = playbook
     return card
 
 
@@ -173,9 +380,11 @@ class WebChat:
         model: str | None = None,
         playbook: str | None = None,
         wait: float = APPROVAL_WAIT,
+        resolve_model: Callable[[str | None, str | None], str | None] | None = None,
     ) -> None:
         self._start = start
         self._describe = describe_ticket
+        self._resolve = resolve_model  # (model, playbook) -> the model a reply would use
         self.store = store
         self.model = model  # what the user picked; None means the CLI's default
         self.playbook = playbook
@@ -211,7 +420,19 @@ class WebChat:
                 self._title(),
                 self.playbook,
                 self._stop,
+                self._uses(),
             )
+
+    def _uses(self) -> str | None:
+        """Callers hold the lock."""
+        if self._running_model:
+            return self._running_model
+        if self._resolve is not None:
+            try:
+                return self._resolve(self.model, self.playbook) or self.model
+            except Exception:
+                return self.model
+        return self.model
 
     def chats(self) -> list[ChatSummary]:
         return self.store.list() if self.store is not None else []
@@ -437,7 +658,7 @@ class WebChat:
                 self._add("note", "Stopped.")
         except Exception as exc:  # keep the pane alive on setup and provider errors
             with self._lock:
-                self._add("error", f"{type(exc).__name__}: {exc}")
+                self._add("error", explain_error(exc, self._uses()))
         finally:
             self._save()  # before the page sees the turn end, so the sidebar lists it
             with self._lock:
