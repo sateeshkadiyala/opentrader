@@ -8,7 +8,9 @@ ticket goes through the same claim, re-check and price-drift guard as a Telegram
 and retried signals wait for `opentrader run` like ones from `opentrader signal`, rules and
 risk limits go through the same checks and hard caps as `opentrader rules` and risk.toml
 (loosening a limit needs a ticked confirm, and live trading is turned on only in the
-terminal), and the chat is `opentrader chat`, with its order prompts as buttons.
+terminal), and the chat is `opentrader chat`, with its order prompts as buttons. Orders
+the user enters on a symbol's page (the order ticket, Add or Change stop and target, an
+option's Close) are reviewed and then placed through the order gate (see `trading.py`).
 
 It listens on 127.0.0.1 only, and every request needs the session key from the link that
 `opentrader ui` prints, kept in a strict same-site cookie. Requests whose Host header isn't
@@ -39,22 +41,33 @@ from urllib.parse import parse_qs, quote, urlsplit
 from ..backtest import STRATEGIES, BacktestError, BacktestStore, journal_signals, symbols_from
 from ..core.models import (
     Account,
+    AssetClass,
     Bar,
     Order,
+    OrderIntent,
     OrderStatus,
     OrderType,
     Position,
     Quote,
     Side,
     Signal,
+    TimeInForce,
 )
-from ..core.options import describe_contract, multiplier, resolve_instrument, underlying_of
+from ..core.options import (
+    OptionQuote,
+    describe_contract,
+    is_option_symbol,
+    multiplier,
+    resolve_instrument,
+    underlying_of,
+)
 from ..core.serialize import order_from_json
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import LiveAccounts, is_live_ref
 from ..governance.risk import HARD_LIMITS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
+from ..governance.tools import option_intent, stock_intent
 from ..journal import Journal, JournalEvent, trade_results
 from ..triggers.config import AutomationConfig
 from ..triggers.inbox import Inbox, InboxItem
@@ -64,6 +77,7 @@ from .charts import responsive_chart, sparkline
 from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
 from .markdown import render as markdown
 from .runner import RunnerState, SignalRunner
+from .trading import OptionsView, Preview, UiTrader
 
 COOKIE = "opentrader_ui"
 MAX_FORM = 8 * 1024
@@ -71,6 +85,8 @@ MAX_FORM = 8 * 1024
 SYMBOL = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|[A-Z0-9]{2,10}/USD)$")
 REPORT_DAYS = {"7": 7, "30": 30, "0": 0, "all": 0}
 SIDEBAR_CHATS = 30  # the sidebar lists the newest; the Chats page has the rest
+REVIEW_FOR = timedelta(minutes=15)  # how long an order ticket's review can wait for Approve
+MAX_SHARES = 1_000_000
 # what looks like a key or token, to blank out of settings shown on a page: a Telegram bot
 # token, a long run of letters and digits, or anything after key=, token= and the like
 _SECRET = re.compile(
@@ -119,6 +135,21 @@ class BacktestRequest:
 
 
 @dataclass(frozen=True)
+class Draft:
+    """An order filled in on a symbol's page and waiting on its review: the preview (its
+    ticket and risk checks), the exit orders it replaces, and what was typed, for Edit."""
+
+    symbol: str  # the page it belongs to (an option's underlying)
+    kind: str  # order, exit or option
+    preview: Preview
+    form: dict[str, str]
+    title: str
+    created: datetime
+    cancels: tuple[Order, ...] = ()
+    replaced: str = ""  # why the cancels go, in words
+
+
+@dataclass(frozen=True)
 class Response:
     status: int
     body: str
@@ -159,6 +190,7 @@ class WebApp:
         on_risk_saved: Callable[[RiskLimits], None] | None = None,
         doctor: Callable[[bool, str | None], Sequence[tuple[str, str]]] | None = None,
         keys: Callable[[], Sequence[tuple[str, str, str]]] | None = None,
+        trading: UiTrader | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
@@ -179,6 +211,8 @@ class WebApp:
         self.doctor = doctor  # (skip_model, model) -> `opentrader doctor`'s lines
         self.keys = keys  # () -> (connector or provider, key, where it's read from)
         self.rules = StandingRules(journal)
+        self.trading = trading  # the order ticket, stops and option closes; None: none here
+        self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._doctor_lock = threading.Lock()
         self._doctor_last: tuple[datetime, bool, Sequence[tuple[str, str]]] | None = None
         # risk changes waiting for a confirm (they loosen a limit), and what was typed into
@@ -372,6 +406,8 @@ class WebApp:
             return self._retry_signal(form.get("signal", "")[:100])
         if path.startswith("/settings/"):
             return self._post_settings(path, form)
+        if path.startswith("/trade/") and self.trading is not None:
+            return self._post_trade(path, form)
         back = self._safe_back(form.get("back", "/"))
         if path in ("/signals/start", "/signals/stop") and self.runner is not None:
             done = self.runner.start() if path == "/signals/start" else self.runner.stop()
@@ -413,6 +449,83 @@ class WebApp:
                     return _back(back, "That playbook isn't installed.")
                 return _back(back, chat.configure(form.get("model"), playbook))
         return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    # -- the user's own orders -------------------------------------------------------------
+    def _post_trade(self, path: str, form: dict[str, str]) -> Response:
+        """Review an order (every risk check, nothing sent), then place it on Approve, through
+        the order gate. A review is good for one Approve, for REVIEW_FOR."""
+        assert self.trading is not None
+        if path == "/trade/preview":
+            return self._preview_trade(form)
+        token = form.get("review", "")[:40]
+        if path == "/trade/discard":
+            draft = self._drafts.pop(token, None)
+            return _back(f"/symbol?s={draft.symbol}" if draft else "/symbol", "Discarded.")
+        if path != "/trade/confirm":
+            return Response(404, _page("Not found", "<p>No such action.</p>"))
+        draft = self._drafts.pop(token, None)  # one Approve per review, even on a double click
+        if draft is None:
+            return _back(
+                "/symbol",
+                "Nothing placed: that review is gone (placed or discarded). Fill it in again.",
+            )
+        back = f"/symbol?s={draft.symbol}"
+        p = draft.preview
+        if datetime.now(UTC) - draft.created > REVIEW_FOR:
+            return _back(
+                back, "Nothing placed: that review is over 15 minutes old. Review it again."
+            )
+        if not p.passed or p.intent is None or p.ticket is None:
+            return _back(back, "Nothing placed: the risk checks blocked that order.")
+        live = p.ticket.mode != "paper" or is_live_ref(p.intent.account_ref)
+        live_ok = live and form.get("real_money") == "1"
+        if live and not live_ok:
+            self._drafts[token] = draft  # still under review: tick the box and approve again
+            return _back(
+                f"{back}&review={token}", "Nothing placed: tick Real money to approve a live order."
+            )
+        text = self.trading.place(
+            p.intent,
+            seen=p.ticket.ref_price or p.ticket.est_price,
+            live_ok=live_ok,
+            cancel_first=[o.order_id for o in draft.cancels],
+        )
+        return _back(back, self._order_words(text))
+
+    def _preview_trade(self, form: dict[str, str]) -> Response:
+        assert self.trading is not None
+        page = form.get("page", "").strip().upper()
+        if not SYMBOL.match(page):
+            return _back("/symbol", "That isn't a symbol.")
+        kind = form.get("kind", "")
+        if kind not in ("order", "exit", "option"):
+            return _back(f"/symbol?s={page}", "That isn't an order form.")
+        typed = {k: v[:300] for k, v in form.items()}
+        snap = self.snapshot()
+        cancels: tuple[Order, ...] = ()
+        replaced = ""
+        risk = None
+        title = {"order": f"Order ticket · {page}", "exit": "New stop or target"}.get(
+            kind, "Option ticket"
+        )
+        if snap.account is None:
+            preview = Preview(error=f"No account: {snap.error or 'no broker'}.")
+        else:
+            account = snap.account.account_ref
+            try:
+                if kind == "order":
+                    intent, risk = _order_form(page, account, form)
+                elif kind == "exit":
+                    title, intent, cancels, replaced = _exit_form(page, account, form, snap)
+                else:
+                    intent = _option_form(page, account, form)
+            except ValueError as exc:
+                preview = Preview(error=str(exc))
+            else:
+                preview = self.trading.preview(intent, risk)
+        draft = Draft(page, kind, preview, typed, title, datetime.now(UTC), cancels, replaced)
+        token = _remember(self._drafts, draft)
+        return _back(f"/symbol?s={page}&review={token}", "")
 
     def _retry_signal(self, signal_id: str) -> Response:
         """Put a signal the loop gave up on back in the queue, for the loop to handle again
@@ -640,10 +753,13 @@ class WebApp:
         else:
             parts.append(self._tiles(snap, now))
             parts.append("<h2>Positions</h2>")
-            parts.append(_positions(snap) if snap.positions else _empty("No open positions."))
+            trade = self.trading is not None
+            parts.append(
+                _positions(snap, trade) if snap.positions else _empty("No open positions.")
+            )
             if snap.open_orders:
                 parts.append("<h2>Open orders</h2>")
-                parts.append(_orders(snap.open_orders, "/"))
+                parts.append(_orders(snap.open_orders, "/", _changeable(snap) if trade else {}))
         waiting = self.inbox.pending(now)
         if waiting:
             parts.append(
@@ -697,7 +813,21 @@ class WebApp:
         snap = self.snapshot()
         position = next((p for p in snap.positions if p.instrument.symbol == symbol), None)
         orders = [o for o in snap.open_orders if o.intent.instrument.symbol == symbol]
+        # with its option contracts' orders, for the table
+        listed = [o for o in snap.open_orders if underlying_of(o.intent.instrument) == symbol]
         parts = []
+        draft = None
+        token = query.get("review", "")[:40]
+        if token and self.trading is not None:
+            draft = self._drafts.get(token)
+            if draft is not None and draft.symbol == symbol:
+                parts.append(_review_card(token, draft))
+            else:
+                draft = None
+                parts.append(
+                    '<p class="flash">That review is gone (placed, discarded or old). Fill the '
+                    "order in again.</p>"
+                )
         bars = list(data.bars)
         last = None
         if data.quote is not None:
@@ -745,11 +875,20 @@ class WebApp:
             )
         if self.backtest is not None:
             parts.append(f'<p><a href="/backtest?s={symbol}">Backtest {symbol}</a></p>')
+        trading = self.trading if snap.account is not None else None
+        stock = resolve_instrument(symbol).asset_class is AssetClass.EQUITY
+        if trading is not None and stock:
+            typed = draft.form if draft is not None and draft.kind == "order" else {}
+            parts.append(_trade_form(symbol, typed))
         parts.append("<h2>Position</h2>")
         if position is None:
             parts.append(_empty(f"You don't hold {symbol}."))
         else:
-            parts.append(_positions(Snapshot(snap.account, [position], snap.quotes, orders)))
+            parts.append(
+                _positions(
+                    Snapshot(snap.account, [position], snap.quotes, orders), trading is not None
+                )
+            )
             if query.get("confirm") == "close" and self.close is not None:
                 exit_side = Side.SELL if position.quantity > 0 else Side.BUY
                 n = sum(1 for o in orders if o.intent.side == exit_side)
@@ -766,9 +905,14 @@ class WebApp:
                     f'<button class="danger">Yes, close {symbol}</button></form> '
                     f'<a href="/symbol?s={symbol}">Keep it</a></div>'
                 )
-        if orders:
+            if trading is not None and position.quantity > 0 and stock:
+                parts.append(self._exit_part(symbol, position, snap, query, draft))
+        if listed:
             parts.append("<h2>Open orders</h2>")
-            parts.append(_orders(orders, f"/symbol?s={symbol}"))
+            changes = _changeable(snap) if trading is not None else {}
+            parts.append(_orders(listed, f"/symbol?s={symbol}", changes))
+        if trading is not None and stock:
+            parts.append(self._options_part(symbol, snap, query, draft))
         mentions = []
         needle = f'"{symbol}"'
         for e in self.journal.events(newest_first=True, limit=600):
@@ -796,6 +940,109 @@ class WebApp:
             else _empty(f"Nothing in the journal about {symbol} yet.")
         )
         return symbol, "\n".join(parts)
+
+    def _exit_part(
+        self,
+        symbol: str,
+        position: Position,
+        snap: Snapshot,
+        query: dict[str, str],
+        draft: Draft | None,
+    ) -> str:
+        """Add stop / Add target for a long position without one, and the form for a new or
+        changed stop or target (from those links, Change on an open order, or a review)."""
+        exits = _exit_orders(snap, symbol)
+        has = {"stop": OrderType.STOP, "target": OrderType.LIMIT}
+        links = [
+            f'<a class="btn" href="/symbol?s={quote(symbol)}&amp;exit={what}#exit">Add {what}</a>'
+            for what, kind in has.items()
+            # a target would have to cancel the stop for its shares; that is never offered
+            if not any(o.intent.order_type in (kind, OrderType.STOP) for o in exits)
+        ]
+        typed: dict[str, str] = {}
+        if draft is not None and draft.kind == "exit":
+            typed = draft.form
+        what = typed.get("what") or query.get("exit", "")
+        out = f'<p class="exits">{" ".join(links)}</p>' if links else ""
+        if what not in has:
+            return out
+        order_id = typed.get("order") if typed else query.get("order", "")
+        old = next((o for o in exits if o.order_id == order_id), None)
+        quantity = _remaining(old) if old is not None else position.quantity
+        return out + _exit_card(symbol, what, old, quantity, typed)
+
+    def _options_part(
+        self, symbol: str, snap: Snapshot, query: dict[str, str], draft: Draft | None
+    ) -> str:
+        """Option contracts held on this stock, with Close and Roll, an option ticket, and a
+        small chain when options are on and the feed serves chains."""
+        assert self.trading is not None
+        held = [
+            p
+            for p in snap.positions
+            if p.instrument.option is not None and p.instrument.option.underlying == symbol
+        ]
+        view = self.trading.options(symbol)
+        if not held and not view.enabled:
+            return ""
+        parts = ['<h2 id="options">Options</h2>']
+        if held:
+            parts.append(_held_options(symbol, held, snap.quotes))
+        typed: dict[str, str] = {}
+        roll = False
+        if draft is not None and draft.kind == "option":
+            typed = draft.form
+            roll = typed.get("roll") == "1"
+        else:
+            typed, roll = self._option_choice(symbol, held, snap, view, query)
+        if typed:
+            parts.append(_option_ticket(symbol, {**typed, "roll": "1" if roll else ""}, roll))
+        if view.note:
+            parts.append(f'<p class="muted">{escape(view.note)}</p>')
+        if view.expiries:
+            parts.append(_chain(symbol, view))
+        return "\n".join(parts)
+
+    @staticmethod
+    def _option_choice(
+        symbol: str,
+        held: Sequence[Position],
+        snap: Snapshot,
+        view: OptionsView,
+        query: dict[str, str],
+    ) -> tuple[dict[str, str], bool]:
+        """The option ticket a Close, Roll, Buy or Sell link asks for, filled in: a held
+        contract closes in full at the middle of its bid and ask."""
+        contract = query.get("opt", "").strip().upper()
+        act = query.get("act", "")
+        if not is_option_symbol(contract) or act not in ("close", "roll", "buy", "sell"):
+            return {}, False
+        if underlying_of(resolve_instrument(contract)) != symbol:
+            return {}, False
+        position = next((p for p in held if p.instrument.symbol == contract), None)
+        if act in ("close", "roll"):
+            if position is None:
+                return {}, False
+            side = "sell" if position.quantity > 0 else "buy"
+            mid = _mid(snap.quotes.get(contract))
+            count = f"{abs(position.quantity).normalize():f}"
+        else:
+            side, count = act, "1"
+            listed = [
+                q
+                for _, rows in view.expiries
+                for r in rows
+                for q in (r.call, r.put)
+                if q is not None and q.instrument.symbol == contract
+            ]
+            mid = _mid(listed[0]) if listed else _mid(snap.quotes.get(contract))
+        typed = {
+            "contract": contract,
+            "side": side,
+            "contracts": count,
+            "limit_price": "" if mid is None else f"{mid:f}",
+        }
+        return typed, act == "roll"
 
     def _activity(self, query: dict[str, str]) -> tuple[str, str]:
         if self.runner is None:
@@ -1741,6 +1988,24 @@ td button.link { text-align: left; }
   padding: 14px 16px; margin: 10px 0; box-shadow: var(--shadow); }
 .card .order { font-weight: 600; } .muted { color: var(--muted); font-size: 13px; }
 .confirm { border-color: var(--bad); }
+a.btn { display: inline-block; font-size: 12.5px; padding: 1px 9px; border-radius: 8px;
+  border: 1px solid var(--line); color: var(--fg); text-decoration: none; background: var(--card);
+  white-space: nowrap; }
+a.btn:hover { border-color: var(--accent); color: var(--accent); }
+.review { border-color: var(--accent); max-width: 680px; }
+.review.confirm { border-color: var(--bad); }
+.review .tk { margin: 10px 0; }
+.review .acts, .review .acts form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  margin: 10px 0 0; }
+.review .acts form { margin: 0; }
+.checks summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.checks ul { list-style: none; padding-left: 4px; margin: 6px 0; font-size: 13px; }
+.replace ul { margin: 4px 0 6px; padding-left: 20px; }
+.tradeform .wide { grid-column: 1 / -1; }
+.tradeform .muted, .exitform .muted, .optform .muted { margin: 10px 0; }
+.exitform p, .optform p { margin: 0 0 10px; }
+.exits { margin: 8px 0; display: flex; gap: 8px; }
+.chain h3 { font-size: 13.5px; margin: 16px 0 6px; }
 .flash { background: var(--accent-soft); border-radius: 10px; padding: 9px 14px; margin: 0 0 16px; }
 .halted { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad);
   border-radius: 10px; padding: 9px 14px; margin: 0 0 16px; }
@@ -2559,6 +2824,510 @@ def _card_body(c: dict[str, str]) -> str:
     )
 
 
+# -- the user's own orders: forms in, intents out ---------------------------------------------
+def _shares(text: str | None, what: str = "Shares") -> Decimal | None:
+    text = (text or "").strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"\d{1,7}", text) or not 0 < int(text) <= MAX_SHARES:
+        raise ValueError(f"{what} is a whole number, such as 10, not {text!r}.")
+    return Decimal(int(text))
+
+
+def _order_form(symbol: str, account: str, form: dict[str, str]) -> tuple[OrderIntent, Any]:
+    """The order ticket's fields as the intent `propose_order` would build, and the $ at
+    risk to size it by (None: sized in shares)."""
+    if resolve_instrument(symbol).asset_class is not AssetClass.EQUITY:
+        raise ValueError("The order ticket is for stocks; ask the agent for crypto.")
+    side = form.get("side", "")
+    if side not in ("buy", "sell"):
+        raise ValueError("Pick buy or sell.")
+    quantity = _shares(form.get("quantity"))
+    risk = _price(form.get("risk"))
+    if (quantity is None) == (risk is None):
+        raise ValueError("Give the number of shares or the $ to risk at the stop, not both.")
+    kind = form.get("order_type", "market")
+    if kind not in ("market", "limit"):
+        raise ValueError("The order type is market or limit.")
+    limit = _price(form.get("limit_price"))
+    if kind == "limit" and limit is None:
+        raise ValueError("A limit order needs its limit price.")
+    if kind == "market" and limit is not None:
+        raise ValueError("A market order takes no limit price; pick Limit to use one.")
+    stop, target = _price(form.get("stop_loss")), _price(form.get("take_profit"))
+    if side == "sell" and (stop or target):
+        raise ValueError(
+            "A stop-loss and target go with a buy. To protect shares you hold, use Add stop "
+            "under Position."
+        )
+    if risk is not None and stop is None:
+        raise ValueError("Sizing by $ at risk needs a stop-loss: the risk is down to the stop.")
+    wrong = _wrong_side(Side(side), limit, stop, (target,) if target else ())
+    if wrong:
+        raise ValueError(wrong)
+    tif = {"day": TimeInForce.DAY, "gtc": TimeInForce.GTC}.get(form.get("tif", "day"))
+    if tif is None:
+        raise ValueError("Time in force is day or good until cancelled.")
+    note = " ".join(form.get("note", "").split())[:300]
+    intent = stock_intent(
+        account,
+        symbol,
+        side,
+        quantity or Decimal(1),  # sized by the $ at risk in the preview
+        kind,
+        limit_price=limit,
+        stop_loss=stop,
+        take_profit=target,
+        time_in_force=tif,
+        rationale=f"Entered on the order ticket: {note}"
+        if note
+        else "Entered on the order ticket.",
+        source="user",
+    )
+    return intent, risk
+
+
+def _exit_orders(snap: Snapshot, symbol: str) -> list[Order]:
+    """Open orders that sell shares of a long `symbol` position: its stops and targets."""
+    return [
+        o
+        for o in snap.open_orders
+        if o.intent.instrument.symbol == symbol
+        and o.intent.side is Side.SELL
+        and o.intent.order_type in (OrderType.STOP, OrderType.LIMIT)
+    ]
+
+
+def _remaining(o: Order) -> Decimal:
+    return o.intent.quantity - o.filled_quantity
+
+
+def _exit_form(
+    symbol: str, account: str, form: dict[str, str], snap: Snapshot
+) -> tuple[str, OrderIntent, tuple[Order, ...], str]:
+    """A new stop or target for a long position, as the protective sell `propose_order`
+    places (a GTC sell stop, or a GTC sell limit), and the exit orders it replaces.
+
+    A broker holds each share for one open sell, except a bracket's two legs, which count
+    once. So a new stop cancels the order it replaces, and also the position's other exit
+    orders when they hold the shares it needs (such as its bracket's target)."""
+    position = next(
+        (p for p in snap.positions if p.instrument.symbol == symbol and p.quantity), None
+    )
+    if position is None:
+        raise ValueError(f"You hold no {symbol} to protect.")
+    if position.quantity < 0 or position.instrument.asset_class is not AssetClass.EQUITY:
+        raise ValueError("Stops and targets here are for shares you hold, not shorts or coins.")
+    what = form.get("what", "")
+    if what not in ("stop", "target"):
+        raise ValueError("Pick a stop or a target.")
+    exits = _exit_orders(snap, symbol)
+    old = None
+    order_id = form.get("order", "")[:100]
+    if order_id:
+        old = next((o for o in exits if o.order_id == order_id), None)
+        if old is None:
+            raise ValueError("That exit order isn't open any more.")
+    price = _price(form.get("price"))
+    if price is None:
+        raise ValueError(f"Give the new {what} price.")
+    last = _last(position, snap.quotes.get(symbol))
+    if what == "target" and last is not None and price <= last:
+        raise ValueError(
+            f"A target sells above the price ({last:,.2f}); at {price} it would sell at once."
+        )
+    quantity = _remaining(old) if old is not None else position.quantity
+    cancels = [old] if old is not None else []
+    others = [o for o in exits if o is not old]
+    held: dict[str, Decimal] = {}
+    for o in others:  # a bracket's legs hold their shares once
+        group = o.parent_id or o.order_id
+        held[group] = max(held.get(group, Decimal(0)), _remaining(o))
+    replaced = ""
+    if others and quantity > position.quantity - sum(held.values(), Decimal(0)):
+        if what == "target" and any(o.intent.order_type is OrderType.STOP for o in others):
+            # a target never takes the place of a stop: the downside stays covered
+            raise ValueError(
+                "The position's stop holds these shares, and a broker keeps each share for "
+                "one exit order (a bracket's pair can't take a new member), so a new target "
+                "would cancel the stop. The stop stays; change the stop instead, or close the "
+                "position at your price with the order ticket."
+            )
+        cancels += others
+        replaced = (
+            "The broker holds each share for one exit order (a bracket's stop and target "
+            "count once, but a new order can't join them), so the position's other exit "
+            "orders go too."
+        )
+    note = " ".join(form.get("note", "").split())[:300]
+    kind = "Changed" if old is not None else "Added"
+    intent = stock_intent(
+        account,
+        symbol,
+        "sell",
+        quantity,
+        "stop" if what == "stop" else "limit",
+        stop_price=price if what == "stop" else None,
+        limit_price=price if what == "target" else None,
+        rationale=f"{kind} the {what} on the web UI" + (f": {note}" if note else "."),
+        source="user",
+    )
+    title = f"{'Change the' if old is not None else 'Add a'} {what} · {symbol}"
+    return title, intent, tuple(cancels), replaced
+
+
+def _option_form(symbol: str, account: str, form: dict[str, str]) -> OrderIntent:
+    """An option contract at a limit price, as `propose_option_order` builds it."""
+    contract = form.get("contract", "").strip().upper()
+    if not is_option_symbol(contract):
+        raise ValueError("That isn't an option contract.")
+    inst = resolve_instrument(contract)
+    if underlying_of(inst) != symbol:
+        raise ValueError(f"That contract isn't on {symbol}.")
+    side = form.get("side", "")
+    if side not in ("buy", "sell"):
+        raise ValueError("Pick buy or sell.")
+    contracts = _shares(form.get("contracts"), "Contracts")
+    if contracts is None:
+        raise ValueError("Give the number of contracts.")
+    limit = _price(form.get("limit_price"))
+    if limit is None:
+        raise ValueError("An option order needs a limit price, near the middle of bid and ask.")
+    note = " ".join(form.get("note", "").split())[:300]
+    return option_intent(
+        account,
+        contract,
+        side,
+        contracts,
+        limit,
+        rationale=f"Entered on the option ticket: {note}"
+        if note
+        else "Entered on the option ticket.",
+        source="user",
+    )
+
+
+# -- the user's own orders: what the symbol page shows ----------------------------------------
+def _order_brief(o: Order) -> str:
+    """An open order in a few words: "sell 4 ABC stop 9"."""
+    i = o.intent
+    how = (
+        f"stop {i.stop_price}"
+        if i.stop_price is not None
+        else f"limit {i.limit_price}"
+        if i.limit_price is not None
+        else "market"
+    )
+    return f"{i.side.value} {_remaining(o).normalize():f} {describe_contract(i.instrument)} {how}"
+
+
+def _review_card(token: str, d: Draft) -> str:
+    """The confirm step: the full ticket (price, cost, $ at risk, % of equity, R:R), every
+    risk check, what it cancels first, and Approve (with the Real money box for a live
+    account) or, when the checks block it, only Discard."""
+    p = d.preview
+    discard = (
+        '<form method="post" action="/trade/discard" class="inline">'
+        f'<input type="hidden" name="review" value="{escape(token)}">'
+        "<button>Discard</button></form>"
+    )
+    if p.ticket is None:
+        return (
+            '<div class="card review confirm" id="review" role="alert"><p><strong>'
+            f"{escape(d.title)}: not ready.</strong> {escape(p.error or '')}</p>"
+            '<p class="muted">Nothing was sent. Change it below and review it again.</p>'
+            f'<div class="acts">{discard}</div></div>'
+        )
+    t = p.ticket
+    i = t.intent
+    live = t.mode != "paper" or is_live_ref(i.account_ref)
+    card = order_card(
+        i,
+        "not sent yet",
+        "live" if live else t.mode,
+        est_price=t.est_price,
+        est_notional=t.est_notional,
+        checks=len(t.report.checks),
+        equity=p.equity,
+    )
+    if i.order_type is OrderType.STOP and i.stop_price is not None and t.ref_price is not None:
+        # a protective stop: what the shares lose from here if it fills
+        loss = max(t.ref_price - i.stop_price, Decimal(0)) * i.quantity
+        card["risk"] = _money(loss)
+        if p.equity:
+            card["risk_pct"] = f"{loss / p.equity:.2%} of equity"
+    failures = t.report.failures
+    if failures:
+        card["checks"] = f"Blocked: {len(failures)} of {len(t.report.checks)} risk checks failed"
+    rows = "".join(
+        f'<li class="{"good" if c.passed else "bad"}">{"✓" if c.passed else "✗"} '
+        f"{escape(c.name.replace('_', ' '))}{': ' + escape(c.detail) if c.detail else ''}</li>"
+        for c in t.report.checks
+    )
+    checks = (
+        f'<details class="checks"{" open" if failures else ""}><summary>Risk checks '
+        f"({len(t.report.checks)})</summary><ul>{rows}</ul></details>"
+    )
+    cancels = ""
+    if d.cancels:
+        items = "".join(
+            f"<li>{escape(_order_brief(o))} ({escape(o.order_id)})</li>" for o in d.cancels
+        )
+        cancels = (
+            '<div class="replace"><p><strong>Approving cancels first:</strong></p>'
+            f'<ul>{items}</ul><p class="muted">{escape(d.replaced)} The old order is '
+            "cancelled only after the new one passes every check again, right before it is "
+            "sent. If the broker then refuses the new one, you'll be told the position is "
+            "unprotected.</p></div>"
+        )
+    note = f'<p class="muted">{escape(p.note)}</p>' if p.note else ""
+    banner = f'<div class="live">LIVE: real money in {escape(i.account_ref)}</div>' if live else ""
+    if failures:
+        lead = "The risk checks block this order, so it can't be placed. Change it below."
+        approve = ""
+    else:
+        lead = (
+            "Nothing is sent until you approve. Approving runs every check again on fresh "
+            "prices, and refuses if the price moved more than 2%."
+        )
+        approve = (
+            '<form method="post" action="/trade/confirm" class="inline">'
+            f'<input type="hidden" name="review" value="{escape(token)}">'
+            f"{_REAL_MONEY if live else ''}"
+            f'<button class="primary">{"Approve: real money" if live else "Approve"}</button>'
+            "</form>"
+        )
+    cls = "card review confirm" if live or failures else "card review"
+    return (
+        f'<div class="{cls}" id="review" role="region" aria-label="Review the order">'
+        f"<p><strong>{escape(d.title)}.</strong> {lead}</p>{banner}"
+        f'<div class="tk">{_card_body(card)}</div>{note}{checks}{cancels}'
+        f'<div class="acts">{approve}{discard}</div></div>'
+    )
+
+
+def _chosen(typed: dict[str, str], name: str, value: str, default: str) -> str:
+    return " selected" if typed.get(name, default) == value else ""
+
+
+def _trade_form(symbol: str, typed: dict[str, str]) -> str:
+    """The order ticket: buy or sell, shares or $ at risk, market or limit, a stop-loss and
+    a target for a buy, time in force. It goes to a review, never straight to the broker."""
+
+    def v(name: str) -> str:
+        return escape(typed.get(name, ""))
+
+    def opt(name: str, value: str, label: str, default: str) -> str:
+        return f'<option value="{value}"{_chosen(typed, name, value, default)}>{label}</option>'
+
+    def field(label: str, name: str, mode: str, hint: str = "") -> str:
+        placeholder = f' placeholder="{hint}"' if hint else ""
+        return (
+            f'<label>{label} <input name="{name}" inputmode="{mode}"{placeholder} '
+            f'value="{v(name)}"></label>'
+        )
+
+    side = opt("side", "buy", "Buy", "buy") + opt("side", "sell", "Sell", "buy")
+    kind = opt("order_type", "market", "Market", "market") + opt(
+        "order_type", "limit", "Limit", "market"
+    )
+    tif = opt("tif", "day", "Day", "day") + opt("tif", "gtc", "Good until cancelled", "day")
+    fields = "".join(
+        [
+            f'<label>Side <select name="side">{side}</select></label>',
+            field("Shares", "quantity", "numeric", "10"),
+            field("Or $ at risk", "risk", "decimal", "200"),
+            f'<label>Order type <select name="order_type">{kind}</select></label>',
+            field("Limit price", "limit_price", "decimal"),
+            field("Stop-loss", "stop_loss", "decimal"),
+            field("Target", "take_profit", "decimal"),
+            f'<label>Time in force <select name="tif">{tif}</select></label>',
+            '<label class="wide">Note <input name="note" maxlength="300" '
+            f'placeholder="Why, for the journal" value="{v("note")}"></label>',
+        ]
+    )
+    return f"""
+<h2 id="trade">Trade {symbol}</h2>
+<form method="post" action="/trade/preview" class="card tradeform">
+  <input type="hidden" name="kind" value="order">
+  <input type="hidden" name="page" value="{symbol}">
+  <div class="grid">{fields}</div>
+  <p class="muted">Give shares, or the dollars you'd lose at the stop-loss and the ticket sizes
+  the buy, never past your risk limits. A buy's stop-loss and target are placed once it fills
+  and are good until cancelled. Review shows the ticket and every risk check; nothing is sent
+  until you approve it.</p>
+  <button class="primary">Review order</button>
+</form>"""
+
+
+def _exit_card(
+    symbol: str, what: str, old: Order | None, quantity: Decimal, typed: dict[str, str]
+) -> str:
+    """Add or change a long position's stop or target: one price, then a review."""
+    now = ""
+    if old is not None:
+        price = old.intent.stop_price if what == "stop" else old.intent.limit_price
+        now = f" It replaces the {what} at {price} ({escape(old.order_id)})."
+    how = (
+        f"A sell stop for {quantity.normalize():f} shares: once the price falls to it, they "
+        "sell at market. Good until cancelled."
+        if what == "stop"
+        else f"A sell limit for {quantity.normalize():f} shares at this price or better. Good "
+        "until cancelled. A limit far from the price can be blocked by the price check "
+        "(price_band_pct in risk limits)."
+    )
+    order = escape(old.order_id) if old is not None else ""
+    title = f"{'Change the' if old is not None else 'Add a'} {what}"
+    price, note = escape(typed.get("price", "")), escape(typed.get("note", ""))
+    return f"""
+<div class="card exitform" id="exit"><p><strong>{title}</strong>. {how}{now}</p>
+<form method="post" action="/trade/preview" class="grid">
+  <input type="hidden" name="kind" value="exit">
+  <input type="hidden" name="page" value="{symbol}">
+  <input type="hidden" name="what" value="{what}">
+  <input type="hidden" name="order" value="{order}">
+  <label>New {what} price <input name="price" inputmode="decimal" required value="{price}"></label>
+  <label>Note <input name="note" maxlength="300" value="{note}"></label>
+  <button class="primary">Review</button>
+</form>
+<p class="muted"><a href="/symbol?s={symbol}">Leave it as it is</a></p></div>"""
+
+
+def _changeable(snap: Snapshot) -> dict[str, str]:
+    """Exit orders of long stock positions, by order id: "stop" or "target"."""
+    longs = {
+        p.instrument.symbol
+        for p in snap.positions
+        if p.quantity > 0 and p.instrument.asset_class is AssetClass.EQUITY
+    }
+    out = {}
+    for o in snap.open_orders:
+        if o.intent.instrument.symbol in longs and o.intent.side is Side.SELL:
+            if o.intent.order_type is OrderType.STOP:
+                out[o.order_id] = "stop"
+            elif o.intent.order_type is OrderType.LIMIT:
+                out[o.order_id] = "target"
+    return out
+
+
+def _cents(value: Decimal | None) -> str:
+    return "-" if value is None else f"{value:,.2f}"
+
+
+def _mid(q: Quote | OptionQuote | None) -> Decimal | None:
+    if q is None:
+        return None
+    if q.bid and q.ask and q.ask >= q.bid:
+        return ((q.bid + q.ask) / 2).quantize(Decimal("0.01"))
+    return q.last
+
+
+def _option_ticket(symbol: str, typed: dict[str, str], roll: bool) -> str:
+    contract = typed.get("contract", "")
+    side = typed.get("side", "buy")
+    name = escape(describe_contract(resolve_instrument(contract)))
+    word = {"buy": "Buy", "sell": "Sell"}.get(side, "Buy")
+    roll_note = (
+        "<p><strong>A roll is two tickets here.</strong> This one closes the contract you "
+        "hold; once it fills, open the new one from the chain below with its own ticket. "
+        "Each is checked and approved on its own, so if only the first fills you hold "
+        "neither.</p>"
+        if roll
+        else ""
+    )
+
+    def v(name: str) -> str:
+        return escape(typed.get(name, ""))
+
+    return f"""
+<div class="card optform" id="optticket">{roll_note}<p><strong>{word} {name}</strong>: a day limit
+order. Prices are per share; a contract is 100 shares. Options always wait for your approval,
+and writing one needs the shares (a covered call) or the cash (a cash-secured put).</p>
+<form method="post" action="/trade/preview" class="grid">
+  <input type="hidden" name="kind" value="option">
+  <input type="hidden" name="page" value="{symbol}">
+  <input type="hidden" name="contract" value="{escape(contract)}">
+  <input type="hidden" name="side" value="{escape(side)}">
+  <input type="hidden" name="roll" value="{"1" if roll else ""}">
+  <label>Contracts <input name="contracts" inputmode="numeric" required
+    value="{v("contracts")}"></label>
+  <label>Limit price <input name="limit_price" inputmode="decimal" required
+    value="{v("limit_price")}"></label>
+  <label>Note <input name="note" maxlength="300" value="{v("note")}"></label>
+  <button class="primary">Review</button>
+</form>
+<p class="muted"><a href="/symbol?s={symbol}#options">Never mind</a></p></div>"""
+
+
+def _held_options(symbol: str, held: Sequence[Position], quotes: dict[str, Quote]) -> str:
+    rows = []
+    for p in held:
+        occ = p.instrument.symbol
+        q = quotes.get(occ)
+        mid = _mid(q)
+        pnl = ""
+        if mid is not None:
+            gain = (mid - p.avg_price) * p.quantity * multiplier(p.instrument)
+            pnl = _signed(gain, colored=True)
+        link = f"/symbol?s={quote(symbol)}&amp;opt={quote(occ)}"
+        rows.append(
+            [
+                escape(describe_contract(p.instrument)),
+                f"{p.quantity.normalize():f}",
+                f"{p.avg_price:,.2f}",
+                _cents(q.bid if q else None),
+                _cents(q.ask if q else None),
+                _cents(mid),
+                pnl,
+                f'<a class="btn" href="{link}&amp;act=close#optticket">Close</a> '
+                f'<a class="btn" href="{link}&amp;act=roll#optticket">Roll</a>',
+            ]
+        )
+    head = ["Contract", "Contracts", "Average", "Bid", "Ask", "Mid", "P&L", ""]
+    return _table(head, rows, num=(1, 2, 3, 4, 5, 6))
+
+
+def _chain(symbol: str, view: OptionsView) -> str:
+    parts = []
+    spot = f" The stock is at {view.spot:,.2f}." if view.spot is not None else ""
+    parts.append(
+        f'<p class="muted">The nearest expiries, strikes around the price. Prices per share.'
+        f"{spot}</p>"
+    )
+
+    def cells(q: OptionQuote | None) -> list[str]:
+        if q is None:
+            return ["", "", "", ""]
+        link = f"/symbol?s={quote(symbol)}&amp;opt={quote(q.instrument.symbol)}"
+        acts = (
+            f'<a class="btn" href="{link}&amp;act=buy#optticket">Buy</a> '
+            f'<a class="btn" href="{link}&amp;act=sell#optticket">Sell</a>'
+        )
+        return [_cents(q.bid), _cents(q.ask), _cents(_mid(q)), acts]
+
+    for expiry, rows in view.expiries:
+        table = _table(
+            [
+                "Call bid",
+                "Call ask",
+                "Call mid",
+                "Calls",
+                "Strike",
+                "Put bid",
+                "Put ask",
+                "Put mid",
+                "Puts",
+            ],
+            [
+                [*cells(r.call), f"<strong>{r.strike.normalize():f}</strong>", *cells(r.put)]
+                for r in rows
+            ],
+            num=(0, 1, 2, 4, 5, 6, 7),
+        )
+        parts.append(f"<h3>Expires {expiry:%b %d, %Y}</h3>{table}")
+    return '<div class="chain">' + "".join(parts) + "</div>"
+
+
 def _table(head: list[str], rows: list[list[str]], num: Sequence[int] = ()) -> str:
     """`rows` hold HTML: callers escape what came from outside. Columns in `num` hold
     numbers and line up on the right."""
@@ -2930,7 +3699,9 @@ def _symbol_link(symbol: str) -> str:
     return f'<a class="sym" href="/symbol?s={quote(underlying_of(inst))}">{s}</a>'
 
 
-def _positions(snap: Snapshot) -> str:
+def _positions(snap: Snapshot, trade: bool = False) -> str:
+    """The positions table. With `trade`, a long without a stop gets Add stop, and an option
+    contract a Close (its stock's page has the option ticket)."""
     rows = []
     for p in snap.positions:
         symbol = p.instrument.symbol
@@ -2946,6 +3717,18 @@ def _positions(snap: Snapshot) -> str:
             pct = f'<span class="{tone}">{gain / cost:+.2%}</span>' if cost else ""
         stops = _stops(snap, symbol, p.quantity > 0)
         stop = f"{stops[0].intent.stop_price}" if stops else '<span class="bad">none</span>'
+        option = p.instrument.option
+        page = f"/symbol?s={quote(underlying_of(p.instrument))}"
+        if not stops and trade and p.quantity > 0 and p.instrument.asset_class is AssetClass.EQUITY:
+            stop += f' <a class="btn" href="{page}&amp;exit=stop#exit">Add stop</a>'
+        if option is not None:  # an option closes at a limit, on its stock's page
+            close = (
+                f'<a href="{page}&amp;opt={quote(symbol)}&amp;act=close#optticket">Close</a>'
+                if trade
+                else ""
+            )
+        else:
+            close = f'<a href="/symbol?s={quote(symbol)}&amp;confirm=close">Close</a>'
         rows.append(
             [
                 _symbol_link(symbol),
@@ -2956,7 +3739,7 @@ def _positions(snap: Snapshot) -> str:
                 pnl,
                 pct,
                 stop,
-                f'<a href="/symbol?s={quote(symbol)}&amp;confirm=close">Close</a>',
+                close,
             ]
         )
     head = ["Symbol", "Shares", "Average", "Last", "Value", "P&L", "P&L %", "Stop", ""]
@@ -2965,12 +3748,20 @@ def _positions(snap: Snapshot) -> str:
     )
 
 
-def _orders(orders: Sequence[Order], back: str) -> str:
+def _orders(orders: Sequence[Order], back: str, changes: dict[str, str] | None = None) -> str:
+    """Open orders with Cancel, and Change stop or Change target on the exit orders in
+    `changes` (order id: "stop" or "target")."""
     rows = []
     for o in orders:
         row = _order_row(o)
+        what = (changes or {}).get(o.order_id)
+        change = ""
+        if what:
+            page = quote(o.intent.instrument.symbol)
+            href = f"/symbol?s={page}&amp;exit={what}&amp;order={quote(o.order_id)}#exit"
+            change = f'<a class="btn" href="{href}">Change {what}</a> '
         row.append(
-            '<form method="post" action="/orders/cancel" class="inline">'
+            f'{change}<form method="post" action="/orders/cancel" class="inline">'
             f'<input type="hidden" name="order" value="{escape(o.order_id)}">'
             f'<input type="hidden" name="back" value="{escape(back)}">'
             '<button class="small">Cancel</button></form>'

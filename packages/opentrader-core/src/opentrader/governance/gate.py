@@ -246,6 +246,24 @@ class OrderGate:
                 changed.append(order)
         return changed
 
+    def check(self, intent: OrderIntent) -> Ticket:
+        """The ticket `propose` would show for `intent` right now, with every risk check, but
+        nothing journaled, approved or sent: for a screen that shows the user the ticket
+        before they approve it. `propose` runs every check again when they do."""
+        ctx = self._context(intent)
+        report = self._engine(ctx).check(ctx)
+        return Ticket(
+            "preview",
+            intent,
+            ctx.mode,
+            ctx.order_price,
+            ctx.notional,
+            report,
+            self._clock(),
+            self.playbook,
+            ctx.reference_price,
+        )
+
     # -- helpers ---------------------------------------------------------------------
     def size_buy(self, intent: OrderIntent) -> dict:
         """The largest buy of `intent`'s symbol the sizing checks would pass right now."""

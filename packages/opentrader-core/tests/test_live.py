@@ -291,3 +291,79 @@ def test_the_web_chat_needs_the_box_to_approve_a_live_ticket():
     assert chat.answer(ask_id, True, real_money=True) == "Approved."
     worker.join(5)
     assert result == [True]
+
+
+def web_trader(tmp_path):
+    """The web UI's order ticket on a live account (live trading on for it)."""
+    from opentrader.surfaces.trading import UiTrader
+    from opentrader.surfaces.web import WebApp
+
+    journal = Journal(check_same_thread=False)
+    LiveAccounts(journal).enable(REF, "N1")
+    broker = LiveBroker()
+    gates = []
+
+    def gate():
+        # an approver that would say yes to anything: the trader must still want the box
+        gates.append(OrderGate(broker, Prices(), journal, approver=lambda t: True))
+        return gates[-1]
+
+    trader = UiTrader(gate)
+    web = WebApp(
+        journal,
+        snapshot=lambda: cli._read_snapshot(Prices(), broker),
+        place=lambda item, by, **kw: "",
+        halt_path=tmp_path / "HALT",
+        limits=lambda: {},
+        describe=cli.summarize,
+        trading=trader,
+        key="k3y",
+        port=8700,
+    )
+    return web, journal, broker, trader
+
+
+def test_the_web_order_ticket_needs_the_box_on_a_live_account(tmp_path):
+    import urllib.parse
+
+    web, journal, broker, trader = web_trader(tmp_path)
+    assert trader.place(buy("2"), seen=D(100)).startswith("Not placed: this is a live account")
+    assert not journal.events(kind="approval")
+    headers = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui=k3y"}
+    form = b"kind=order&page=AAPL&side=buy&order_type=market&quantity=2"
+    location = dict(web.handle("POST", "/trade/preview", headers, form).headers)["Location"]
+    token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["review"][0]
+    page = web.handle("GET", location, headers).body
+    assert "LIVE: real money in alpaca:live" in page and 'name="real_money"' in page
+    assert "Approve: real money" in page
+    resp = web.handle("POST", "/trade/confirm", headers, f"review={token}".encode())
+    assert "tick Real money" in urllib.parse.unquote(dict(resp.headers)["Location"])
+    assert not journal.events(kind="approval") and not broker.positions()
+    # still under review: tick the box and approve
+    body = f"review={token}&real_money=1".encode()
+    resp = web.handle("POST", "/trade/confirm", headers, body)
+    assert "Bought 2 AAPL at 100.00." in urllib.parse.unquote(dict(resp.headers)["Location"])
+    [approval] = journal.events(kind="approval")
+    assert approval.payload["approval"]["approved_by"] == "web:local"
+    assert trader.place(buy("1"), seen=D(100), live_ok=True).startswith("Placed")
+    # the account's caps still apply: $1,000 an order by default
+    assert "per-order limit" in trader.place(buy("20"), seen=D(100), live_ok=True)
+
+
+def test_a_web_stop_on_a_live_account_needs_the_box_too(tmp_path):
+    from opentrader.core import OrderType, TimeInForce
+
+    web, journal, broker, trader = web_trader(tmp_path)
+    trader.place(buy("5"), seen=D(100), live_ok=True)
+    stop = OrderIntent(
+        REF,
+        Instrument("AAPL"),
+        Side.SELL,
+        D(5),
+        OrderType.STOP,
+        stop_price=D(95),
+        time_in_force=TimeInForce.GTC,
+    )
+    assert trader.place(stop, seen=D(100)).startswith("Not placed: this is a live account")
+    assert trader.place(stop, seen=D(100), live_ok=True).startswith("Placed")
+    assert [o.status for o in broker.orders()][-1] is OrderStatus.OPEN

@@ -564,6 +564,35 @@ journal. Cancel on an open order and Close on a position go through the same ris
 everything else; Close asks first, and cancels the position's own stop and target before
 selling so they can't sell the same shares again.
 
+You can also place orders yourself, on a stock's page. Each goes through the same order gate
+as the agent's `propose_order`, with every risk check (risk.toml's limits, and a live
+account's caps), and never straight to the broker: Review shows the full ticket (price,
+cost, dollars at risk, % of equity, reward-to-risk, every check) and nothing is sent until you
+Approve. Approving runs every check again on fresh prices and refuses if the price moved more
+than 2% since the review; a review lasts 15 minutes and is good for one Approve. Your click
+is the approval (journaled as `web:local`), as `y` is at the terminal: standing rules never
+approve these orders, and on a live account Approve also wants the Real money box ticked.
+
+- **Order ticket**: buy or sell, in shares or as dollars to risk at the stop-loss (sized the
+  way `get_risk_limits` sizes the agent's buys, never past your limits), market or limit, a
+  stop-loss and target for a buy (placed once it fills, good until cancelled), and day or
+  good-until-cancelled. Stocks only; options have their own ticket below.
+- **Add stop, Change stop, Change target**: a long position without a stop gets Add stop on
+  the desk and its page, and open stops and targets get Change. A new stop or target is a GTC
+  sell stop or sell limit, and replaces the old one by cancel-and-replace: the old order is
+  cancelled only after the new one passed every check and you approved it, right before it is
+  sent. If the broker then refuses the new one, the page says the position is unprotected. A
+  broker holds each share for one exit order (a bracket's pair counts once, and a new order
+  can't join it), so a new stop also cancels a target holding the same shares, which the
+  review lists; a new target never cancels a stop, and is refused instead.
+- **Options**: with `"option"` in `asset_classes` and a data feed that has chains (Yahoo,
+  Alpaca), a stock's page shows the option contracts you hold on it and a small chain (the
+  nearest two expiries, five strikes around the price, bid, ask and mid). Close puts a held
+  contract on a day limit ticket at its mid, and the chain's Buy and Sell open a new one. A
+  roll is two tickets here: close the old contract, then open the new one from the chain;
+  each is checked and approved on its own. Covered-call and cash-secured-put rules apply as
+  always. Option positions on the desk link to their stock's page, with Close.
+
 Approve in the browser does what `opentrader inbox approve` does: it runs every risk check
 again on fresh prices, and refuses when the price moved more than 2% from the ticket. A
 ticket can't be placed twice, even if you approve it in the browser, the terminal and
