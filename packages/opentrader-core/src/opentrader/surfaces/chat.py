@@ -25,7 +25,7 @@ from typing import Any
 
 from ..core.models import OrderIntent
 from ..core.options import describe_contract
-from ..governance import StandingRule, Ticket
+from ..governance import Review, StandingRule, Ticket
 from ..models.gateway import ToolCall
 from ..runtime.engine import ToolRun
 from ..tools import ToolSpec
@@ -116,9 +116,10 @@ _KEY_TROUBLE = re.compile(
 )
 
 
-def explain_error(exc: BaseException, model: str | None) -> str:
+def explain_error(exc: BaseException, model: str | None, instead: str = PICK_ANOTHER) -> str:
     """What went wrong with a reply, in words the user can act on: which key to set, which
-    server to start, or else a short reason. Never echoes a key or token."""
+    server to start, or else a short reason. Never echoes a key or token. `instead`: what
+    else the user can do (pick another model in the chat's menu, by default)."""
     name = type(exc).__name__
     raw = str(exc)
     text = f"{name}: {raw}".lower()
@@ -131,7 +132,7 @@ def explain_error(exc: BaseException, model: str | None) -> str:
     if "invalid provider" in text or ("provider" in text and "not" in text and "support" in text):
         return (
             f"There's no model provider called {provider!r}. A model is provider:name, such "
-            f"as anthropic:claude-sonnet-5-5 or ollama:qwen3.5; {PICK_ANOTHER}."
+            f"as anthropic:claude-sonnet-5-5 or ollama:qwen3.5; {instead}."
         )
     auth = any(
         w in text
@@ -148,38 +149,34 @@ def explain_error(exc: BaseException, model: str | None) -> str:
         if key and not os.environ.get(key):
             return (
                 f"No {who} key: set {key} in the terminal you start `opentrader ui` from, "
-                f"then restart it, or {PICK_ANOTHER}."
+                f"then restart it, or {instead}."
             )
         where = f" in {key}" if key else ""
-        return f"{who} refused the key{where}. Check it, or {PICK_ANOTHER}."
+        return f"{who} refused the key{where}. Check it, or {instead}."
     if provider == "ollama" and any(
         w in text for w in ("connect", "refused", "unreachable", "timed out", "timeout")
     ):
         host = os.environ.get("OLLAMA_API_URL", "localhost:11434").split("://")[-1].rstrip("/")
         return (
             f"Can't reach Ollama at {host}. Is it running? Start it with `ollama serve`, "
-            f"or {PICK_ANOTHER}."
+            f"or {instead}."
         )
     if "connection" in text or "connecterror" in text or "timed out" in text:
-        return f"Can't reach {who}: check your network connection, or {PICK_ANOTHER}."
+        return f"Can't reach {who}: check your network connection, or {instead}."
     if any(w in text for w in ("credit balance", "insufficient_quota", "quota", "billing")):
         return (
-            f"{who} says this account is out of credit or over its quota. Add credit, or "
-            f"{PICK_ANOTHER}."
+            f"{who} says this account is out of credit or over its quota. Add credit, or {instead}."
         )
     if "rate_limit" in text or "rate limit" in text or "error code: 429" in text:
-        return (
-            f"{who} is limiting requests right now. Wait a minute and try again, or {PICK_ANOTHER}."
-        )
+        return f"{who} is limiting requests right now. Wait a minute and try again, or {instead}."
     if "not_found" in text or "not found" in text or "error code: 404" in text:
         if provider == "ollama" and model_name:
             return (
-                f"Ollama doesn't have {model_name}. Run `ollama pull {model_name}`, or "
-                f"{PICK_ANOTHER}."
+                f"Ollama doesn't have {model_name}. Run `ollama pull {model_name}`, or {instead}."
             )
-        return f"{who} has no model {model_name or model!r}. {PICK_ANOTHER.capitalize()}."
+        return f"{who} has no model {model_name or model!r}. {instead.capitalize()}."
     if "overloaded" in text or "error code: 529" in text or "error code: 503" in text:
-        return f"{who} is overloaded right now. Try again in a moment, or {PICK_ANOTHER}."
+        return f"{who} is overloaded right now. Try again in a moment, or {instead}."
     reason = shorten(redact(raw.splitlines()[0] if raw.strip() else name), 200)
     return f"The reply failed ({name}): {reason}"
 
@@ -320,6 +317,7 @@ def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]
         checks=len(ticket.report.checks),
         equity=equity,
         playbook=ticket.playbook,
+        review=ticket.review,
     )
 
 
@@ -333,8 +331,11 @@ def order_card(
     checks: int | None = None,
     equity: Decimal | None = None,
     playbook: str | None = None,
+    review: Review | None = None,
 ) -> dict[str, str]:
-    """A card's parts from an order and its estimates: the chat's tickets and the inbox's."""
+    """A card's parts from an order and its estimates: the chat's tickets and the inbox's.
+    With the reviewer's verdict, `review` is ok, concern, reject or unavailable and
+    `review_text` says it in a sentence."""
     if i.stop_price is not None and i.limit_price is not None:
         how = f"stop {i.stop_price} limit {i.limit_price}"
     elif i.stop_price is not None:
@@ -379,6 +380,11 @@ def order_card(
         card["why"] = i.rationale
     if playbook:
         card["playbook"] = playbook
+    if review is not None:
+        card["review"] = review.verdict
+        card["review_text"] = review.describe()
+        if review.blocks:
+            card["review_blocks"] = "1"
     return card
 
 

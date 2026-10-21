@@ -24,6 +24,8 @@ def _result(res: ProposalResult) -> dict[str, Any]:
     }
     if res.report.failures:
         out["failed_checks"] = {c.name: c.detail for c in res.report.failures}
+    if res.review is not None:
+        out["review"] = {"verdict": res.review.verdict, "reasons": list(res.review.reasons)}
     if res.order is not None:
         out["order"] = to_jsonable(res.order)
     return out

@@ -48,6 +48,8 @@ def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
     lines.append(f"From {item.origin}" + (f", {item.playbook} playbook" if item.playbook else ""))
     if i.rationale:
         lines.append(f"Why: {i.rationale}")
+    if item.review is not None:
+        lines.append(item.review.describe())
     expires = item.expires_at.astimezone(MARKET_TZ).strftime("%H:%M")
     lines.append(f"Expires at {expires} New York time. Approving checks it again first.")
     actions = (

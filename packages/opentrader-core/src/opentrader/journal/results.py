@@ -5,6 +5,7 @@ call. Buys open lots and sells close them first in, first out, per account and s
 with no lot to close (shares bought before opentrader, say) is counted but not scored. A
 trade belongs to the playbook of the ticket that bought it, and when that buy carried a
 stop-loss its result is also given in R: the P&L divided by what the stop put at risk.
+`review_summary` says what the reviewer flagged and how the flagged trades went.
 
 Options count per contract (100 shares). A bought option is risked in full, so its R is the
 P&L over the premium paid. An option sold with no long to close (a covered call, a
@@ -42,6 +43,7 @@ class Trade:
     multiplier: int = 1  # shares per unit: 100 for an option contract
     short: bool = False  # sold first (a written option), bought back later
     fees: Decimal = ZERO  # commissions paid on both fills (backtests; the journal has none)
+    ticket_id: str | None = None  # the ticket that opened it
 
     @property
     def pnl(self) -> Decimal:
@@ -149,6 +151,7 @@ class _Lot:
     stop: Decimal | None
     multiplier: int = 1
     short: bool = False
+    ticket_id: str | None = None
 
 
 def trade_results(
@@ -208,6 +211,7 @@ def trade_results(
                     risk=risk,
                     multiplier=mult,
                     short=lot.short,
+                    ticket_id=lot.ticket_id,
                 )
             )
             lot.quantity -= used
@@ -227,6 +231,7 @@ def trade_results(
                     _dec(stop),
                     mult,
                     short=not buying,
+                    ticket_id=fill.ticket_id,
                 )
             )
         else:
@@ -265,3 +270,66 @@ def _exit_kind(order: dict[str, Any]) -> str:
 
 def _dec(value: Any) -> Decimal | None:
     return None if value is None else Decimal(str(value))
+
+
+@dataclass(frozen=True)
+class ReviewSummary:
+    """What the reviewer did: tickets it read, those it flagged (a concern or a reject),
+    those it couldn't check, and how the flagged ones that were placed anyway went."""
+
+    reviewed: int
+    flagged: int
+    rejected: int
+    unavailable: int
+    placed: int  # flagged tickets that were approved and sent anyway
+    trades: Summary  # closed trades those placed tickets opened
+
+    def describe(self) -> str:
+        """In a sentence, for `opentrader report` and the Results page; "" when the
+        reviewer read no tickets."""
+        if not self.reviewed:
+            return ""
+        noun = "ticket" if self.reviewed == 1 else "tickets"
+        text = f"reviewer read {self.reviewed} {noun}, flagged {self.flagged}"
+        if self.rejected:
+            text += f" ({self.rejected} rejected)"
+        if self.unavailable:
+            text += f", couldn't check {self.unavailable}"
+        if self.flagged:
+            text += f"; {self.placed} flagged placed anyway"
+            t = self.trades
+            if t.trades:
+                won = f", {t.wins} won" if t.trades > 1 else (" won" if t.wins else " lost")
+                pnl = f"{'+' if t.pnl >= 0 else '-'}${abs(t.pnl):,.2f}"
+                closed = f"{t.trades} closed trade{'s' * (t.trades != 1)}"
+                text += f", {closed}{won}, P&L {pnl}"
+        return text
+
+
+def review_summary(
+    journal: Journal,
+    results: Results,
+    *,
+    since: datetime | None = None,
+    account_ref: str | None = None,
+) -> ReviewSummary:
+    """The reviewer's record since `since`, against `results` for how flagged trades went.
+    A verdict used again (an inbox ticket placed later) counts once."""
+    verdicts: dict[str, str] = {}  # by ticket
+    asked: dict[tuple[str, str], str] = {}  # by the review itself: each time it was asked
+    for e in journal.events(kind="ticket_reviewed", account_ref=account_ref, since=since):
+        verdict = str(e.payload.get("verdict"))
+        verdicts[e.ticket_id or ""] = verdict
+        asked[(str(e.payload.get("order")), str(e.payload.get("at")))] = verdict
+    flagged = {t for t, v in verdicts.items() if v in ("concern", "reject")}
+    approved = {
+        e.ticket_id for e in journal.events(kind="approval", account_ref=account_ref, since=since)
+    }
+    return ReviewSummary(
+        reviewed=len(asked),
+        flagged=sum(1 for v in asked.values() if v in ("concern", "reject")),
+        rejected=sum(1 for v in asked.values() if v == "reject"),
+        unavailable=sum(1 for v in asked.values() if v == "unavailable"),
+        placed=len(flagged & approved),
+        trades=summarize(t for t in results.trades if t.ticket_id in flagged),
+    )

@@ -70,10 +70,10 @@ from ..core.serialize import order_from_json
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import LiveAccounts, is_live_ref
-from ..governance.risk import HARD_LIMITS, RiskLimits
+from ..governance.risk import HARD_LIMITS, REVIEWER_KEYS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
-from ..journal import Journal, JournalEvent, Results, trade_results
+from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
 from ..tools.registry import Tier
 from ..triggers.config import AutomationConfig
 from ..triggers.inbox import Inbox, InboxItem
@@ -735,6 +735,8 @@ class WebApp:
             )
         if not p.passed or p.intent is None or p.ticket is None:
             return _back(back, "Nothing placed: the risk checks blocked that order.")
+        if p.ticket.review is not None and p.ticket.review.blocks:
+            return _back(back, "Nothing placed: the reviewer blocked that order.")
         live = p.ticket.mode != "paper" or is_live_ref(p.intent.account_ref)
         live_ok = live and form.get("real_money") == "1"
         if live and not live_ok:
@@ -747,6 +749,7 @@ class WebApp:
             seen=p.ticket.ref_price or p.ticket.est_price,
             live_ok=live_ok,
             cancel_first=[o.order_id for o in draft.cancels],
+            reviewed=p.ticket.review,
         )
         return _back(_placed(back, text), self._order_words(text))
 
@@ -993,6 +996,8 @@ class WebApp:
         if self.risk_path is None:
             return _back("/settings/risk", "Risk limits are read-only in this UI.")
         typed = {k: form[k][:500] for k in riskfile.editable() if k in form}
+        if "reviewer_mode" in form and "reviewer_model" not in form:
+            typed["reviewer_model"] = ""  # the box was emptied (a blank field isn't sent)
         try:
             plan = riskfile.plan_change(self.risk_path, typed)
         except (ValueError, OSError) as exc:
@@ -1562,6 +1567,7 @@ class WebApp:
             checks=len(checks[0].payload.get("checks") or []) if checks else None,
             equity=equity,
             playbook=item.playbook,
+            review=item.review,
         )
         left = int((item.expires_at - now).total_seconds() // 60)
         expires = f"{left // 60}h {left % 60:02d}m" if left >= 60 else f"{left}m"
@@ -1723,6 +1729,9 @@ class WebApp:
             for n, name in ((7, "7 days"), (30, "30 days"), (0, "all time"))
         )
         parts = [f'<p class="windows">Results for {window}. {choices}</p>']
+        reviewed = review_summary(self.journal, results, since=since).describe().capitalize()
+        if reviewed:
+            parts.append(f'<p class="muted reviewed">{escape(reviewed)}.</p>')
         if not s.trades:
             parts.append(
                 _empty(
@@ -2743,6 +2752,10 @@ label.live input { margin-right: 6px; }
 .tk dt { color: var(--muted); font-size: 11.5px; }
 .tk dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tk .why { font-size: 13px; margin: 0 0 10px; }
+.tk .reviewer { font-size: 13px; margin: 0 0 10px; padding: 6px 8px; border-radius: 8px; }
+.tk .reviewer.good { background: var(--good-soft); }
+.tk .reviewer.warn { background: var(--warn-soft); }
+.tk .reviewer.bad { background: var(--bad-soft); }
 .tk .done { font-weight: 600; font-size: 13px; }
 .tk form { display: flex; gap: 8px; margin: 0; }
 .tk pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 10px;
@@ -3606,6 +3619,21 @@ def _card_body(c: dict[str, str]) -> str:
         f'<span class="muted">{escape(c["how"])}</span></div>'
         f"<dl>{dl}</dl>{why}"
         f'<div class="muted" style="margin:0 0 10px">{escape(c["checks"])}{pct}</div>'
+        f"{_review_line(c)}"
+    )
+
+
+_REVIEW_TONE = {"ok": "good", "concern": "warn", "reject": "bad", "unavailable": "bad"}
+
+
+def _review_line(c: dict[str, str]) -> str:
+    """The reviewer's verdict on a ticket card, colored by how worrying it is."""
+    if not c.get("review"):
+        return ""
+    tone = _REVIEW_TONE.get(c["review"], "muted")
+    return (
+        f'<p class="reviewer {tone}" role="note"><strong>{escape(c["review"]).upper()}</strong> '
+        f"{escape(c.get('review_text', ''))}</p>"
     )
 
 
@@ -3837,6 +3865,7 @@ def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -
         est_notional=t.est_notional,
         checks=len(t.report.checks),
         equity=p.equity,
+        review=t.review,
     )
     if i.order_type is OrderType.STOP and i.stop_price is not None and t.ref_price is not None:
         # a protective stop: what the shares lose from here if it fills
@@ -3874,6 +3903,13 @@ def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -
         change = "on its page" if inbox else "below"
         lead = f"The risk checks block this order, so it can't be placed. Change it {change}."
         approve = ""
+    elif t.review is not None and t.review.blocks:
+        change = "on its page" if inbox else "below"
+        lead = (
+            "The reviewer rejects this order and the reviewer is in block mode, so it can't "
+            f"be placed. Change it {change}."
+        )
+        approve = ""
     else:
         lead = (
             "Nothing is sent until you approve. Approving runs every check again on fresh "
@@ -3885,7 +3921,8 @@ def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -
             f'<button class="primary">{"Approve: real money" if live else "Approve"}</button>'
             "</form>"
         )
-    cls = "card review confirm" if live or failures else "card review"
+    blocked = bool(failures) or (t.review is not None and t.review.blocks)
+    cls = "card review confirm" if live or blocked else "card review"
     where = ' id="review"'
     if inbox:
         where = ""
@@ -4526,17 +4563,35 @@ _RISK_HELP = {
     "max_options_pct": "long option premium, of equity",
     "option_price_band_pct": "limit price from the midpoint",
     "max_crypto_pct": "crypto held and open buys, of equity",
+    "reviewer_model": "provider:model; empty turns the reviewer off",
+    "reviewer_mode": "advise shows its verdict; block also stops a reject",
+    "reviewer_timeout_seconds": "0 waits 60s, or 180s for an Ollama model",
 }
 
 
 def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
-    numbers, switches, lists = [], [], []
+    numbers, switches, lists, reviewer = [], [], [], []
     for name in riskfile.editable():
         value = typed.get(name, riskfile.form_value(current, name))
         words = escape(name.replace("_", " "))
         help_text = _RISK_HELP.get(name, "")
         default = getattr(current, name)
-        if isinstance(default, bool):
+        if name == "reviewer_mode":
+            options = "".join(
+                f"<option{' selected' if value == v else ''}>{v}</option>"
+                for v in ("advise", "block")
+            )
+            reviewer.append(
+                f'<label>mode <select name="{name}">{options}</select>'
+                f'<span class="muted">{escape(help_text)}</span></label>'
+            )
+        elif name == "reviewer_model":
+            reviewer.append(
+                f'<label>model <input name="{name}" value="{escape(value)}" maxlength="120" '
+                'placeholder="off, or such as anthropic:claude-haiku-4-5">'
+                f'<span class="muted">{escape(help_text)}</span></label>'
+            )
+        elif isinstance(default, bool):
             if name == "allow_live" and not current.allow_live:
                 switches.append(
                     f'<label>{words} <span class="nowrap"><strong>false</strong></span>'
@@ -4560,16 +4615,22 @@ def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
             cap = HARD_LIMITS.get(name)
             limit = f"at most {cap:,}" if cap is not None else ""
             sub = "; ".join(t for t in (help_text, limit) if t)
-            numbers.append(
+            field = (
                 f'<label>{words} <input name="{name}" value="{escape(value)}" '
                 f'inputmode="decimal" maxlength="20"><span class="muted">{escape(sub)}</span>'
                 "</label>"
             )
+            (reviewer if name in REVIEWER_KEYS else numbers).append(field)
     return (
         '<form method="post" action="/settings/risk/save" class="riskform">'
         f'<h2>Limits</h2><div class="grid">{"".join(numbers)}</div>'
         f'<h2>Switches</h2><div class="grid">{"".join(switches)}</div>'
         f'<h2>Lists</h2><div class="grid">{"".join(lists)}</div>'
+        '<h2>Reviewer</h2><p class="muted">A second model reads each order ticket once the '
+        "checks pass, before you approve it. Its reject or silence stops a standing rule "
+        "from approving; in block mode its reject also blocks the order. Turning it off, or "
+        "from block to advise, asks you to confirm.</p>"
+        f'<div class="grid">{"".join(reviewer)}</div>'
         '<p><button class="primary">Save limits</button> '
         '<a href="/settings/risk">Undo my changes</a></p></form>'
     )

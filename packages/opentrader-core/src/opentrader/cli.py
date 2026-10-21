@@ -16,7 +16,7 @@ import threading
 import time as clock
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -75,6 +75,8 @@ from .governance import (
     MarketCalendar,
     OrderGate,
     ProposalResult,
+    Review,
+    Reviewer,
     RiskLimits,
     StandingRule,
     StandingRules,
@@ -87,7 +89,7 @@ from .governance.live import DEFAULT_MAX_ORDER as DEFAULT_LIVE_MAX_ORDER
 from .governance.live import DEFAULT_MAX_ORDERS_PER_DAY as DEFAULT_LIVE_ORDERS_PER_DAY
 from .governance.live import HARD_MAX_ORDER as HARD_LIVE_MAX_ORDER
 from .journal import Journal, JournalEvent, results_tools, trade_results
-from .journal.results import Summary
+from .journal.results import Summary, review_summary
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
 from .runtime.engine import (
@@ -122,6 +124,10 @@ from .triggers.tradingview import WEBHOOK_PATH
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_DATA = "yfinance"
 DEFAULT_BROKER = "paper"
+REVIEWER_HELP = (
+    "ask this model (provider:model) about each order ticket before you approve it, for this "
+    "session, in place of [reviewer] model in risk.toml; the mode stays risk.toml's"
+)
 EXIT_WORDS = {"exit", "quit", ":q"}
 
 
@@ -300,6 +306,8 @@ def format_ticket(ticket: Ticket) -> str:
     if i.rationale:
         lines.append(f"    Why: {i.rationale}")
     lines.append(f"    Risk checks: all {len(ticket.report.checks)} passed")
+    if ticket.review is not None:
+        lines.append(f"    {ticket.review.describe()}")
     return "\n".join(lines)
 
 
@@ -411,8 +419,11 @@ def build_desk(
     ask: Callable[[Ticket], bool] = ask_ticket,
     approver: Callable[[ToolSpec, ToolCall], bool] = ask_approval,
     on_auto_approve: Callable[[Ticket, StandingRule], None] = show_auto_approval,
+    reviewer_model: str | None = None,
 ) -> Desk:
-    """A chat session, or with `queue` an unattended one whose tickets go to the inbox."""
+    """A chat session, or with `queue` an unattended one whose tickets go to the inbox.
+    `reviewer_model` (`--reviewer`) asks that model about each ticket in place of the one in
+    risk.toml's [reviewer]; the mode still comes from risk.toml."""
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
     except (ValueError, OSError) as exc:
@@ -433,13 +444,21 @@ def build_desk(
         or os.environ.get("OPENTRADER_MODEL")
         or DEFAULT_MODEL
     )
+    if reviewer_model:
+        try:  # checked like risk.toml's, so a typo fails here and not on the first order
+            replace(limits, reviewer_model=reviewer_model.strip())
+        except ValueError as exc:
+            raise SetupError(f"--reviewer: {exc}") from None
+    described = limits.describe()
+    if reviewer_model:
+        described["reviewer_model"] = f"{reviewer_model} (--reviewer)"
     journal.record(
         "session_start",
         {
             "model": model,
             "data": data_ref,
             "playbook": playbook_name,
-            "limits": limits.describe(),
+            "limits": described,
             "source": source,
         },
     )
@@ -459,6 +478,11 @@ def build_desk(
             halt_path=halt_path(),
             playbook=playbook_name,
             queue=queue,
+            # always there, so a [reviewer] turned on in the web UI applies to this session
+            reviewer=Reviewer(
+                model=(reviewer_model or "").strip() or None,
+                playbook_text=playbook.persona if playbook is not None else None,
+            ),
         )
         gate.sync()  # snapshot opening equity and pick up orders that filled while away
     registry = build_registry(data, broker, gate, source)
@@ -505,6 +529,7 @@ def chat(
     broker_ref: str = DEFAULT_BROKER,
     playbook_name: str | None = None,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
+    reviewer_model: str | None = None,
 ) -> int:
     journal = Journal(journal_path or ":memory:")
     try:
@@ -519,6 +544,7 @@ def chat(
             keeps_journal=bool(journal_path),
             broker_ref=broker_ref,
             token_budget=token_budget,
+            reviewer_model=reviewer_model,
         )
     except SetupError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -530,6 +556,11 @@ def chat(
     if playbook is not None:
         account += f" · {playbook.name} playbook"
     print(f"opentrader {__version__} · {model} · {feed} · {account} · type 'exit' to quit")
+    if gate is not None and gate.reviewer is not None:
+        on = gate.reviewer.model_for(gate.risk.limits.reviewer_model)
+        if on:
+            mode = gate.risk.limits.reviewer_mode
+            print(f"reviewer {on} reads each ticket first ({mode} mode)")
     if halt_path().exists():
         print("trading is halted; run `opentrader resume` to allow orders again")
     rules = standing.active() if standing is not None else []
@@ -1109,6 +1140,21 @@ def _doctor_model(model: str, check: Checkup, gateway: Any = None) -> None:
         )
 
 
+def _doctor_reviewer(model: str, check: Checkup, gateway: Any = None, timeout: int = 0) -> None:
+    """One small call to the reviewer model: does it answer in time with a verdict?"""
+    review = Reviewer(gateway).health_check(model, timeout)
+    took = f" ({review.seconds:.1f}s)"
+    if review.error:
+        check.fail(f"reviewer {model}: {review.error}")
+    elif review.verdict == "unavailable":
+        check.warn(
+            f"reviewer {model} answered without a verdict it can read{took}; every ticket "
+            "would show the reviewer as unavailable, so try another model"
+        )
+    else:
+        check.ok(f"reviewer {model} answered with a verdict{took}")
+
+
 def doctor(
     model: str | None,
     data_ref: str | None,
@@ -1120,9 +1166,11 @@ def doctor(
     skip_model: bool = False,
     paper_state: str | None = None,
     check: Checkup | None = None,
+    reviewer_model: str | None = None,
 ) -> int:
     """Check every piece a chat needs, with real calls, before money depends on it. The
-    web UI passes a quiet `check` and reads its lines."""
+    web UI passes a quiet `check` and reads its lines. `reviewer_model` is `--reviewer`'s
+    model, in place of risk.toml's [reviewer] one."""
     check = check or Checkup()
     check.note("opentrader doctor")
     limits = RiskLimits()
@@ -1191,6 +1239,12 @@ def doctor(
     else:
         check.note(f"model {model}")
         _doctor_model(model, check)
+    reviewer = reviewer_model or limits.reviewer_model
+    if reviewer and skip_model:
+        check.note(f"reviewer {reviewer}: skipped")
+    elif reviewer:
+        check.note(f"reviewer {reviewer} ({limits.reviewer_mode} mode)")
+        _doctor_reviewer(reviewer, check, timeout=limits.reviewer_timeout_seconds)
     if check.failed:
         check.note(f"{check.failed} problem{'s' if check.failed > 1 else ''} found")
         return 1
@@ -1467,6 +1521,8 @@ def summarize(event: JournalEvent) -> str:
         return f"{p['rule_id']} revoked by {p['by']}"
     if event.kind == "decline":
         return f"declined by {p['by']}" + (f" ({p['reason']})" if p.get("reason") else "")
+    if event.kind == "ticket_reviewed":
+        return review_words(p)
     if event.kind == "fill":
         return f"{p['quantity']} at {p['price']}"
     if event.kind == "tool_run":
@@ -1542,6 +1598,18 @@ def summarize(event: JournalEvent) -> str:
     return json.dumps(p, default=str)[:100]
 
 
+def review_words(p: dict[str, Any]) -> str:
+    """A `ticket_reviewed` event in words: the verdict, why, and what it did to the order."""
+    review = Review.from_payload(p)
+    if review is None:
+        return json.dumps(p, default=str)[:100]
+    text = review.describe()
+    took = " (its verdict from the review you saw)" if p.get("reused") else ""
+    if not took and review.seconds:
+        took = f" ({review.seconds:.1f}s)"
+    return (text + took)[:400]
+
+
 def show_journal(journal_path: str, limit: int, ticket: str | None, everything: bool) -> int:
     if not journal_path:
         print("the journal is off (in-memory only); set --journal or OPENTRADER_JOURNAL")
@@ -1584,9 +1652,8 @@ def show_report(
         print(f"no journal yet at {journal_path}")
         return 0
     since = datetime.now(UTC) - timedelta(days=days) if days else None
-    results = trade_results(
-        Journal(journal_path), since=since, account_ref=account, playbook=playbook
-    )
+    journal = Journal(journal_path)
+    results = trade_results(journal, since=since, account_ref=account, playbook=playbook)
     window = f"the last {days:g} days" if days else "all time"
     scope = ", ".join(x for x in (account, f"{playbook} playbook" if playbook else None) if x)
     print(f"results for {window}" + (f" ({scope})" if scope else ""))
@@ -1604,6 +1671,9 @@ def show_report(
         if s.average_r is not None:
             noun = "trade" if s.with_stop == 1 else "trades"
             print(f"  average {s.average_r:+.2f}R over {s.with_stop} {noun} with a stop-loss")
+    line = review_summary(journal, results, since=since, account_ref=account).describe()
+    if line:
+        print(f"  {line}")
     groups = results.by_playbook()
     if len(groups) > 1 or (groups and None not in groups):
         print("by playbook")
@@ -1894,6 +1964,8 @@ def _describe(item: InboxItem, now: datetime) -> str:
     out = f"  {line}\n      {where} · {when}"
     if i.rationale:
         out += f"\n      Why: {i.rationale}"
+    if item.review is not None:
+        out += f"\n      {item.review.describe()}"
     return out
 
 
@@ -1953,6 +2025,7 @@ def _inbox_gate(args: argparse.Namespace, journal: Journal, item: InboxItem) -> 
         broker_ref=args.broker,
         token_budget=0,
         source="inbox",
+        reviewer_model=getattr(args, "reviewer", None),
     )
     gate = desk.gate
     if gate is None:
@@ -1989,6 +2062,12 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
             print("\n" + format_ticket(ticket))
             if ticket.mode == "live":
                 refused.append("a live order is never approved by --yes; run it without --yes")
+                return False
+            if ticket.review is not None and ticket.review.needs_human:
+                refused.append(
+                    f"the reviewer {ticket.review.headline()}, so --yes doesn't approve it; "
+                    "run it without --yes to decide"
+                )
                 return False
             return True
     else:
@@ -2038,7 +2117,8 @@ def place_ticket(
     gate.approver = guarded
     gate.approved_by = by
     try:
-        result = gate.propose(item.intent)
+        # the verdict the ticket showed, used again while it's fresh: the user saw that one
+        result = gate.propose(item.intent, reviewed=item.review)
     except BaseException:
         inbox.release(item.ticket_id)
         raise
@@ -2084,9 +2164,14 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
             return f"Not placed, the broker said {type(exc).__name__}: {exc}. Still in the inbox."
         if result is None:
             return "Nothing done: it is being placed or declined elsewhere."
+        news = ""
+        review = result.review
+        seen = item.review.at if item.review is not None else None
+        if review is not None and review.verdict != "ok" and review.at != seen:
+            news = f" {review.describe()}"  # asked again (the ticket's verdict was stale)
         if result.outcome == "submitted" and result.order is not None:
             order = result.order
-            return f"Placed: order {order.order_id} is {order.status.value}."
+            return f"Placed: order {order.order_id} is {order.status.value}.{news}"
         if lost:
             return f"Not placed: {lost[0]}."
         if moved:
@@ -2256,6 +2341,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
             queue=inbox.add,
             source=origin,
             on_event=progress,
+            reviewer_model=args.reviewer,
         )
         if desk.gate is None:
             raise SetupError("no broker or market data; orders can't be proposed")
@@ -2764,6 +2850,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             ask=chat.ask_ticket,
             approver=chat.ask_tool,
             on_auto_approve=chat.on_auto_approve,
+            reviewer_model=args.reviewer,
         )
 
     def trade_gate() -> OrderGate:
@@ -2781,6 +2868,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             token_budget=0,
             source="web",
             ask=lambda ticket: True,
+            reviewer_model=args.reviewer,
         )
         if desk.gate is None:
             raise SetupError(f"{args.broker} or its market data could not be opened")
@@ -2918,6 +3006,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             ("--risk", args.risk),
             ("--config", args.config),
             ("--model", args.model),
+            ("--reviewer", args.reviewer),
         ):
             if value is not None:
                 command += [flag, str(value)]
@@ -2957,6 +3046,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             skip_model=skip_model,
             paper_state=_path(args.paper_state),
             check=check,
+            reviewer_model=args.reviewer,
         )
         return check.lines
 
@@ -3133,6 +3223,7 @@ def main(argv: list[str] | None = None) -> int:
         default=journal_default,
         help="SQLite journal file; empty string for in-memory (env OPENTRADER_JOURNAL)",
     )
+    chat_cmd.add_argument("--reviewer", metavar="MODEL", help=REVIEWER_HELP)
 
     connect_cmd = sub.add_parser("connect", help="save a connector's keys to the OS keychain")
     connect_cmd.add_argument("ref", help="connector and account label, such as alpaca:paper")
@@ -3228,8 +3319,11 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
     )
     doctor_cmd.add_argument(
-        "--skip-model", action="store_true", help="skip the model call (it costs a few tokens)"
+        "--skip-model",
+        action="store_true",
+        help="skip the model calls, the reviewer's too (they cost a few tokens)",
     )
+    doctor_cmd.add_argument("--reviewer", metavar="MODEL", help="reviewer model to test")
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
@@ -3256,6 +3350,7 @@ def main(argv: list[str] | None = None) -> int:
             default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
         )
         cmd.add_argument("--risk", default=risk_default)
+        cmd.add_argument("--reviewer", metavar="MODEL", help=REVIEWER_HELP)
 
     signal_cmd = sub.add_parser("signal", help="hand the agent a trade idea to look at")
     signal_cmd.add_argument("side", choices=["buy", "sell"])
@@ -3415,6 +3510,7 @@ def main(argv: list[str] | None = None) -> int:
             args.broker,
             args.playbook,
             args.token_budget,
+            args.reviewer,
         )
     if args.command == "connect":
         return connect(args.ref, check=not args.no_check)
@@ -3457,6 +3553,7 @@ def main(argv: list[str] | None = None) -> int:
             args.symbol,
             args.skip_model,
             str(Path(args.paper_state).expanduser()) if args.paper_state else None,
+            reviewer_model=args.reviewer,
         )
     if args.command == "halt":
         return halt()

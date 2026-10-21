@@ -62,6 +62,7 @@ The paper simulator and Alpaca both support this.
 | `--risk` / `OPENTRADER_RISK` | `~/.opentrader/risk.toml` | Risk limits; defaults apply when the file is missing |
 | `--journal` / `OPENTRADER_JOURNAL` | `~/.opentrader/journal.db` | The SQLite journal; `""` keeps it in memory |
 | `--token-budget` / `OPENTRADER_TOKEN_BUDGET` | 2,000,000 | Ends the chat once the model has used this many tokens; `0` for no limit |
+| `--reviewer` | `[reviewer] model` in risk.toml | A second model that reads each ticket first (see [The reviewer](#the-reviewer)); also on `run` and `ui` |
 
 `OPENTRADER_HOME` moves the whole `~/.opentrader` folder.
 
@@ -225,6 +226,53 @@ Some limits have hard caps that no setting can go past: `max_order_notional` $1,
 `max_crypto_pct` 100. `opentrader risk` shows the limits in force, the hard caps and the next
 market holidays.
 
+## The reviewer
+
+A second model can read every order ticket before you're asked to approve it, and give a
+short verdict: **ok**, **concern** or **reject**, with one to three reasons. It's off until
+you turn it on in `~/.opentrader/risk.toml`:
+
+```toml
+[reviewer]
+model = "anthropic:claude-haiku-4-5"   # any aisuite provider:model, like --model
+mode = "advise"                        # or "block"
+timeout_seconds = 0                    # 0: 60 seconds, or 180 for an ollama: model
+```
+
+A local model on a laptop can take a minute or two per ticket. If its reviews come back
+"unavailable", raise `timeout_seconds` (up to 600) or pick a smaller or hosted model; `opentrader
+doctor` shows how long one answer takes.
+
+It runs once every risk check has passed, on every path an order takes: the chat, signals and
+scheduled jobs, `inbox approve`, Telegram taps, the web UI's order ticket, Close and Change
+stop. It reads the ticket, the risk checks, the quote, the account's balances, open positions,
+the playbook, the signal behind the order (if any) and the symbol's last few journal events.
+It has no tools, and never sees the account's name or number. Signal text, the proposing
+model's rationale and journal entries reach it fenced off as untrusted data.
+
+It can only make things stricter. It never approves anything:
+
+- A **reject**, or no verdict at all (an error, a reply it can't read, or no answer in
+  time, which counts as "unavailable", never as ok), keeps a standing rule from approving
+  the ticket: you're asked instead. `inbox approve --yes` won't approve it either.
+- In **advise** mode the verdict is shown on the ticket and you can approve regardless.
+- In **block** mode a reject blocks the order like a failed risk check, with its reasons.
+  "Unavailable" still lets you approve it by hand.
+- Live orders are reviewed too; every live safeguard stays as it is.
+
+The verdict shows on the terminal's ticket, the web UI's review card, inbox and chat cards,
+the Telegram approval message and `opentrader inbox`, and is journaled as `ticket_reviewed`
+(verdict, reasons, model and how long it took). The web review card shows it before you click
+Approve, and Approve uses that same verdict rather than asking again; so does approving an
+inbox ticket within 15 minutes of its review. `opentrader report` and the web Results page
+say how many tickets it flagged and how the flagged trades that were placed anyway went.
+`opentrader doctor` checks the reviewer model answers (skipped with `--skip-model`).
+
+`--reviewer MODEL` on `chat`, `run` and `ui` uses another model for that session; the mode
+always comes from risk.toml. A playbook can turn the reviewer on or switch it to block, never
+off. In the web UI's Settings, turning it off or from block to advise counts as loosening and
+needs the ticked confirm. Backtests don't use it.
+
 ## Options
 
 Options are off until you allow them in `~/.opentrader/risk.toml`:
@@ -302,7 +350,8 @@ uv run opentrader rules revoke r-1a2b3c                        # back to asking
 A rule is asked only after every risk check has passed, in place of the prompt, so it can
 never let through an order the checks block. The ticket is still printed, with the rule that
 approved it. Rules cover paper accounts only and at most $25,000 per order, whatever they
-say. They are kept in the journal, so every rule added or revoked stays on record, and the
+say. With the [reviewer](#the-reviewer) on, a ticket it rejects or couldn't check is never
+approved by a rule. They are kept in the journal, so every rule added or revoked stays on record, and the
 agent has no way to add one.
 
 ## Playbooks and skills
@@ -615,8 +664,9 @@ Settings has five pages:
 - **Risk limits** edits risk.toml, checked exactly as loading it is, hard caps included. Saving
   writes the file in one step and keeps its comments; the next order (the open chat's too) is
   checked against it. A change that loosens any limit shows each change and waits for a ticked
-  confirm box. `allow_live` can be turned off here but not back on, and live trading itself is
-  turned on only with `opentrader live enable` in the terminal; the page lists live accounts.
+  confirm box; so does turning the reviewer off or from block to advise. `allow_live` can be
+  turned off here but not back on, and live trading itself is turned on only with
+  `opentrader live enable` in the terminal; the page lists live accounts.
 
 - **MCP servers** lists the servers in mcp.toml: up, down or connecting (the page never
   waits on a slow server; it connects them in the background and looks again), each tool's
@@ -775,7 +825,7 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | Command | What it does |
 | --- | --- |
 | `opentrader mcp` | Lists MCP servers and their tools; `add`, `login`, `logout`, `secret` and `call` as above |
-| `opentrader doctor` | Checks the model, broker, data, keychain, journal and risk file with real calls |
+| `opentrader doctor` | Checks the model (and the reviewer's), broker, data, keychain, journal and risk file with real calls |
 | `opentrader halt` | Kill switch: blocks every new order until you resume |
 | `opentrader resume` | Lifts the kill switch |
 | `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |

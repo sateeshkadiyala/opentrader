@@ -13,6 +13,10 @@ unusual layout), the file is written out fresh from the values instead, without 
 
 `allow_live` can be turned off here but never back on: live trading is turned on from the
 terminal (`opentrader live enable`, which asks for the account number).
+
+The reviewer's settings are `reviewer_model` and `reviewer_mode` here and in the form, and
+the file's `[reviewer]` table (`model`, `mode`) on disk. Turning the reviewer off, or
+switching it from block to advise, loosens it; picking another model does not.
 """
 
 from __future__ import annotations
@@ -30,13 +34,15 @@ from pathlib import Path
 from typing import Any
 
 from ..core.models import AssetClass
-from .risk import RiskLimits
+from .reviewer import Reviewer
+from .risk import REVIEWER_KEYS, RiskLimits
 
 LIVE_FROM_TERMINAL = (
     "Live trading can't be turned back on from the browser. Set allow_live = true in "
     "risk.toml yourself; each live account also needs `opentrader live enable`."
 )
 _KEY_LINE = re.compile(r"^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)(.*)$")
+_TABLE_LINE = re.compile(r"^\s*\[\s*([A-Za-z0-9_.-]+)\s*\]\s*(#.*)?$")
 
 
 @dataclass(frozen=True)
@@ -98,7 +104,12 @@ def plan_change(path: Path, typed: Mapping[str, str]) -> RiskPlan:
     for name, text in typed.items():
         if form_value(current, name) == text.strip():
             continue  # untouched: keep the file's own spelling
-        wanted[name] = _parse(current, name, text)
+        if name in REVIEWER_KEYS:
+            table = dict(wanted.get("reviewer") or {})
+            table[REVIEWER_KEYS[name]] = _parse(current, name, text)
+            wanted["reviewer"] = table
+        else:
+            wanted[name] = _parse(current, name, text)
     limits = RiskLimits.from_mapping(wanted)
     if current.allow_live is False and limits.allow_live:
         raise ValueError(LIVE_FROM_TERMINAL)
@@ -124,7 +135,7 @@ def save(path: Path, plan: RiskPlan) -> bool:
     afresh."""
     if read_file(path) != dict(plan.file_values):
         raise ValueError("risk.toml changed since you made these changes. Look again and save.")
-    lines = {c.name: _literal(plan.limits, c.name) for c in plan.changes}
+    lines = {_key(c.name): _literal(plan.limits, c.name) for c in plan.changes}
     old = path.read_text() if path.exists() else ""
     text = _edit(old, lines)
     kept = True
@@ -133,10 +144,16 @@ def save(path: Path, plan: RiskPlan) -> bool:
             raise ValueError
     except (ValueError, tomllib.TOMLDecodeError):
         kept = False
-        values = {**{k: _literal_raw(v) for k, v in plan.file_values.items()}, **lines}
-        text = "# risk limits, written by the opentrader web UI\n" + "".join(
-            f"{k} = {v}\n" for k, v in values.items()
-        )
+        values = {
+            **{k: _literal_raw(v) for k, v in plan.file_values.items() if k != "reviewer"},
+            **{f"reviewer.{k}": _literal_raw(v) for k, v in _table(plan.file_values).items()},
+            **lines,
+        }
+        top = [f"{k} = {v}\n" for k, v in values.items() if "." not in k]
+        table = [f"{k.split('.', 1)[1]} = {v}\n" for k, v in values.items() if "." in k]
+        text = "# risk limits, written by the opentrader web UI\n" + "".join(top)
+        if table:
+            text += "\n[reviewer]\n" + "".join(table)
     if RiskLimits.from_mapping(tomllib.loads(text)) != plan.limits:
         raise ValueError("couldn't write risk.toml so it reads back the same; nothing saved")
     _write_atomic(path, text)
@@ -146,10 +163,22 @@ def save(path: Path, plan: RiskPlan) -> bool:
 # -- helpers --------------------------------------------------------------------------------
 
 
+def _key(name: str) -> str:
+    """Where a setting lives in the file: reviewer_model is `model` in [reviewer]."""
+    return f"reviewer.{REVIEWER_KEYS[name]}" if name in REVIEWER_KEYS else name
+
+
+def _table(file_values: Mapping[str, Any]) -> Mapping[str, Any]:
+    table = file_values.get("reviewer")
+    return table if isinstance(table, Mapping) else {}
+
+
 def _parse(current: RiskLimits, name: str, text: str) -> Any:
     """The typed text as the TOML value it stands for, for `from_mapping` to check."""
     default = getattr(current, name)
     text = text.strip()
+    if isinstance(default, str):
+        return text
     if isinstance(default, bool):
         if text not in ("true", "false"):
             raise ValueError(f"{name} must be true or false")
@@ -162,9 +191,20 @@ def _parse(current: RiskLimits, name: str, text: str) -> Any:
     return items
 
 
+def _wait(limits: RiskLimits) -> float:
+    return Reviewer().timeout_for(limits.reviewer_model, limits.reviewer_timeout_seconds)
+
+
 def _looser(current: RiskLimits, name: str, limits: RiskLimits) -> bool:
     """Whether the new value is one a playbook couldn't set: tightening keeps the stricter
-    of two values, so a change it wouldn't keep loosens the limit."""
+    of two values, so a change it wouldn't keep loosens the limit. The reviewer's model is
+    the exception: another model is a change, not a loosening; none at all is one."""
+    if name == "reviewer_model":
+        return bool(current.reviewer_model) and not limits.reviewer_model
+    if name == "reviewer_timeout_seconds":  # a longer wait leaves fewer tickets unchecked
+        return _wait(limits) > _wait(current)
+    if name == "reviewer_mode":
+        return current.reviewer_mode == "block" and limits.reviewer_mode != "block"
     try:
         stricter = current.tightened({name: _raw(limits, name)})
     except ValueError:  # allow lists that no longer overlap: the new one allows something new
@@ -201,32 +241,66 @@ def _literal_raw(value: Any) -> str:
 
 
 def _edit(text: str, values: Mapping[str, str]) -> str:
-    """`text` with each key's value replaced, comments and layout kept; new keys at the end."""
+    """`text` with each key's value replaced, comments and layout kept. A key in a table is
+    named `table.key`. New top-level keys go before the first table (or at the end), new
+    table keys at the end of their table, or in a new table at the end."""
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     done: set[str] = set()
+    table_ends: dict[str, int] = {}  # where each table's last line is in `out`, to add keys
+    first_table: int | None = None
+    table = ""
     i = 0
-    in_table = False
     while i < len(lines):
         line = lines[i]
-        if line.lstrip().startswith("["):
-            in_table = in_table or not _KEY_LINE.match(line)
-        m = None if in_table else _KEY_LINE.match(line.rstrip("\r\n"))
-        if m is None or m.group(2) not in values or m.group(2) in done:
+        header = _TABLE_LINE.match(line.rstrip("\r\n"))
+        if header is not None:
+            table = header.group(1)
+            if first_table is None:
+                first_table = len(out)
+            out.append(line)
+            table_ends[table] = len(out)
+            i += 1
+            continue
+        m = _KEY_LINE.match(line.rstrip("\r\n"))
+        full = f"{table}.{m.group(2)}" if m is not None and table else (m and m.group(2))
+        if m is None or full not in values or full in done:
             out.append(line)
             i += 1
+            if table and line.strip() and not line.lstrip().startswith("#"):
+                table_ends[table] = len(out)
             continue
         indent, key, eq = m.group(1), m.group(2), m.group(3)
         end, comment = _extent(lines, i, len(indent) + len(key) + len(eq))
         newline = "\n" if lines[end].endswith("\n") else ""
-        out.append(f"{indent}{key}{eq}{values[key]}{comment}{newline}")
-        done.add(key)
+        out.append(f"{indent}{key}{eq}{values[full]}{comment}{newline}")
+        done.add(full)
+        if table:
+            table_ends[table] = len(out)
         i = end + 1
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
     rest = [k for k in values if k not in done]
-    if rest:
-        if out and not out[-1].endswith("\n"):
-            out[-1] += "\n"
-        out.extend(f"{k} = {values[k]}\n" for k in rest)
+    new_tables: dict[str, list[str]] = {}
+    for k in rest:
+        name, _, key = k.rpartition(".")
+        if name and name in table_ends:
+            at = table_ends[name]
+            out.insert(at, f"{key} = {values[k]}\n")
+            for other, end in table_ends.items():
+                if end >= at and other != name:
+                    table_ends[other] = end + 1
+            table_ends[name] = at + 1
+        elif name:
+            new_tables.setdefault(name, []).append(f"{key} = {values[k]}\n")
+    top = [f"{k} = {values[k]}\n" for k in rest if "." not in k]
+    if top:
+        at = first_table if first_table is not None else len(out)
+        while first_table is not None and at > 0 and not out[at - 1].strip():
+            at -= 1  # after the last setting, not after the blank line before the table
+        out[at:at] = top
+    for name, keys in new_tables.items():
+        out.extend([("\n" if out else "") + f"[{name}]\n", *keys])
     return "".join(out)
 
 
