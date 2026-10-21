@@ -5,7 +5,8 @@ Nothing here reaches a broker except through the order gate, the path the agent'
 `propose_order` takes. A form first gets a preview, `OrderGate.check`: every risk check, with
 nothing journaled or sent, shown to the user as a ticket. Their Approve then goes through
 `OrderGate.propose`, which runs every check again on fresh prices, with the click as the
-approval ("web:local") as a `y` at the terminal is. Standing rules never approve these orders,
+approval ("web:local") as a `y` at the terminal is. The preview carries the reviewer's verdict
+when it is on, and Approve uses that verdict again. Standing rules never approve these orders,
 a live account needs the ticked Real money box, and an order whose price moved more than 2%
 since the preview is refused, to be reviewed again.
 
@@ -27,6 +28,7 @@ from ..core.options import OptionQuote, OptionsDataPort, describe_contract
 from ..core.ports import MarketDataPort
 from ..governance.calendar import MARKET_TZ
 from ..governance.gate import OrderGate, Ticket
+from ..governance.reviewer import Review
 from ..governance.risk import RiskLimits
 from ..triggers.notify import MAX_DRIFT
 
@@ -164,11 +166,13 @@ class UiTrader:
         seen: Decimal | None,
         live_ok: bool = False,
         cancel_first: Sequence[str] = (),
+        reviewed: Review | None = None,
     ) -> str:
         """Propose `intent` through the gate, approved by this click unless the account is
         live without `live_ok`, or the price moved more than 2% from `seen` (the price the
         preview showed). `cancel_first`: exit orders this one replaces, cancelled once it is
-        approved, right before it is sent. The result is a sentence for the page."""
+        approved, right before it is sent. `reviewed`: the reviewer's verdict the preview
+        showed, used again rather than asking twice. The result is a sentence for the page."""
         try:
             gate = self._gate()
             account = gate.broker.account()
@@ -208,7 +212,7 @@ class UiTrader:
         gate.approved_by = "web:local"
         symbol = describe_contract(intent.instrument)
         try:
-            result = gate.propose(intent, replacing=cancel_first)
+            result = gate.propose(intent, replacing=cancel_first, reviewed=reviewed)
         except Exception as exc:
             return f"Not placed, the broker said {_why(exc)}.{_unprotected(symbol, cancelled)}"
         if result.outcome == "submitted" and result.order is not None:

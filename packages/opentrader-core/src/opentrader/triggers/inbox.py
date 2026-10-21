@@ -23,6 +23,7 @@ from typing import Literal
 from ..core.models import OrderIntent
 from ..core.serialize import intent_from_json
 from ..governance.gate import Ticket
+from ..governance.reviewer import Review
 from ..journal import Journal, JournalEvent
 
 DEFAULT_TTL = timedelta(hours=2)
@@ -43,6 +44,7 @@ class InboxItem:
     status: Status = "pending"
     note: str = ""
     ref_price: Decimal | None = None  # the market price when it was queued, for drift checks
+    review: Review | None = None  # the reviewer's verdict when it was queued
 
 
 class Inbox:
@@ -74,6 +76,7 @@ class Inbox:
                 "est_notional": ticket.est_notional,
                 "ref_price": ticket.ref_price,
                 "expires_at": ticket.created_at + self.ttl,
+                "review": ticket.review.to_payload() if ticket.review is not None else None,
             },
             account_ref=ticket.intent.account_ref,
             ticket_id=ticket.ticket_id,
@@ -141,6 +144,7 @@ class Inbox:
                         e.ts,
                         datetime.fromisoformat(p["expires_at"]),
                         ref_price=_dec(p.get("ref_price")),
+                        review=Review.from_payload(p["review"]) if p.get("review") else None,
                     )
                 )
                 self._seen_added = e.id

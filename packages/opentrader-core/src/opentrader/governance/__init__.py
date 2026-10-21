@@ -4,6 +4,7 @@
 from .calendar import MarketCalendar, MarketSession
 from .gate import OrderGate, ProposalResult, Ticket, TicketApprover
 from .live import LiveAccount, LiveAccounts, is_live_ref
+from .reviewer import Review, Reviewer
 from .risk import (
     BUILTIN_RULES,
     HARD_LIMITS,
@@ -29,6 +30,8 @@ __all__ = [
     "MarketSession",
     "OrderGate",
     "ProposalResult",
+    "Review",
+    "Reviewer",
     "RiskContext",
     "RiskEngine",
     "RiskLimits",

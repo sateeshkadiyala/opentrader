@@ -8,10 +8,15 @@ through `extra_rules`; the built-in checks always run and cannot be removed.
 `HARD_LIMITS` caps how far risk.toml can loosen each limit. Standing approval rules (see
 `standing.py`) only decide who approves an order that already passed every check here, so no
 rule can loosen a limit either.
+
+risk.toml's `[reviewer]` table (`model`, `mode`) turns on a second model that reads each
+ticket once these checks pass (see `reviewer.py`). It is kept here as `reviewer_model` and
+`reviewer_mode`, so it is tightened and loosened by the same rules as every other limit.
 """
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
@@ -78,14 +83,26 @@ class RiskLimits:
     allow_same_day_expiry: bool = False  # open positions in contracts expiring today
     # Crypto, once "crypto" is in asset_classes:
     max_crypto_pct: Decimal = Decimal("10")  # crypto held plus open buys, as % of equity
+    # The reviewer, from risk.toml's [reviewer] table: "" is off; "block" lets a reject stop
+    # the order, "advise" only shows the verdict
+    reviewer_model: str = ""
+    reviewer_mode: str = "advise"
 
     def __post_init__(self) -> None:
         for name, cap in HARD_LIMITS.items():
             if getattr(self, name) > cap:
                 raise ValueError(f"{name} can be at most {cap} (a hard limit)")
+        if self.reviewer_mode not in REVIEWER_MODES:
+            raise ValueError("reviewer mode must be advise or block")
+        if self.reviewer_model and not REVIEWER_MODEL.match(self.reviewer_model):
+            raise ValueError(
+                "reviewer model must be provider:model, such as anthropic:claude-haiku-4-5 "
+                "or ollama:qwen3.5"
+            )
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> RiskLimits:
+        data = _flatten_reviewer(data)
         known = {f.name: f for f in fields(cls)}
         unknown = set(data) - set(known)
         if unknown:
@@ -93,7 +110,11 @@ class RiskLimits:
         values: dict[str, Any] = {}
         for name, value in data.items():
             default = getattr(cls, name)
-            if isinstance(default, bool):
+            if isinstance(default, str):
+                if not isinstance(value, str):
+                    raise ValueError(f"[reviewer] {REVIEWER_KEYS[name]} must be text in quotes")
+                values[name] = value.strip().lower() if name == "reviewer_mode" else value.strip()
+            elif isinstance(default, bool):
                 if not isinstance(value, bool):
                     raise ValueError(f"{name} must be true or false")
                 values[name] = value
@@ -135,15 +156,21 @@ class RiskLimits:
         """These limits with `data` applied only where it is stricter, as a playbook's are.
 
         Numbers take the lower value, switches can only turn on (kill switch, market hours) or
-        off (live trading), allow lists narrow and block lists grow.
+        off (live trading), allow lists narrow and block lists grow. The reviewer can only be
+        turned on (risk.toml's model stays when it has one) or from advise to block.
         """
         other = RiskLimits.from_mapping(data)
+        given = _flatten_reviewer(data)
         values: dict[str, Any] = {}
         for f in fields(self):
-            if f.name not in data:
+            if f.name not in given:
                 continue
             mine, theirs = getattr(self, f.name), getattr(other, f.name)
-            if f.name.startswith("allow_"):  # permissions: a playbook can only take away
+            if f.name == "reviewer_model":
+                values[f.name] = mine or theirs
+            elif f.name == "reviewer_mode":
+                values[f.name] = "block" if "block" in (mine, theirs) else mine
+            elif f.name.startswith("allow_"):  # permissions: a playbook can only take away
                 values[f.name] = mine and theirs
             elif isinstance(mine, bool):
                 values[f.name] = mine or theirs
@@ -175,8 +202,36 @@ class RiskLimits:
                 value = ", ".join(sorted(str(v) for v in value)) or empty
             elif isinstance(value, bool):
                 value = "true" if value else "false"
+            elif f.name == "reviewer_model" and not value:
+                value = "off"
             out[f.name] = str(value)
         return out
+
+
+REVIEWER_MODES = ("advise", "block")
+REVIEWER_MODEL = re.compile(r"^[\w.-]+:[\w.:/@-]{1,100}$")
+# risk.toml's [reviewer] keys, as the fields they fill
+REVIEWER_KEYS = {"reviewer_model": "model", "reviewer_mode": "mode"}
+
+
+def _flatten_reviewer(data: Mapping[str, Any]) -> dict[str, Any]:
+    """`data` with its [reviewer] table as the reviewer_* fields. Those are spelled only as
+    the table in the file, so a bare reviewer_model key is refused as unknown."""
+    out = dict(data)
+    flat = sorted(k for k in out if k in REVIEWER_KEYS)
+    if flat:
+        raise ValueError(f"unknown risk settings: {', '.join(flat)} (use a [reviewer] table)")
+    table = out.pop("reviewer", None)
+    if table is None:
+        return out
+    if not isinstance(table, Mapping):
+        raise ValueError('reviewer must be a table: [reviewer] with model = "provider:model"')
+    keys = {v: k for k, v in REVIEWER_KEYS.items()}
+    unknown = set(table) - set(keys)
+    if unknown:
+        raise ValueError(f"unknown [reviewer] settings: {', '.join(sorted(unknown))}")
+    out.update({keys[k]: v for k, v in table.items()})
+    return out
 
 
 def _date(value: Any) -> date:

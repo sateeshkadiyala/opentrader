@@ -1,10 +1,13 @@
 """The order gate: the only path from a proposal to a broker.
 
-propose ──> risk checks ──> ticket ──> standing rule or the user ──> ApprovedOrder ──> broker
-                                    └──> inbox (unattended runs), for the user to approve later
+propose ──> risk checks ──> reviewer ──> ticket ──> standing rule or the user ──> ApprovedOrder
+                                                 └──> inbox (unattended runs), for the user later
 
 This module is the only caller of `approval.issue`. A standing rule is asked only after every
 risk check has passed, in place of the prompt, so it can never wave through a blocked order.
+The reviewer (risk.toml's [reviewer], see `reviewer.py`), when on, reads the ticket once the
+checks pass. It can only make things stricter: its reject or silence keeps a standing rule
+from approving, and in block mode its reject blocks the order like a failed check.
 Each step lands in the journal under one ticket id. Orders that rest at the broker are picked
 up by `sync`, which journals their fills.
 """
@@ -13,8 +16,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime, time
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -25,6 +28,15 @@ from ..core.ports import BrokerPort, MarketDataPort
 from ..journal import Journal
 from .calendar import MARKET_TZ
 from .live import LiveAccounts
+from .reviewer import (
+    REVIEW_TTL,
+    Review,
+    Reviewer,
+    ReviewInput,
+    fingerprint,
+    recent_events,
+    signal_for,
+)
 from .risk import (
     RiskContext,
     RiskEngine,
@@ -51,6 +63,7 @@ class Ticket:
     created_at: datetime
     playbook: str | None = None
     ref_price: Decimal | None = None  # the market price the checks saw, even for a limit order
+    review: Review | None = None  # the reviewer's verdict, when the reviewer is on
 
 
 TicketApprover = Callable[[Ticket], bool]
@@ -65,6 +78,7 @@ class ProposalResult:
     order: Order | None = None
     message: str = ""
     approved_by: str | None = None
+    review: Review | None = None
 
 
 class OrderGate:
@@ -83,6 +97,7 @@ class OrderGate:
         playbook: str | None = None,
         queue: Callable[[Ticket], None] | None = None,
         approved_by: str = "user:local",
+        reviewer: Reviewer | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.broker = broker
@@ -97,6 +112,7 @@ class OrderGate:
         self.playbook = playbook
         self.queue = queue  # unattended runs: tickets wait in the inbox for the user
         self.approved_by = approved_by
+        self.reviewer = reviewer  # asked about each ticket when risk.toml turns it on
         self._clock = clock
 
     def set_limits(self, limits: RiskLimits) -> None:
@@ -104,11 +120,19 @@ class OrderGate:
         self.risk = RiskEngine(limits, self._extra_rules)
 
     # -- proposals -------------------------------------------------------------------
-    def propose(self, intent: OrderIntent, *, replacing: Sequence[str] = ()) -> ProposalResult:
+    def propose(
+        self,
+        intent: OrderIntent,
+        *,
+        replacing: Sequence[str] = (),
+        reviewed: Review | None = None,
+    ) -> ProposalResult:
         """Check `intent`, get it approved and send it. `replacing`: open orders it takes the
         place of (a changed stop, a closed position's exits). The checks see them as gone, so
         the approver cancels them before it says yes; the order is sent only if none of them
-        is still open by then."""
+        is still open by then. `reviewed`: the reviewer's verdict the user already saw on
+        this order (the web UI's review, an inbox ticket), used again instead of asking the
+        reviewer twice while it is fresh."""
         self.sync()
         ticket_id = f"t-{uuid.uuid4().hex[:10]}"
         account = intent.account_ref
@@ -144,6 +168,22 @@ class OrderGate:
             self.playbook,
             ctx.reference_price,
         )
+        review = self._review(ticket, ctx, replacing, reviewed)
+        if review is not None:
+            ticket = replace(ticket, review=review)
+            payload = review.to_payload()
+            payload["reused"] = reviewed is not None and review.at == reviewed.at
+            self.journal.record(
+                "ticket_reviewed", payload, account_ref=account, ticket_id=ticket_id
+            )
+            if review.blocks:
+                return ProposalResult(
+                    ticket_id,
+                    "blocked",
+                    report,
+                    message="blocked by the reviewer: " + "; ".join(review.reasons),
+                    review=review,
+                )
         if self.queue is not None:
             # An unattended run (a signal or a scheduled job) never approves its own orders,
             # not even through a standing rule: the ticket waits for the user.
@@ -156,15 +196,18 @@ class OrderGate:
                 "queued",
                 report,
                 message="waiting in the inbox for the user's approval",
+                review=review,
             )
         rule = None
         # Signals are untrusted, so a standing rule never approves an order that came from one.
         # (Standing rules cover paper accounts only, so a live ticket always asks.)
         # Standing rules are written for shares; an option or crypto ticket always asks.
+        # A reviewer's reject, or no verdict from it, means a human decides.
         if (
             self.standing is not None
             and not intent.source.startswith("signal:")
             and intent.instrument.asset_class is AssetClass.EQUITY
+            and (review is None or not review.needs_human)
         ):
             rule = self.standing.match(
                 mode=ctx.mode,
@@ -187,14 +230,18 @@ class OrderGate:
                 ticket_id=ticket_id,
             )
             return ProposalResult(
-                ticket_id, "no_approver", report, message="nobody can approve tickets here"
+                ticket_id,
+                "no_approver",
+                report,
+                message="nobody can approve tickets here",
+                review=review,
             )
         elif not self.approver(ticket):
             self.journal.record(
                 "decline", {"by": self.approved_by}, account_ref=account, ticket_id=ticket_id
             )
             return ProposalResult(
-                ticket_id, "declined", report, message="the user declined the ticket"
+                ticket_id, "declined", report, message="the user declined the ticket", review=review
             )
         else:
             approved_by, note = self.approved_by, ""
@@ -211,6 +258,7 @@ class OrderGate:
                 "declined",
                 report,
                 message=f"the orders it replaces are still open ({', '.join(still)})",
+                review=review,
             )
 
         approval = Approval(approved_by, self._clock(), report.passed_names, note)
@@ -229,7 +277,7 @@ class OrderGate:
         message = f"order {order.status.value}"
         if rule is not None:
             message += f" (auto-approved by standing rule {rule.rule_id})"
-        return ProposalResult(ticket_id, "submitted", report, order, message, approved_by)
+        return ProposalResult(ticket_id, "submitted", report, order, message, approved_by, review)
 
     def cancel(self, order_id: str) -> Order:
         order = self.broker.cancel(order_id)
@@ -265,12 +313,14 @@ class OrderGate:
         return changed
 
     def check(self, intent: OrderIntent, *, replacing: Sequence[str] = ()) -> Ticket:
-        """The ticket `propose` would show for `intent` right now, with every risk check, but
-        nothing journaled, approved or sent: for a screen that shows the user the ticket
-        before they approve it. `propose` runs every check again when they do."""
+        """The ticket `propose` would show for `intent` right now, with every risk check and
+        the reviewer's verdict (when the checks pass and the reviewer is on), but nothing
+        journaled, approved or sent: for a screen that shows the user the ticket before they
+        approve it. `propose` runs every check again when they do; pass it the ticket's
+        review to use that verdict again."""
         ctx = self._context(intent, replacing)
         report = self._engine(ctx).check(ctx)
-        return Ticket(
+        ticket = Ticket(
             "preview",
             intent,
             ctx.mode,
@@ -281,8 +331,53 @@ class OrderGate:
             self.playbook,
             ctx.reference_price,
         )
+        if not report.passed:
+            return ticket
+        return replace(ticket, review=self._review(ticket, ctx, replacing, None))
 
     # -- helpers ---------------------------------------------------------------------
+    def _review(
+        self,
+        ticket: Ticket,
+        ctx: RiskContext,
+        replacing: Sequence[str],
+        reviewed: Review | None,
+    ) -> Review | None:
+        """The reviewer's verdict on a ticket that passed every check; None when it is off.
+        A verdict the user saw is used again if it is about this very order, from the same
+        model, and under REVIEW_TTL old; the mode is always today's risk.toml."""
+        if self.reviewer is None:
+            return None
+        limits = self._engine(ctx).limits
+        model = self.reviewer.model_for(limits.reviewer_model)
+        if model is None:
+            return None
+        mode = limits.reviewer_mode
+        order = fingerprint(ticket.intent, replacing)
+        if (
+            reviewed is not None
+            and reviewed.order == order
+            and reviewed.model == model
+            and timedelta(0) <= self._clock() - reviewed.at <= REVIEW_TTL
+        ):
+            return reviewed if reviewed.mode == mode else replace(reviewed, mode=mode)
+        intent = ticket.intent
+        data = ReviewInput(
+            intent=intent,
+            mode=ticket.mode,
+            report=ticket.report,
+            quote=ctx.quote,
+            account=ctx.account,
+            positions=ctx.positions,
+            est_price=ticket.est_price,
+            est_notional=ticket.est_notional,
+            playbook=self.playbook,
+            playbook_text=self.reviewer.playbook_text,
+            signal=signal_for(self.journal, intent.source),
+            recent=recent_events(self.journal, intent.instrument.symbol),
+        )
+        return self.reviewer.review(model, mode, data, order)
+
     def size_buy(self, intent: OrderIntent) -> dict:
         """The largest buy of `intent`'s symbol the sizing checks would pass right now."""
         ctx = self._context(intent)

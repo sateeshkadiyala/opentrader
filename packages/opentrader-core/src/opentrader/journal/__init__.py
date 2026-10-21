@@ -1,6 +1,15 @@
 """The journal: an append-only record of what the agent saw, proposed and did."""
 
-from .results import OpenLot, Results, Summary, Trade, summarize, trade_results
+from .results import (
+    OpenLot,
+    Results,
+    ReviewSummary,
+    Summary,
+    Trade,
+    review_summary,
+    summarize,
+    trade_results,
+)
 from .sqlite import Journal, JournalEvent
 from .tools import results_tools
 
@@ -9,9 +18,11 @@ __all__ = [
     "JournalEvent",
     "OpenLot",
     "Results",
+    "ReviewSummary",
     "Summary",
     "Trade",
     "results_tools",
+    "review_summary",
     "summarize",
     "trade_results",
 ]
