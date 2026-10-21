@@ -1,0 +1,43 @@
+# The built-in desk: the swing playbook's lead trader, with a researcher and a risk manager.
+# Copy it to ~/.opentrader/desks/swing-desk.toml to change it; yours replaces this one.
+description = "Swing trades with a researcher for the chart and a risk manager for the book"
+playbook = "swing"
+# model = "anthropic:claude-sonnet-5-5"   # the lead's model; leave out to use the session's
+
+[roles.researcher]
+# model = "openai:gpt-5-mini"             # leave out to use the lead's model
+description = "Levels, trend and how a setup has done in backtests, for one symbol"
+instructions = """
+You research one swing setup at a time from daily bars: the trend, the 20- and 50-day
+averages, support and resistance, recent highs and lows, and the average daily range. When it
+helps, run a quick backtest of a fitting strategy on the symbol and say what it showed and
+how few trades it rests on. Name the levels a stop and a target would sit at. Load the
+trade-plan skill when the question is about a plan."""
+tools = [
+    "get_quote",
+    "get_bars",
+    "get_option_expirations",
+    "get_option_chain",
+    "risk_reward",
+    "backtest",
+    "load_skill",
+    "read_skill_file",
+]
+
+[roles.risk]
+description = "The account, open positions and orders, and how much a new trade may risk"
+instructions = """
+You are the desk's risk manager. Read the account, the open positions and orders, and the
+risk limits, and say how big a new position may be: shares at the planned entry and stop,
+dollars at risk and the share of equity. Flag a trade that would crowd the book (the same
+sector or symbol as a holding, too many open positions) or break a limit, and how the
+desk's recent results went when it matters."""
+tools = [
+    "get_account",
+    "get_positions",
+    "get_orders",
+    "get_risk_limits",
+    "get_trade_results",
+    "position_size",
+    "risk_reward",
+]

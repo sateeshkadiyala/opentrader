@@ -25,6 +25,7 @@ from typing import Any
 
 from ..core.models import OrderIntent
 from ..core.options import describe_contract
+from ..desks import Consult
 from ..governance import Review, StandingRule, Ticket
 from ..models.gateway import ToolCall
 from ..runtime.engine import ToolRun
@@ -183,9 +184,10 @@ def explain_error(exc: BaseException, model: str | None, instead: str = PICK_ANO
 
 @dataclass
 class Entry:
-    """One line of the conversation. `role` is you, agent, tool, note, error or ask; an ask
-    is a ticket or tool call waiting for Approve, and `answer` says how it ended. A ticket's
-    `card` holds its parts for display; `text` is the same ticket as plain text."""
+    """One line of the conversation. `role` is you, agent, tool, consult, note, error or ask;
+    an ask is a ticket or tool call waiting for Approve, and `answer` says how it ended. A
+    ticket's `card` holds its parts for display; `text` is the same ticket as plain text. A
+    consult (the lead asking one of its desk's specialists) keeps its parts in `card` too."""
 
     role: str
     text: str
@@ -209,6 +211,7 @@ class ChatState:
     playbook: str | None = None
     stopping: bool = False
     uses: str | None = None
+    desk: str | None = None
 
 
 @dataclass(frozen=True)
@@ -388,10 +391,34 @@ def order_card(
     return card
 
 
+def consult_card(c: Consult) -> dict[str, str]:
+    """A consult's parts for the chat's folded card: who was asked, what, and the answer."""
+    card = {
+        "role": c.role,
+        "desk": c.desk,
+        "model": c.model,
+        "question": shorten(c.question, 600),
+        "tools": ", ".join(c.tools),
+        "seconds": f"{c.seconds:.1f}",
+        "tokens": f"{c.tokens:,}",
+    }
+    if c.error:
+        card["error"] = c.error
+    else:
+        card["answer"] = c.answer[:3000]
+    return card
+
+
+def consult_text(c: Consult) -> str:
+    """A consult as one line of plain text."""
+    said = f"no answer: {c.error}" if c.error else shorten(c.answer, 300)
+    return f"Asked the {c.role}: {shorten(c.question, 200)} -> {said}"
+
+
 class WebChat:
     """`start(chat)` builds the agent session (the CLI's desk) with this chat's callbacks
-    (`ask_ticket`, `ask_tool`, `on_event`, `on_auto_approve`) and its `model` and
-    `playbook` choices. It runs on the first message, in the background thread, so a slow
+    (`ask_ticket`, `ask_tool`, `on_event`, `on_auto_approve`) and its `model`, `playbook`
+    and `desk_name` choices. It runs on the first message, in the background thread, so a slow
     broker doesn't hold up the page."""
 
     def __init__(
@@ -403,15 +430,18 @@ class WebChat:
         model: str | None = None,
         playbook: str | None = None,
         wait: float = APPROVAL_WAIT,
-        resolve_model: Callable[[str | None, str | None], str | None] | None = None,
+        resolve_model: Callable[..., str | None] | None = None,
+        desk: str | None = None,
     ) -> None:
         self._start = start
         self._describe = describe_ticket
-        self._resolve = resolve_model  # (model, playbook) -> the model a reply would use
+        # (model, playbook, desk=...) -> the model a reply would use; desk only when one is set
+        self._resolve = resolve_model
         self.store = store
         self.model = model  # what the user picked; None means the CLI's default
         self.playbook = playbook
-        self._defaults = (model, playbook)  # what a new chat starts with
+        self.desk_name = desk  # a desk: the agent leads it and can consult its specialists
+        self._defaults = (model, playbook, desk)  # what a new chat starts with
         self._wait = wait
         self._lock = threading.Lock()
         self._entries: list[Entry] = []
@@ -445,6 +475,7 @@ class WebChat:
                 self.playbook,
                 self._stop,
                 self._uses(),
+                self.desk_name,
             )
 
     def _uses(self) -> str | None:
@@ -453,7 +484,8 @@ class WebChat:
             return self._running_model
         if self._resolve is not None:
             try:
-                return self._resolve(self.model, self.playbook) or self.model
+                desk = {"desk": self.desk_name} if self.desk_name else {}
+                return self._resolve(self.model, self.playbook, **desk) or self.model
             except Exception:
                 return self.model
         return self.model
@@ -523,7 +555,7 @@ class WebChat:
             self._history = []
             self._desk = None  # a fresh session, and fresh connectors, on the next message
             self._running_model = None
-            self.model, self.playbook = self._defaults
+            self.model, self.playbook, self.desk_name = self._defaults
             self._ended = False
             self._chat_id = secrets.token_hex(6)
             self._created = datetime.now(UTC)
@@ -554,6 +586,7 @@ class WebChat:
             self._created = datetime.fromisoformat(data.get("created") or data["updated"])
             self.model = data.get("model") or self.model
             self.playbook = data.get("playbook")
+            self.desk_name = data.get("desk")
             self._running_model = None
             self._desk = None
             self._ended = False
@@ -587,8 +620,8 @@ class WebChat:
             return "That chat isn't saved here."
         return f"Renamed it {title}."
 
-    def configure(self, model: str | None, playbook: str | None) -> str:
-        """Change the model or playbook. The conversation carries on with its context."""
+    def configure(self, model: str | None, playbook: str | None, desk: str | None = None) -> str:
+        """Change the model, playbook or desk. The conversation carries on with its context."""
         model = (model or "").strip() or None
         if model is not None and not MODEL.match(model):
             return (
@@ -597,17 +630,20 @@ class WebChat:
         with self._lock:
             if self._busy:
                 return "Wait for the agent to finish first."
-            if model == self.model and playbook == self.playbook:
+            if (model, playbook, desk) == (self.model, self.playbook, self.desk_name):
                 return ""
             if self._desk is not None:
                 self._history = list(self._desk.session.messages)
-            self.model, self.playbook = model, playbook
+            self.model, self.playbook, self.desk_name = model, playbook, desk
             self._desk, self._running_model = None, None
             self._version += 1
         label = model or "the default model"
-        return f"Next replies use {label}" + (
-            f" with the {playbook} playbook." if playbook else "."
-        )
+        extras = [
+            f"the {playbook} playbook" if playbook else "",
+            f"the {desk} desk" if desk else "",
+        ]
+        extra = " and ".join(e for e in extras if e)
+        return f"Next replies use {label}" + (f" with {extra}." if extra else ".")
 
     def join(self, timeout: float | None = None) -> None:
         """Wait for the current reply (tests)."""
@@ -639,6 +675,13 @@ class WebChat:
         if self._stop:
             raise Stopped
         line: tuple[str, str] | None = None
+        if kind == "consult" and isinstance(data, Consult):
+            with self._lock:
+                entry = self._add("consult", consult_text(data))
+                entry.card = consult_card(data)
+            return
+        if kind in ("tool_start", "tool_end") and self._consults(data):
+            return  # the consult's own folded card says it, the error too
         if kind == "tool_start" and isinstance(data, ToolCall):
             args = json.dumps(data.arguments)
             line = ("tool", f"{data.name}({args if len(args) <= 160 else args[:157] + '...'})")
@@ -653,6 +696,14 @@ class WebChat:
         if line:
             with self._lock:
                 self._add(*line)
+
+    def _consults(self, data: Any) -> bool:
+        """Whether a tool event is the lead's ask_<role> call to its desk."""
+        call = data.call if isinstance(data, ToolRun) else data
+        team = getattr(self._desk, "team", None)
+        if team is None or not isinstance(call, ToolCall):
+            return False
+        return any(call.name == r.tool_name for r in team.roles)
 
     def _ask(self, text: str, card: dict[str, str] | None = None) -> bool:
         ask_id = secrets.token_hex(8)
@@ -733,6 +784,7 @@ class WebChat:
                 "updated": datetime.now(UTC).isoformat(),
                 "model": self.model,
                 "playbook": self.playbook,
+                "desk": self.desk_name,
                 "entries": [
                     {k: v for k, v in asdict(e).items() if k != "ask_id"} for e in self._entries
                 ],

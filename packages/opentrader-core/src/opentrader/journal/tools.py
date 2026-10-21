@@ -64,7 +64,7 @@ def results_tools(
         if days <= 0:
             raise ValueError("days must be positive")
         results = trade_results(journal, since=clock() - timedelta(days=days), playbook=playbook)
-        return {
+        out: dict[str, Any] = {
             "days": days,
             "summary": summary_json(results.summary),
             "by_playbook": {
@@ -82,5 +82,9 @@ def results_tools(
             ],
             "sells_without_a_recorded_buy": results.unmatched_sells,
         }
+        desks = results.by_desk()
+        if any(name is not None for name in desks):
+            out["by_desk"] = {name or "none": summary_json(s) for name, s in desks.items()}
+        return out
 
     return [get_trade_results]

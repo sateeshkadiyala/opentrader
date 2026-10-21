@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from ..core.models import OrderIntent
 from ..core.serialize import intent_from_json
@@ -45,6 +45,7 @@ class InboxItem:
     note: str = ""
     ref_price: Decimal | None = None  # the market price when it was queued, for drift checks
     review: Review | None = None  # the reviewer's verdict when it was queued
+    desk: str | None = None  # the desk whose lead proposed it
 
 
 class Inbox:
@@ -66,18 +67,21 @@ class Inbox:
         self._seen_resolved = 0
 
     def add(self, ticket: Ticket) -> None:
+        payload: dict[str, Any] = {
+            "intent": ticket.intent,
+            "origin": ticket.intent.source,
+            "playbook": ticket.playbook,
+            "est_price": ticket.est_price,
+            "est_notional": ticket.est_notional,
+            "ref_price": ticket.ref_price,
+            "expires_at": ticket.created_at + self.ttl,
+            "review": ticket.review.to_payload() if ticket.review is not None else None,
+        }
+        if ticket.desk:
+            payload["desk"] = ticket.desk
         self.journal.record(
             "inbox_added",
-            {
-                "intent": ticket.intent,
-                "origin": ticket.intent.source,
-                "playbook": ticket.playbook,
-                "est_price": ticket.est_price,
-                "est_notional": ticket.est_notional,
-                "ref_price": ticket.ref_price,
-                "expires_at": ticket.created_at + self.ttl,
-                "review": ticket.review.to_payload() if ticket.review is not None else None,
-            },
+            payload,
             account_ref=ticket.intent.account_ref,
             ticket_id=ticket.ticket_id,
         )
@@ -145,6 +149,7 @@ class Inbox:
                         datetime.fromisoformat(p["expires_at"]),
                         ref_price=_dec(p.get("ref_price")),
                         review=Review.from_payload(p["review"]) if p.get("review") else None,
+                        desk=p.get("desk"),
                     )
                 )
                 self._seen_added = e.id
