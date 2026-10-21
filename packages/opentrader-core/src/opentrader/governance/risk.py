@@ -44,6 +44,7 @@ from .calendar import MARKET_TZ, MarketCalendar
 # The loosest each limit may be set, whatever risk.toml says.
 HARD_LIMITS: dict[str, Decimal] = {
     "max_order_notional": Decimal("1000000"),
+    "reviewer_timeout_seconds": Decimal("600"),
     "max_position_pct": Decimal("100"),
     "max_open_positions": Decimal("100"),
     "max_orders_per_day": Decimal("500"),
@@ -87,6 +88,7 @@ class RiskLimits:
     # the order, "advise" only shows the verdict
     reviewer_model: str = ""
     reviewer_mode: str = "advise"
+    reviewer_timeout_seconds: int = 0  # 0: 60s, or 180s for a local Ollama model
 
     def __post_init__(self) -> None:
         for name, cap in HARD_LIMITS.items():
@@ -204,6 +206,8 @@ class RiskLimits:
                 value = "true" if value else "false"
             elif f.name == "reviewer_model" and not value:
                 value = "off"
+            elif f.name == "reviewer_timeout_seconds" and not value:
+                value = "auto"
             out[f.name] = str(value)
         return out
 
@@ -211,7 +215,11 @@ class RiskLimits:
 REVIEWER_MODES = ("advise", "block")
 REVIEWER_MODEL = re.compile(r"^[\w.-]+:[\w.:/@-]{1,100}$")
 # risk.toml's [reviewer] keys, as the fields they fill
-REVIEWER_KEYS = {"reviewer_model": "model", "reviewer_mode": "mode"}
+REVIEWER_KEYS = {
+    "reviewer_model": "model",
+    "reviewer_mode": "mode",
+    "reviewer_timeout_seconds": "timeout_seconds",
+}
 
 
 def _flatten_reviewer(data: Mapping[str, Any]) -> dict[str, Any]:

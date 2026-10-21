@@ -376,7 +376,7 @@ class OrderGate:
             signal=signal_for(self.journal, intent.source),
             recent=recent_events(self.journal, intent.instrument.symbol),
         )
-        return self.reviewer.review(model, mode, data, order)
+        return self.reviewer.review(model, mode, data, order, limits.reviewer_timeout_seconds)
 
     def size_buy(self, intent: OrderIntent) -> dict:
         """The largest buy of `intent`'s symbol the sizing checks would pass right now."""

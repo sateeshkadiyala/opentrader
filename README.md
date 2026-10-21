@@ -236,7 +236,12 @@ you turn it on in `~/.opentrader/risk.toml`:
 [reviewer]
 model = "anthropic:claude-haiku-4-5"   # any aisuite provider:model, like --model
 mode = "advise"                        # or "block"
+timeout_seconds = 0                    # 0: 60 seconds, or 180 for an ollama: model
 ```
+
+A local model on a laptop can take a minute or two per ticket. If its reviews come back
+"unavailable", raise `timeout_seconds` (up to 600) or pick a smaller or hosted model; `opentrader
+doctor` shows how long one answer takes.
 
 It runs once every risk check has passed, on every path an order takes: the chat, signals and
 scheduled jobs, `inbox approve`, Telegram taps, the web UI's order ticket, Close and Change
@@ -247,8 +252,8 @@ model's rationale and journal entries reach it fenced off as untrusted data.
 
 It can only make things stricter. It never approves anything:
 
-- A **reject**, or no verdict at all (an error, a reply it can't read, or no answer within 60
-  seconds, which counts as "unavailable", never as ok), keeps a standing rule from approving
+- A **reject**, or no verdict at all (an error, a reply it can't read, or no answer in
+  time, which counts as "unavailable", never as ok), keeps a standing rule from approving
   the ticket: you're asked instead. `inbox approve --yes` won't approve it either.
 - In **advise** mode the verdict is shown on the ticket and you can approve regardless.
 - In **block** mode a reject blocks the order like a failed risk check, with its reasons.

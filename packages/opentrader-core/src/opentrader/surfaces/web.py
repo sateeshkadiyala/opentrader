@@ -70,7 +70,7 @@ from ..core.serialize import order_from_json
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import LiveAccounts, is_live_ref
-from ..governance.risk import HARD_LIMITS, RiskLimits
+from ..governance.risk import HARD_LIMITS, REVIEWER_KEYS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
 from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
@@ -4565,6 +4565,7 @@ _RISK_HELP = {
     "max_crypto_pct": "crypto held and open buys, of equity",
     "reviewer_model": "provider:model; empty turns the reviewer off",
     "reviewer_mode": "advise shows its verdict; block also stops a reject",
+    "reviewer_timeout_seconds": "0 waits 60s, or 180s for an Ollama model",
 }
 
 
@@ -4614,11 +4615,12 @@ def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
             cap = HARD_LIMITS.get(name)
             limit = f"at most {cap:,}" if cap is not None else ""
             sub = "; ".join(t for t in (help_text, limit) if t)
-            numbers.append(
+            field = (
                 f'<label>{words} <input name="{name}" value="{escape(value)}" '
                 f'inputmode="decimal" maxlength="20"><span class="muted">{escape(sub)}</span>'
                 "</label>"
             )
+            (reviewer if name in REVIEWER_KEYS else numbers).append(field)
     return (
         '<form method="post" action="/settings/risk/save" class="riskform">'
         f'<h2>Limits</h2><div class="grid">{"".join(numbers)}</div>'

@@ -264,6 +264,33 @@ def test_a_slow_reviewer_is_given_up_on_in_time():
     assert "didn't answer within" in approver.tickets[0].review.reasons[0]
 
 
+def test_a_local_model_gets_longer_and_risk_toml_can_set_the_wait():
+    reviewer = Reviewer(FakeReviewer(verdict("ok")))
+    assert reviewer.timeout_for("anthropic:claude-haiku-4-5") == 60
+    assert reviewer.timeout_for("ollama:qwen3.5") == 180  # a laptop model takes a minute or two
+    assert reviewer.timeout_for("ollama:qwen3.5", 300) == 300
+
+
+def test_risk_toml_timeout_seconds_is_the_wait():
+    clock = Clock()
+    data = Prices(clock=clock)
+    journal = Journal(clock=clock)
+    approver = Approver()
+    gate = OrderGate(
+        PaperBroker(data, clock=clock),
+        data,
+        journal,
+        RiskLimits(reviewer_model=MODEL, reviewer_timeout_seconds=1),
+        approver,
+        reviewer=Reviewer(FakeReviewer(5.0), clock=clock),
+        clock=clock,
+    )
+    started = time.monotonic()
+    gate.propose(buy())
+    assert time.monotonic() - started < 3
+    assert "within 1 seconds" in approver.tickets[0].review.reasons[0]
+
+
 # -- standing rules, unattended runs and the inbox ----------------------------------------------
 
 
@@ -564,12 +591,17 @@ def test_risk_toml_reviewer_table(tmp_path):
     limits = RiskLimits.load(path)
     assert (limits.reviewer_model, limits.reviewer_mode) == ("ollama:qwen3.5", "advise")
     assert RiskLimits().describe()["reviewer_model"] == "off"
+    assert RiskLimits().describe()["reviewer_timeout_seconds"] == "auto"
+    path.write_text('[reviewer]\nmodel = "ollama:qwen3.5"\ntimeout_seconds = 300\n')
+    assert RiskLimits.load(path).reviewer_timeout_seconds == 300
     for bad, why in (
         ('reviewer_model = "a:b"\n', "use a [reviewer] table"),
         ('[reviewer]\nmodel = "nocolon"\n', "provider:model"),
         ('[reviewer]\nmodel = "a:b"\nmode = "veto"\n', "advise or block"),
         ("[reviewer]\nmodel = 5\n", "text in quotes"),
         ('[reviewer]\nmodle = "a:b"\n', "unknown [reviewer] settings: modle"),
+        ("[reviewer]\ntimeout_seconds = 601\n", "at most 600"),
+        ("[reviewer]\ntimeout_seconds = 1.5\n", "whole number"),
     ):
         path.write_text(bad)
         with pytest.raises(ValueError, match=why.replace("[", r"\[").replace("]", r"\]")):
@@ -613,6 +645,14 @@ def test_riskfile_turning_the_reviewer_off_or_to_advise_is_a_loosening(tmp_path)
     assert (off.name, off.old, off.new) == ("reviewer_model", "ollama:qwen3.5", "")
     with pytest.raises(ValueError, match="advise or block"):
         riskfile.plan_change(path, {"reviewer_mode": "maybe"})
+    # waiting longer lets fewer tickets fall to "unavailable": that loosens; less doesn't
+    riskfile.save(path, riskfile.plan_change(path, {"reviewer_timeout_seconds": "120"}))
+    assert '[reviewer]\nmodel = "ollama:qwen3.5"\nmode = "block"\ntimeout_seconds = 120\n' in (
+        path.read_text()
+    )
+    [longer] = riskfile.plan_change(path, {"reviewer_timeout_seconds": "300"}).loosens
+    assert longer.name == "reviewer_timeout_seconds"
+    assert riskfile.plan_change(path, {"reviewer_timeout_seconds": "90"}).loosens == ()
 
 
 def web_app(tmp_path, journal=None):

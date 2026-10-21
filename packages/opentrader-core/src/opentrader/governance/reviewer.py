@@ -37,7 +37,8 @@ from .risk import RiskReport
 
 Verdict = Literal["ok", "concern", "reject", "unavailable"]
 VERDICTS = ("ok", "concern", "reject")
-REVIEW_TIMEOUT = 60.0  # seconds; local models are slow, and a missed answer is "unavailable"
+REVIEW_TIMEOUT = 60.0  # seconds; a missed answer is "unavailable"
+LOCAL_REVIEW_TIMEOUT = 180.0  # an Ollama model on a laptop can take a minute or two
 REVIEW_TTL = timedelta(minutes=15)  # a verdict the user saw is used again for this long
 MAX_REASONS = 3
 MAX_REASON = 200
@@ -191,7 +192,7 @@ class Reviewer:
         *,
         model: str | None = None,
         playbook_text: str | None = None,
-        timeout: float = REVIEW_TIMEOUT,
+        timeout: float | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._gateway = gateway
@@ -200,6 +201,15 @@ class Reviewer:
         self.playbook_text = playbook_text
         self.timeout = timeout
         self._clock = clock
+
+    def timeout_for(self, model: str, configured: int = 0) -> float:
+        """Seconds to wait for `model`: risk.toml's [reviewer] timeout_seconds when set, else
+        longer for local Ollama models than for hosted ones."""
+        if configured > 0:
+            return float(configured)
+        if self.timeout is not None:
+            return self.timeout
+        return LOCAL_REVIEW_TIMEOUT if model.startswith("ollama:") else REVIEW_TIMEOUT
 
     def model_for(self, configured: str) -> str | None:
         """The model to ask, or None when the reviewer is off."""
@@ -211,12 +221,14 @@ class Reviewer:
                 self._gateway = AisuiteGateway()
             return self._gateway
 
-    def review(self, model: str, mode: str, data: ReviewInput, order: str = "") -> Review:
+    def review(
+        self, model: str, mode: str, data: ReviewInput, order: str = "", timeout: int = 0
+    ) -> Review:
         """Ask `model` about the ticket. Never raises: anything but a clear answer in time
-        is an "unavailable" review."""
-        return self._verdict(model, mode, lambda: prompt(data), order)
+        is an "unavailable" review. `timeout` is risk.toml's timeout_seconds (0: automatic)."""
+        return self._verdict(model, mode, lambda: prompt(data), order, timeout)
 
-    def health_check(self, model: str) -> Review:
+    def health_check(self, model: str, timeout: int = 0) -> Review:
         """One small call, for `opentrader doctor`: does the model answer, in time, with a
         verdict this can read?"""
         return self._verdict(
@@ -226,16 +238,24 @@ class Reviewer:
                 'This is a health check, not an order. Answer {"verdict": "ok", '
                 '"reasons": ["health check"]}.'
             ),
+            timeout=timeout,
         )
 
-    def _verdict(self, model: str, mode: str, user: Callable[[], str], order: str = "") -> Review:
+    def _verdict(
+        self,
+        model: str,
+        mode: str,
+        user: Callable[[], str],
+        order: str = "",
+        timeout: int = 0,
+    ) -> Review:
         started = time.monotonic()
         try:
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user()},
             ]
-            text = self._ask(model, messages)
+            text = self._ask(model, messages, self.timeout_for(model, timeout))
             verdict, reasons = parse_verdict(text)
             error = None
         except Exception as exc:
@@ -253,7 +273,7 @@ class Reviewer:
             error,
         )
 
-    def _ask(self, model: str, messages: list[dict[str, Any]]) -> str:
+    def _ask(self, model: str, messages: list[dict[str, Any]], timeout: float) -> str:
         """One call, given up on after `timeout`. The call can't be cancelled, so it runs on a
         daemon thread that is left to finish (or not) on its own."""
         result: list[Any] = []
@@ -266,9 +286,9 @@ class Reviewer:
 
         worker = threading.Thread(target=call, name="opentrader-reviewer", daemon=True)
         worker.start()
-        worker.join(self.timeout)
+        worker.join(timeout)
         if not result:
-            raise TimeoutError(f"no answer within {self.timeout:g} seconds")
+            raise TimeoutError(timeout)
         answer = result[0]
         if isinstance(answer, BaseException):
             raise answer
@@ -325,7 +345,11 @@ def _explain(exc: BaseException, model: str) -> str:
     from ..surfaces.chat import explain_error  # the chat's wording; imported late (no cycle)
 
     if isinstance(exc, TimeoutError):
-        return f"it didn't answer within {REVIEW_TIMEOUT:g} seconds"
+        seconds = exc.args[0] if exc.args and isinstance(exc.args[0], float) else REVIEW_TIMEOUT
+        return (
+            f"it didn't answer within {seconds:g} seconds; raise [reviewer] timeout_seconds "
+            "in risk.toml or use a faster model"
+        )
     return explain_error(exc, model, instead="change [reviewer] model in risk.toml")
 
 

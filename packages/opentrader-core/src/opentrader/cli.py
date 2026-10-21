@@ -1140,9 +1140,9 @@ def _doctor_model(model: str, check: Checkup, gateway: Any = None) -> None:
         )
 
 
-def _doctor_reviewer(model: str, check: Checkup, gateway: Any = None) -> None:
+def _doctor_reviewer(model: str, check: Checkup, gateway: Any = None, timeout: int = 0) -> None:
     """One small call to the reviewer model: does it answer in time with a verdict?"""
-    review = Reviewer(gateway).health_check(model)
+    review = Reviewer(gateway).health_check(model, timeout)
     took = f" ({review.seconds:.1f}s)"
     if review.error:
         check.fail(f"reviewer {model}: {review.error}")
@@ -1244,7 +1244,7 @@ def doctor(
         check.note(f"reviewer {reviewer}: skipped")
     elif reviewer:
         check.note(f"reviewer {reviewer} ({limits.reviewer_mode} mode)")
-        _doctor_reviewer(reviewer, check)
+        _doctor_reviewer(reviewer, check, timeout=limits.reviewer_timeout_seconds)
     if check.failed:
         check.note(f"{check.failed} problem{'s' if check.failed > 1 else ''} found")
         return 1
