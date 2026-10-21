@@ -54,6 +54,7 @@ from ..core.models import (
     Quote,
     Side,
     Signal,
+    Timeframe,
     TimeInForce,
 )
 from ..core.options import (
@@ -119,11 +120,87 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class SymbolData:
-    """A quote and daily bars for one symbol's page. `error` explains what's missing."""
+    """A quote and bars for one symbol's page. `error` explains what's missing; `note` what
+    the chart shows instead (daily closes when the feed has no intraday bars). `prev_close`
+    is the last close before the quote's day, for the change."""
 
     quote: Quote | None = None
     bars: Sequence[Bar] = ()
     error: str | None = None
+    prev_close: Decimal | None = None
+    span: str = "6M"
+    intraday: bool = False
+    note: str | None = None
+
+
+# The symbol page's chart ranges: the bars asked for, and how far back. 1D and 5D are
+# intraday when the feed has intraday bars (a feed says it hasn't with `intraday = False`).
+SPANS = ("1D", "5D", "1M", "6M", "1Y")
+DEFAULT_SPAN = "6M"
+_DAILY = {"1M": 22, "6M": 130, "1Y": 260}  # sessions shown
+_INTRADAY = {"1D": (Timeframe.M5, 1), "5D": (Timeframe.M15, 5)}  # bar size, sessions
+
+
+def read_symbol(
+    data: Any, symbol: str, span: str = DEFAULT_SPAN, now: datetime | None = None
+) -> SymbolData:
+    """A symbol page's quote and bars for one range, from a market data feed. A feed that
+    can't give intraday bars gets the last month of daily closes for 1D and 5D, with a note
+    saying so."""
+    span = span if span in SPANS else DEFAULT_SPAN
+    now = now or datetime.now(UTC)
+    instrument = resolve_instrument(symbol)
+    quote = None
+    daily: list[Bar] = []
+    try:
+        quote = data.quote(instrument)
+    except Exception:
+        pass
+    back = {"1M": 40, "6M": 200, "1Y": 380}.get(span, 45)
+    try:
+        daily = list(data.bars(instrument, Timeframe.D1, now - timedelta(days=back), now))
+    except Exception:
+        pass
+    prev = _prev_close(daily, quote)
+    bars: list[Bar] = []
+    intraday, note = False, None
+    if span in _INTRADAY:
+        size, sessions = _INTRADAY[span]
+        if getattr(data, "intraday", True):
+            try:
+                found = data.bars(instrument, size, now - timedelta(days=sessions + 6), now)
+            except Exception:
+                found = []
+            days = sorted({b.ts.astimezone(MARKET_TZ).date() for b in found})[-sessions:]
+            bars = [b for b in found if b.ts.astimezone(MARKET_TZ).date() in days]
+            if not bars:
+                note = "No intraday bars came from the data feed"
+        else:
+            note = "This data feed has daily bars only, so there's no intraday chart"
+        if bars:
+            intraday = True
+        else:
+            bars = daily[-_DAILY["1M"] :]
+            note = f"{note}; the chart shows the last month of daily closes."
+    else:
+        bars = daily[-_DAILY[span] :]
+    if quote is None and not bars:
+        return SymbolData(error=f"No data for {symbol}. Check the symbol.", span=span)
+    error = None
+    if quote is None:
+        error = "No live quote right now; the chart shows the last close."
+    elif not bars:
+        error = "No price history for a chart."
+    return SymbolData(quote, bars, error, prev, span, intraday, note)
+
+
+def _prev_close(daily: Sequence[Bar], quote: Quote | None) -> Decimal | None:
+    """The last daily close before the day of the quote (or of the last bar)."""
+    if not daily:
+        return None
+    day = (quote.ts if quote is not None else daily[-1].ts).astimezone(MARKET_TZ).date()
+    before = [b for b in daily if b.ts.astimezone(MARKET_TZ).date() < day]
+    return before[-1].close if before else None
 
 
 @dataclass(frozen=True)
@@ -296,7 +373,8 @@ class WebApp:
         describe: Callable[[JournalEvent], str],
         calendar: MarketCalendar | None = None,
         chat: WebChat | None = None,
-        symbol_data: Callable[[str], SymbolData] | None = None,
+        symbol_data: Callable[[str, str], SymbolData] | None = None,  # (symbol, range)
+        live_quote: Callable[[str], SymbolData] | None = None,  # a quote and prev_close
         cancel: Callable[[str], str] | None = None,
         close: Callable[..., str] | None = None,  # close(symbol, live_ok=False)
         models: Sequence[str] = (),
@@ -317,6 +395,7 @@ class WebApp:
         self.journal = journal
         self.chat = chat
         self.symbol_data = symbol_data
+        self.live_quote = live_quote
         self.cancel = cancel
         self.close = close
         self.models = models
@@ -449,6 +528,17 @@ class WebApp:
                 "halted": self.halt_path.exists(),  # so every page learns of a halt
             }
             return Response(200, json.dumps(data), (), "application/json")
+        if path == "/symbol/poll":
+            # the symbol page's price, every few seconds while it shows
+            symbol = query.get("s", "").strip().upper()
+            if self.live_quote is None or not SYMBOL.match(symbol):
+                return Response(404, "{}", (), "application/json")
+            data = self.live_quote(symbol)
+            last = _quote_price(data.quote)
+            if last is None:
+                return Response(200, json.dumps({"html": None}), (), "application/json")
+            html = _quote_inner(last, data.prev_close, data.quote)
+            return Response(200, json.dumps({"html": html}), (), "application/json")
         if path == "/inbox/poll":
             # every page asks: the count goes in the tab's title, and new tickets can notify
             pending = self.inbox.pending(datetime.now(UTC))
@@ -954,7 +1044,9 @@ class WebApp:
                 'placeholder="Symbol, such as NVDA" maxlength="10" required autofocus>'
                 '<button class="primary">Open</button></form>'
             )
-        data = self.symbol_data(symbol) if self.symbol_data else SymbolData(error="no data")
+        span = query.get("range", "").strip().upper()
+        span = span if span in SPANS else DEFAULT_SPAN
+        data = self.symbol_data(symbol, span) if self.symbol_data else SymbolData(error="no data")
         snap = self.snapshot()
         position = next((p for p in snap.positions if p.instrument.symbol == symbol), None)
         orders = [o for o in snap.open_orders if o.intent.instrument.symbol == symbol]
@@ -974,23 +1066,16 @@ class WebApp:
                     "order in again.</p>"
                 )
         bars = list(data.bars)
-        last = None
-        if data.quote is not None:
-            last = data.quote.last or data.quote.bid or data.quote.ask
+        last = _quote_price(data.quote)
         if last is None and bars:
             last = bars[-1].close
+        prev = data.prev_close
+        if prev is None and not data.intraday and len(bars) >= 2 and last is not None:
+            prev = bars[-2].close if bars[-1].close == last else bars[-1].close
         if last is not None:
-            change = ""
-            if len(bars) >= 2:
-                prev = bars[-2].close if bars[-1].close == last else bars[-1].close
-                if prev:
-                    move = last - prev
-                    cls = "good" if move >= 0 else "bad"
-                    change = (
-                        f'<span class="{cls}">{"+" if move >= 0 else "-"}{abs(move):,.2f} '
-                        f"({move / prev:+.2%})</span>"
-                    )
-            parts.append(f'<div class="quote"><span class="big">{last:,.2f}</span> {change}</div>')
+            # kept current by the script while the tab shows (GET /symbol/poll)
+            live = f' data-quote="{escape(symbol)}"' if self.live_quote is not None else ""
+            parts.append(f'<div class="quote"{live}>{_quote_inner(last, prev, data.quote)}</div>')
         if data.error and last is None and not bars:
             parts.append(_empty(data.error))
         elif data.error:
@@ -1003,9 +1088,26 @@ class WebApp:
                 levels.append(("stop", o.intent.stop_price))
             elif o.intent.limit_price is not None:
                 levels.append((f"{o.intent.side.value} limit", o.intent.limit_price))
+        if bars or data.note:
+            parts.append(_span_picker(symbol, span))
+        if data.note:
+            parts.append(f'<p class="muted">{escape(data.note)}</p>')
         if bars:
-            recent = bars[-130:]
-            chart = responsive_chart([b.ts for b in recent], [b.close for b in recent], levels[:5])
+            if data.intraday:
+                dates = [b.ts.astimezone(MARKET_TZ) for b in bars]
+                stamp = "%H:%M" if span == "1D" else "%b %d"
+                labels = [d.strftime("%b %d %H:%M") for d in dates]
+            else:
+                dates, stamp = [b.ts for b in bars], None
+                labels = [_day_label(d) for d in dates]
+            chart = responsive_chart(
+                dates,
+                [b.close for b in bars],
+                levels[:5],
+                stamp=stamp,
+                labels=labels,
+                name=f"{symbol} price chart, {span}",
+            )
             parts.append(f'<div class="card chartbox">{chart}</div>')
         if self.chat is not None:
             ask = (
@@ -2298,6 +2400,12 @@ table.cal td.good { background: var(--good-soft); color: var(--good); }
 table.cal td.bad { background: var(--bad-soft); color: var(--bad); }
 table.cal td.today .n { color: var(--accent); font-weight: 700; }
 .quote { display: flex; align-items: baseline; gap: 12px; margin: -6px 0 12px; }
+.quote .stamp { font-size: 12px; }
+.ranges { margin: 0 0 8px; font-size: 13.5px; }
+.chart .cross { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.chart .spot { fill: currentColor; stroke: var(--card); stroke-width: 2; }
+.chart .tip { fill: var(--fg); font-size: 12px; font-weight: 600; paint-order: stroke;
+  stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
 .quote .big { font-size: 30px; font-weight: 600; letter-spacing: -.02em;
   font-variant-numeric: tabular-nums; }
 .askform { margin: 12px 0 0; }
@@ -2545,7 +2653,9 @@ _SETTINGS = [
 # asks the inbox for its count, for the tab's title ("(2) Desk") and the sidebar's badge;
 # with notifications turned on (a button on the Inbox and Settings pages) each new ticket
 # shows one browser notification, once: the ids already seen are kept in localStorage, and
-# the inbox is still asked, slower, while the tab is hidden.
+# the inbox is still asked, slower, while the tab is hidden. A symbol's page asks for its
+# price every 15 seconds while it shows, charts that carry their points show the value under
+# the pointer, and a 401 from any poll (the key was changed) says how to get the new link.
 _SCRIPT = r"""(() => {
   const log = document.getElementById("log");
   const form = document.getElementById("compose");
@@ -2871,6 +2981,65 @@ _SCRIPT = r"""(() => {
     inboxPoll();
   }
 
+  // -- a symbol's price, polled while the tab shows -------------------------------------
+  let quoteTimer = null;
+  async function quotePoll() {
+    clearTimeout(quoteTimer);
+    quoteTimer = null;
+    const box = document.querySelector(".quote[data-quote]");
+    if (!box || document.hidden || isLocked) return;  // picked up again when the tab shows
+    try {
+      const r = await fetch("/symbol/poll?s=" + encodeURIComponent(box.dataset.quote), {headers});
+      if (r.status === 401) { locked(); return; }
+      if (r.ok) {
+        const s = await r.json();
+        if (s.html) box.innerHTML = s.html;
+      }
+    } catch (e) {}
+    clearTimeout(quoteTimer);
+    if (!document.hidden) quoteTimer = setTimeout(quotePoll, 15000);
+  }
+  if (document.querySelector(".quote[data-quote]")) quoteTimer = setTimeout(quotePoll, 15000);
+
+  // -- hover values on charts that carry their points (data-points) ---------------------
+  const pointsOf = new WeakMap();
+  let hovered = null;
+  function unhover() {
+    if (!hovered) return;
+    const g = hovered.querySelector(".hover");
+    if (g) g.setAttribute("visibility", "hidden");
+    hovered = null;
+  }
+  document.addEventListener("pointermove", (e) => {
+    const svg = e.target.closest ? e.target.closest("svg.chart[data-points]") : null;
+    if (svg !== hovered) unhover();
+    if (!svg) return;
+    let pts = pointsOf.get(svg);
+    if (!pts) {
+      try { pts = JSON.parse(svg.dataset.points); } catch (err) { return; }
+      pointsOf.set(svg, pts);
+    }
+    const g = svg.querySelector(".hover");
+    const box = svg.getBoundingClientRect();
+    const vb = svg.viewBox.baseVal;
+    if (!g || !pts.length || !box.width) return;
+    const x = vb.x + (e.clientX - box.left) * vb.width / box.width;
+    let best = pts[0];
+    for (const p of pts) if (Math.abs(p[0] - x) < Math.abs(best[0] - x)) best = p;
+    const [px, py, label, value] = best;
+    const line = g.querySelector(".cross"), spot = g.querySelector(".spot");
+    const tip = g.querySelector(".tip");
+    line.setAttribute("x1", px); line.setAttribute("x2", px);
+    spot.setAttribute("cx", px); spot.setAttribute("cy", py);
+    tip.textContent = `${label}  ${value}`;
+    const right = px > vb.width / 2;
+    tip.setAttribute("x", right ? px - 8 : px + 8);
+    tip.setAttribute("text-anchor", right ? "end" : "start");
+    g.setAttribute("visibility", "visible");
+    hovered = svg;
+  });
+  document.addEventListener("pointerleave", unhover);
+
   const live = center && center.dataset.live === "1";
   if (live) setInterval(() => { if (!document.hidden) refreshCenter(); }, 30000);
   document.addEventListener("visibilitychange", () => {
@@ -2878,6 +3047,7 @@ _SCRIPT = r"""(() => {
     if (log && !timer) poll();
     if (!inboxTimer && document.querySelector(".side")) inboxPoll();
     if (live && Date.now() - refreshed > 30000) refreshCenter();
+    if (!quoteTimer) quotePoll();
   });
 })();
 """
@@ -3870,6 +4040,44 @@ def _backtest_result(d: dict[str, Any]) -> str:
     else:
         parts.append(_empty("No trades: the strategy never bought in this period."))
     return "\n".join(parts)
+
+
+def _quote_price(q: Quote | None) -> Decimal | None:
+    return (q.last or q.bid or q.ask) if q is not None else None
+
+
+def _change(last: Decimal, prev: Decimal | None) -> tuple[str, str]:
+    """The move from the previous close in words, and its tone (good, bad or "")."""
+    if not prev:
+        return "", ""
+    move = last - prev
+    return (
+        f"{'+' if move >= 0 else '-'}{abs(move):,.2f} ({move / prev:+.2%})",
+        "good" if move >= 0 else "bad",
+    )
+
+
+def _quote_inner(last: Decimal, prev: Decimal | None, quote: Quote | None) -> str:
+    change, tone = _change(last, prev)
+    stamp = (
+        f"as of {quote.ts.astimezone(MARKET_TZ):%b %d %H:%M} New York"
+        if quote is not None
+        else "last close"
+    )
+    return (
+        f'<span class="big">{last:,.2f}</span> <span class="chg {tone}">{change}</span> '
+        f'<span class="muted stamp">{stamp}</span>'
+    )
+
+
+def _span_picker(symbol: str, span: str) -> str:
+    links = " · ".join(
+        f'<strong class="chosen" aria-current="true">{name}</strong>'
+        if name == span
+        else f'<a href="/symbol?s={quote(symbol)}&amp;range={name}">{name}</a>'
+        for name in SPANS
+    )
+    return f'<p class="windows ranges" aria-label="Chart range">{links}</p>'
 
 
 def _day_label(ts: datetime) -> str:

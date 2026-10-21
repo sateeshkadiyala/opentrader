@@ -64,7 +64,7 @@ from .connectors.mcp import (
     shared_bridge,
 )
 from .connectors.tools import broker_tools, market_data_tools
-from .core.models import Instrument, OrderIntent, Side, Timeframe
+from .core.models import Instrument, OrderIntent, Side
 from .core.options import OptionsDataPort, describe_contract, resolve_instrument
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
@@ -2690,7 +2690,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     from .surfaces.chat import ChatStore, WebChat
     from .surfaces.runner import SignalRunner
     from .surfaces.trading import UiTrader
-    from .surfaces.web import BacktestRequest, SymbolData, WebApp
+    from .surfaces.web import BacktestRequest, SymbolData, WebApp, read_symbol
 
     journal = Journal(journal_path, check_same_thread=False)
     inbox = Inbox(journal)
@@ -2801,35 +2801,31 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
         return f"Not closed: {result.message}.{bare}"
 
-    def symbol_data(symbol: str) -> SymbolData:
+    def symbol_data(symbol: str, span: str = "6M") -> SymbolData:
         data, _ = charts.get()
         if data is None:
             return SymbolData(error=f"No market data: {charts.problem or 'no data connector'}.")
         with charts.use:
-            return read_symbol(data, symbol)
+            return read_symbol(data, symbol, span)
 
-    def read_symbol(data: MarketDataPort, symbol: str) -> SymbolData:
+    # the symbol page's price poll: a quote each time, the previous close once an hour
+    closes: dict[str, tuple[float, Any]] = {}
+
+    def live_quote(symbol: str) -> SymbolData:
+        data, _ = charts.get()
+        if data is None:
+            return SymbolData(error="no market data")
         instrument = resolve_instrument(symbol)
-        quote = None
-        bars: list[Any] = []
-        try:
-            quote = data.quote(instrument)
-        except Exception:
-            pass
-        try:
-            end = datetime.now(UTC)
-            bars = list(data.bars(instrument, Timeframe.D1, end - timedelta(days=200), end))
-        except Exception:
-            pass
-        if quote is None and not bars:
-            return SymbolData(error=f"No data for {symbol}. Check the symbol.")
-        if quote is None:
-            return SymbolData(
-                None, bars, "No live quote right now; the chart shows the last close."
-            )
-        if not bars:
-            return SymbolData(quote, bars, "No price history for a chart.")
-        return SymbolData(quote, bars)
+        with charts.use:
+            try:
+                quote = data.quote(instrument)
+            except Exception:
+                return SymbolData(error="no quote")
+            seen = closes.get(symbol)
+            if seen is None or clock.monotonic() - seen[0] > 3600:
+                prev = read_symbol(data, symbol, "1M").prev_close
+                closes[symbol] = seen = (clock.monotonic(), prev)
+        return SymbolData(quote, (), prev_close=seen[1])
 
     store = ChatStore(home() / "chats")
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
@@ -2938,6 +2934,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         describe=summarize,
         chat=web_chat,
         symbol_data=symbol_data,
+        live_quote=live_quote,
         cancel=cancel,
         close=close,
         models=list(dict.fromkeys(models)),

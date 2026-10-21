@@ -671,7 +671,9 @@ def test_symbol_page(tmp_path):
     ]
     web, journal, _ = app(tmp_path, snapshot=desk_snapshot)
     web.chat = WebChat(lambda c: None, str)
-    web.symbol_data = lambda s: SymbolData(Quote(Instrument(s), None, None, D(220), NOW), bars)
+    web.symbol_data = lambda s, span: SymbolData(
+        Quote(Instrument(s), None, None, D(220), NOW), bars
+    )
     SignalQueue(journal).submit(manual_signal("s1", "NVDA", Side.BUY, NOW))
     body = get(web, "/symbol?s=nvda").body
     assert "<h1>NVDA</h1>" in body and "220.00" in body and "<svg" in body
@@ -2545,3 +2547,110 @@ def test_results_window_and_the_month_grid(tmp_path):
     from datetime import date
 
     assert "-$5.00" in pnl_calendar(2026, 2, {date(2026, 2, 3): D(-5)})
+
+
+# -- the symbol page: ranges, intraday bars, live price -------------------------------------
+
+
+class Feed:
+    """Daily bars for 30 sessions and 5-minute bars for the last two, like Yahoo or Alpaca."""
+
+    def __init__(self, intraday=True):
+        from datetime import timedelta
+
+        from opentrader.core import Bar, Timeframe
+
+        self.intraday = intraday
+        self.asked = []
+        day0 = datetime(2026, 9, 1, 20, tzinfo=UTC)
+        self.daily = [
+            Bar(
+                Instrument("NVDA"), Timeframe.D1, day0 + timedelta(days=i), *(D(100 + i),) * 4, D(1)
+            )
+            for i in range(30)
+        ]
+        last = self.daily[-1].ts.astimezone(MARKET_TZ).replace(hour=9, minute=30)
+        self.minutes = [
+            Bar(
+                Instrument("NVDA"),
+                Timeframe.M5,
+                (last - timedelta(days=d)) + timedelta(minutes=5 * i),
+                *(D(129) + D(i) / 10,) * 4,
+                D(1),
+            )
+            for d in (1, 0)
+            for i in range(78)
+        ]
+
+    def quote(self, instrument):
+        return Quote(instrument, None, None, D("131.50"), self.daily[-1].ts)
+
+    def bars(self, instrument, timeframe, start, end):
+        from opentrader.core import Timeframe
+
+        self.asked.append(timeframe)
+        if timeframe is Timeframe.D1:
+            return [b for b in self.daily if start <= b.ts <= end]
+        if not self.intraday:
+            raise ValueError("daily bars only")
+        return self.minutes
+
+
+def test_read_symbol_ranges_and_intraday():
+    from opentrader.core import Timeframe
+    from opentrader.surfaces.web import read_symbol
+
+    now = Feed().daily[-1].ts
+    feed = Feed()
+    one = read_symbol(feed, "NVDA", "1D", now)
+    assert one.intraday and len(one.bars) == 78 and one.note is None
+    assert one.prev_close == D(128)  # the day before the quote's
+    assert Timeframe.M5 in feed.asked
+    assert len(read_symbol(Feed(), "NVDA", "5D", now).bars) == 156  # both days it has
+    assert len(read_symbol(Feed(), "NVDA", "1M", now).bars) == 22
+    assert read_symbol(Feed(), "NVDA", "nonsense", now).span == "6M"
+    daily_only = Feed(intraday=False)
+    one = read_symbol(daily_only, "NVDA", "1D", now)
+    assert not one.intraday and len(one.bars) == 22 and "daily bars only" in one.note
+    assert daily_only.asked == [Timeframe.D1]  # it didn't ask a feed that said it can't
+    failing = Feed()
+    failing.minutes = []
+    assert "No intraday bars came" in read_symbol(failing, "NVDA", "1D", now).note
+
+
+def test_symbol_page_has_ranges_hover_and_a_live_price(tmp_path):
+    from opentrader.surfaces.web import read_symbol
+
+    feed = Feed()
+    now = feed.daily[-1].ts
+    web, _, _ = app(tmp_path, snapshot=desk_snapshot)
+    web.symbol_data = lambda s, span: read_symbol(feed, s, span, now)
+    web.live_quote = lambda s: read_symbol(feed, s, "1M", now)
+    body = get(web, "/symbol?s=NVDA").body
+    assert '<strong class="chosen" aria-current="true">6M</strong>' in body
+    assert 'href="/symbol?s=NVDA&amp;range=1D"' in body
+    assert 'class="quote" data-quote="NVDA"' in body and "+3.50 (+2.73%)" in body
+    assert "data-points=" in body and '<g class="hover" visibility="hidden">' in body
+    day = get(web, "/symbol?s=NVDA&range=1D").body
+    assert "NVDA price chart, 1D" in day and ">09:30</text>" in day and ">15:55</text>" in day
+    feed.intraday = False
+    day = get(web, "/symbol?s=NVDA&range=1D").body
+    assert "daily bars only" in day and "last month of daily closes" in day
+    poll = get(web, "/symbol/poll?s=nvda")
+    assert poll.content_type == "application/json" and "131.50" in poll.body
+    assert "+3.50" in poll.body
+    assert get(web, "/symbol/poll?s=<x>").status == 404
+    assert get(web, "/symbol/poll?s=NVDA", cookie=False).status == 401
+    # no script: the same chart, without the hover values
+    from opentrader.surfaces.charts import price_chart
+
+    plain = price_chart([now, now], [D(1), D(2)])
+    assert "data-points" not in plain and "<polyline" in plain
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_csv_feed_says_it_has_no_intraday_chart(monkeypatch, tmp_path):
+    web, _ = ui(monkeypatch, tmp_path, [])
+    body = get(web, "/symbol?s=ABC&range=5D").body
+    assert "daily bars only" in body and "10.50" in body
+    assert "10.50" in get(web, "/symbol/poll?s=ABC").body

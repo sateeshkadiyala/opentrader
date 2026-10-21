@@ -19,6 +19,8 @@ from ..core.ports import Port
 
 
 class CsvMarketData:
+    intraday = False  # daily bars only: the web UI's 1D and 5D charts say so, and show days
+
     def __init__(self, directory: Path) -> None:
         self._dir = directory
 
