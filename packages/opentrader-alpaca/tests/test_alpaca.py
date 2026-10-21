@@ -566,3 +566,33 @@ def test_non_usd_crypto_positions_are_skipped():
     assert AlpacaAdapter._instrument({"symbol": "ETHUSD", "asset_class": "crypto"}).symbol == (
         "ETH/USD"
     )
+
+
+def test_backtests_read_split_adjusted_bars():
+    from opentrader.backtest import run_backtest
+    from opentrader.governance import RiskLimits
+
+    a, fake = adapter()
+    fake.splits["AAPL"] = 4.0  # a 4-for-1 split on the latest day
+    start, end = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 15, tzinfo=UTC)
+    assert a.bars(AAPL, Timeframe.D1, start, end)[0].close == D("400.5")  # live stays raw
+    closes = {b.close for b in a.split_adjusted().bars(AAPL, Timeframe.D1, start, end)}
+    assert closes == {D("100.5")}
+    fake.requests.clear()
+    run_backtest(a, "breakout", ["AAPL"], start=start.date(), end=end.date(), limits=RiskLimits())
+    asked = {r.url.params.get("adjustment") for r in fake.requests if r.url.path.endswith("/bars")}
+    assert asked == {"split"}
+
+
+def test_orders_beyond_the_newest_500_still_list_the_open_ones(monkeypatch):
+    import opentrader_alpaca
+
+    monkeypatch.setattr(opentrader_alpaca, "ORDER_PAGE", 2)
+    a, _ = adapter()
+    limit = OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1), OrderType.LIMIT, limit_price=D(50))
+    resting = a.submit(contract_approval(limit))
+    for _ in range(3):  # newer orders push the resting one off the first page
+        a.submit(contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1))))
+    listed = {o.order_id: o for o in a.orders()}
+    assert listed[resting.order_id].status is OrderStatus.OPEN
+    assert listed[resting.order_id].intent.limit_price == D(50)

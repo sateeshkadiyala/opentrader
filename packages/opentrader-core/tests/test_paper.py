@@ -271,3 +271,54 @@ def test_a_kept_broker_sees_trades_made_on_its_file(tmp_path):
     assert position.quantity == D(2) and shown.account().cash == D(800)
     shown.submit(approved(Side.SELL, 1))  # trades on the fresh state, not the stale one
     assert trader.positions()[0].quantity == D(1) and trader.account().cash == D(900)
+
+
+def test_a_trade_made_while_another_broker_waits_on_a_quote_is_not_lost(tmp_path):
+    # The web UI's broker fills a resting order while the CLI's buys on the same file; the
+    # quote the UI waits on is where the other trade lands.
+    path = tmp_path / "paper.json"
+    hook = []
+
+    class Slow(Prices):
+        def quote(self, instrument):
+            if hook:
+                hook.pop()()
+            return super().quote(instrument)
+
+    data = Slow(AAPL=100, MSFT=50)
+    ui = PaperBroker(data, starting_cash=D(10000), state_path=path, clock=lambda: NOW)
+    cli = PaperBroker(data, starting_cash=D(10000), state_path=path, clock=lambda: NOW)
+    ui.submit(approved(Side.BUY, 1, order_type=OrderType.LIMIT, limit_price=D(90)))
+    data.prices["AAPL"] = D(89)
+    hook.append(lambda: cli.submit(approved(Side.BUY, 10, "MSFT")))
+    ui.account()
+    fresh = PaperBroker(data, state_path=path, clock=lambda: NOW)
+    assert {p.instrument.symbol: p.quantity for p in fresh.positions()} == {
+        "AAPL": D(1),
+        "MSFT": D(10),
+    }
+    assert fresh.account().cash == D(10000) - D(90) - D(500)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_open_orders_on_an_expired_option_expire_and_free_their_cash():
+    call = "AAPL261120C00190000"
+    now = [datetime(2026, 11, 19, 16, 0, tzinfo=UTC)]
+
+    class Data(Prices):
+        def quote(self, instrument):
+            if instrument.option is not None and now[0].date() > instrument.option.expiry.date():
+                raise LookupError("contract expired")
+            return super().quote(instrument)
+
+    from opentrader.core import resolve_instrument
+
+    b = PaperBroker(Data(AAPL=200, **{call: 5}), starting_cash=D(10000), clock=lambda: now[0])
+    intent = OrderIntent(
+        "paper:main", resolve_instrument(call), Side.BUY, D(2), OrderType.LIMIT, limit_price=D(4)
+    )
+    order = b.submit(issue(intent, Approval("user:test", now[0], ())))
+    assert order.status is OrderStatus.OPEN and b.account().buying_power == D(9200)
+    now[0] = datetime(2026, 12, 15, 16, 0, tzinfo=UTC)
+    assert [o.status for o in b.orders()] == [OrderStatus.EXPIRED]
+    assert b.account().buying_power == D(10000)

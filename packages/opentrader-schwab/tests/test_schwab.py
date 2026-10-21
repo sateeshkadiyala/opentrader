@@ -375,3 +375,14 @@ def test_orders_are_blocked_until_live_trading_is_on(tmp_path, monkeypatch):
     from opentrader.connectors import ConnectorRef
 
     assert cli.ref_mode(ConnectorRef.parse("schwab:live")) == "live"
+
+
+def test_an_order_placed_but_not_read_back_is_pending_not_an_error():
+    a, fake, _, _ = signed_in()
+    fake.fail_order_reads = 1
+    order = submit(a, buy(1, order_type=OrderType.LIMIT, limit_price=D(50)))
+    assert order.status is OrderStatus.PENDING and order.order_id.isdigit()
+    assert "placed; status not read yet" in order.broker_payload["reason"]
+    assert len(fake.posted) == 1
+    [listed] = a.orders()
+    assert listed.order_id == order.order_id and listed.status is OrderStatus.OPEN

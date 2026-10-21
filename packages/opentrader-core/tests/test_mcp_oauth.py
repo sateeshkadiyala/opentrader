@@ -145,6 +145,23 @@ def test_token_storage_keeps_expiry_and_drops_a_registration_for_another_port():
     assert asyncio.run(_TokenStorage(store, "rh", "x").get_tokens()) is None
 
 
+def test_a_refresh_without_a_new_refresh_token_keeps_the_old_one():
+    from mcp.shared.auth import OAuthToken
+
+    store = Store()
+    storage = _TokenStorage(store, "rh", "http://127.0.0.1:8769/callback")
+
+    async def run():
+        await storage.set_tokens(OAuthToken(access_token="a1", expires_in=60, refresh_token="r1"))
+        refreshed = OAuthToken(access_token="a2", expires_in=60)  # RFC 6749 6: not rotated
+        await storage.set_tokens(refreshed)
+        assert refreshed.refresh_token == "r1"  # the SDK keeps using this object in memory
+        tokens = await _TokenStorage(store, "rh", "x").get_tokens()
+        assert (tokens.access_token, tokens.refresh_token) == ("a2", "r1")
+
+    asyncio.run(run())
+
+
 def test_keychain_store_round_trip(memory_keychain):
     store = KeychainOAuthStore()
     assert store.get("rh") is None

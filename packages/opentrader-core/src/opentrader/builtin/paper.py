@@ -22,16 +22,21 @@ Rules, kept deliberately simple for phase 0:
 - No fees or slippage.
 State lives in memory, or in a JSON file when `state_path` is given. The file keeps cash,
 positions, orders and fills, so resting orders survive a restart. Another process (or another
-broker on the same file) may trade it too: when the file changed since this one last read or
-wrote it, it is read again before the next call.
+broker on the same file) may trade it too: each call that can change the account reads the
+file again and writes it back while holding a lock on `<file>.lock` (fcntl; on Windows there
+is no lock, so two programs trading one file at the same moment may lose an update). Quotes
+are fetched before the lock is taken, so a slow quote doesn't hold up the other process.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -58,6 +63,11 @@ from ..core.ports import MarketDataPort, Port
 from ..core.serialize import fill_from_json, order_from_json
 from ..governance.calendar import MARKET_TZ
 
+try:
+    import fcntl
+except ImportError:  # Windows: no file lock (see the module docstring)
+    fcntl = None  # type: ignore[assignment]
+
 DEFAULT_STARTING_CASH = Decimal("100000")
 
 
@@ -82,32 +92,36 @@ class PaperBroker:
         self._orders: dict[str, Order] = {}
         self.fills: list[Fill] = []
         self._stamp: tuple[int, int, int] | None = None  # the file as last read or written
+        self._mutex = threading.Lock()  # threads of this process; the file lock covers others
+        self._quotes: dict[str, Quote | None] | None = None  # fetched for the locked section
         self._refresh()
 
     # -- BrokerPort ------------------------------------------------------------------
     def account(self) -> Account:
-        self._refresh()
-        self._work_resting_orders()
-        equity = self.cash + sum((self._value(sym) for sym in self._positions), Decimal(0))
-        return Account(self._ref, "USD", self.cash, equity, self.cash - self._reserved_cash())
+        with self._locked(work=True):
+            cash, held, reserved = self.cash, dict(self._positions), self._reserved_cash()
+        equity = cash + sum((self._value(s, q, a) for s, (q, a) in held.items()), Decimal(0))
+        return Account(self._ref, "USD", cash, equity, cash - reserved)
 
     def positions(self) -> list[Position]:
-        self._refresh()
-        self._work_resting_orders()
+        with self._locked(work=True):
+            held = sorted(self._positions.items())
         return [
-            Position(self._ref, resolve_instrument(sym), qty, avg, self._value(sym))
-            for sym, (qty, avg) in sorted(self._positions.items())
+            Position(self._ref, resolve_instrument(sym), qty, avg, self._value(sym, qty, avg))
+            for sym, (qty, avg) in held
         ]
 
     def orders(self, status: OrderStatus | None = None) -> list[Order]:
-        self._refresh()
-        self._work_resting_orders()
-        return [o for o in self._orders.values() if status is None or o.status is status]
+        with self._locked(work=True):
+            return [o for o in self._orders.values() if status is None or o.status is status]
 
     def submit(self, order: ApprovedOrder) -> Order:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("PaperBroker.submit needs an ApprovedOrder from the governance layer")
-        self._refresh()
+        with self._locked([order.intent.instrument]):
+            return self._submit(order)
+
+    def _submit(self, order: ApprovedOrder) -> Order:
         intent = order.intent
         new = Order(
             f"paper-{uuid.uuid4().hex[:12]}", intent, OrderStatus.OPEN, submitted_at=self._clock()
@@ -125,15 +139,67 @@ class PaperBroker:
         return new
 
     def cancel(self, order_id: str) -> Order:
-        self._refresh()
-        if order_id not in self._orders:
-            raise KeyError(f"no paper order {order_id!r}")
-        order = self._orders[order_id]
-        if order.status is OrderStatus.OPEN:
-            order = dataclasses.replace(order, status=OrderStatus.CANCELED)
-            self._orders[order_id] = order
-            self._save()
-        return order
+        with self._locked():
+            if order_id not in self._orders:
+                raise KeyError(f"no paper order {order_id!r}")
+            order = self._orders[order_id]
+            if order.status is OrderStatus.OPEN:
+                order = dataclasses.replace(order, status=OrderStatus.CANCELED)
+                self._orders[order_id] = order
+                self._save()
+            return order
+
+    @contextmanager
+    def _locked(self, instruments: Iterable[Instrument] = (), work: bool = False) -> Iterator[None]:
+        """Read the state afresh and hold the file for one call, so another process trading
+        the same file can't lose this call's update or have its own lost. With `work`, resting
+        orders are worked (and expired contracts settled) inside it. Quotes for those, and for
+        `instruments`, are fetched first, outside the lock."""
+        wanted = {i.symbol: i for i in instruments}
+        if work:
+            with self._mutex:  # a quick read of what to price; no network under it
+                self._refresh()
+                wanted.update(self._quote_needs())
+        quotes: dict[str, Quote | None] = {}
+        for symbol, inst in wanted.items():
+            try:
+                quotes[symbol] = self._data.quote(inst)
+            except Exception:
+                quotes[symbol] = None  # no price right now; read as such under the lock
+        with self._mutex, _file_lock(self._path):
+            self._refresh(force=True)
+            self._quotes = quotes
+            try:
+                if work:
+                    self._work_resting_orders()
+                yield
+            finally:
+                self._quotes = None
+
+    def _quote_needs(self) -> dict[str, Instrument]:
+        """What working the resting orders will price: their contracts, and the stock under
+        each expired contract held."""
+        needs = {
+            o.intent.instrument.symbol: o.intent.instrument
+            for o in self._orders.values()
+            if o.status is OrderStatus.OPEN
+        }
+        today = self._clock().astimezone(MARKET_TZ).date()
+        for symbol in self._positions:
+            option = resolve_instrument(symbol).option
+            if option is not None and option.expiry.date() < today:
+                needs[option.underlying] = Instrument(option.underlying)
+        return needs
+
+    def _quote(self, inst: Instrument) -> Quote:
+        """A quote fetched before the lock was taken, else (an order another process added
+        meanwhile) a fresh one."""
+        if self._quotes is not None and inst.symbol in self._quotes:
+            quote = self._quotes[inst.symbol]
+            if quote is None:
+                raise LookupError(f"no quote for {inst.symbol}")
+            return quote
+        return self._data.quote(inst)
 
     # -- simulation ------------------------------------------------------------------
     def _reject_reason(self, intent: Any) -> str | None:
@@ -267,7 +333,7 @@ class PaperBroker:
     def _try_fill(self, order: Order) -> Order:
         intent = order.intent
         try:
-            quote = self._data.quote(intent.instrument)
+            quote = self._quote(intent.instrument)
         except Exception:
             return order  # no price right now; the order keeps resting
         touch = _touch(quote, intent.side)
@@ -362,12 +428,12 @@ class PaperBroker:
         if changed:
             self._save()
 
-    def _mark(self, symbol: str) -> Decimal:
+    def _mark(self, symbol: str, avg: Decimal) -> Decimal:
         inst = resolve_instrument(symbol)
         try:
             q = self._data.quote(inst)
         except Exception:
-            return self._positions[symbol][1]  # no quote: value at cost
+            return avg  # no quote: value at cost
         prices: tuple[Decimal | None, ...] = (q.last, q.bid, q.ask)
         if inst.option is not None:  # an option's last trade can be hours old: use the mid
             mid = (q.bid + q.ask) / 2 if _usable(q.bid) and _usable(q.ask) else None
@@ -375,27 +441,28 @@ class PaperBroker:
         for price in prices:
             if _usable(price):
                 return price
-        return self._positions[symbol][1]
+        return avg
 
-    def _value(self, symbol: str) -> Decimal:
-        qty = self._positions[symbol][0]
-        return self._mark(symbol) * qty * multiplier(resolve_instrument(symbol))
+    def _value(self, symbol: str, qty: Decimal, avg: Decimal) -> Decimal:
+        return self._mark(symbol, avg) * qty * multiplier(resolve_instrument(symbol))
 
     def _settle_expired(self) -> bool:
         """Close contracts past their expiry at intrinsic value, as one filled order each,
         linked to the last order on the contract so the journal can follow it."""
         today = self._clock().astimezone(MARKET_TZ).date()
         changed = False
+        for oid, o in list(self._orders.items()):  # held or not, a dead contract's orders end
+            option = o.intent.instrument.option
+            if o.status is OrderStatus.OPEN and option and option.expiry.date() < today:
+                self._orders[oid] = dataclasses.replace(o, status=OrderStatus.EXPIRED)
+                changed = True
         for symbol in list(self._positions):
             inst = resolve_instrument(symbol)
             option = inst.option
             if option is None or option.expiry.date() >= today:
                 continue
-            for oid, o in list(self._orders.items()):
-                if o.status is OrderStatus.OPEN and o.intent.instrument.symbol == symbol:
-                    self._orders[oid] = dataclasses.replace(o, status=OrderStatus.EXPIRED)
             try:
-                q = self._data.quote(Instrument(option.underlying))
+                q = self._quote(Instrument(option.underlying))
                 spot = next(p for p in (q.last, q.bid, q.ask) if _usable(p))
             except Exception:
                 continue  # no stock price: try again on the next read
@@ -455,16 +522,22 @@ class PaperBroker:
             "fills": [to_jsonable(f) for f in self.fills],
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2, default=str))
-        tmp.replace(self._path)
+        # a name of this process's own, so two writers never share a half-written file
+        tmp = self._path.with_name(f".{self._path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(state, indent=2, default=str))
+            tmp.replace(self._path)
+        finally:
+            tmp.unlink(missing_ok=True)
         self._stamp = _stamp(self._path)
 
-    def _refresh(self) -> None:
+    def _refresh(self, force: bool = False) -> None:
+        """Read the file if it changed since this broker last read or wrote it (always with
+        `force`: under the lock, a write within the same clock tick must not be missed)."""
         if not self._path:
             return
         stamp = _stamp(self._path)
-        if stamp is not None and stamp != self._stamp:
+        if stamp is not None and (force or stamp != self._stamp):
             self._load(self._path)
             self._stamp = stamp
 
@@ -475,6 +548,22 @@ class PaperBroker:
         orders = [order_from_json(o) for o in state.get("orders", [])]
         self._orders = {o.order_id: o for o in orders}
         self.fills = [fill_from_json(f) for f in state.get("fills", [])]
+
+
+@contextmanager
+def _file_lock(path: Path | None) -> Iterator[None]:
+    """Hold `<path>.lock` exclusively (a sidecar, since the state file itself is replaced on
+    every write). Without fcntl (Windows) or a file, nothing is locked."""
+    if path is None or fcntl is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _stamp(path: Path) -> tuple[int, int, int] | None:

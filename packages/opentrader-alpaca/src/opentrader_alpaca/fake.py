@@ -56,6 +56,7 @@ class FakeAlpaca:
         self.key_id = "PKTEST"
         self.secret = "secret"
         self.now = datetime(2026, 10, 15, 16, 0, tzinfo=UTC)
+        self.splits: dict[str, float] = {}  # symbol -> ratio of a split on the latest bar's day
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -103,7 +104,8 @@ class FakeAlpaca:
                 for o in self.orders.values()
                 if "_parent" not in o and (status == "all" or self._is_open(o))
             ]
-            return self._json(200, list(reversed(rows)))
+            limit = min(int(request.url.params.get("limit", 50)), 500)  # Alpaca's default, cap
+            return self._json(200, list(reversed(rows))[:limit])
         if len(parts) == 3 and parts[:2] == ["v2", "orders"]:
             order = self.orders.get(parts[2])
             if order is None:
@@ -287,21 +289,26 @@ class FakeAlpaca:
     def _bars(self, symbol: str, request: httpx.Request) -> httpx.Response:
         if symbol not in self.prices:
             return self._json(404, {"message": f"no data for {symbol}"})
-        base = float(self.prices[symbol])
         days = [self.now - timedelta(days=n) for n in range(3, 0, -1)]
-        bars = [
-            {
-                "t": d.strftime("%Y-%m-%dT04:00:00Z"),
-                "o": base,
-                "h": base + 1,
-                "l": base - 1,
-                "c": base + 0.5,
-                "v": 1000 + i,
-                "n": 10,
-                "vw": base,
-            }
-            for i, d in enumerate(days)
-        ]
+        # Alpaca serves raw prices unless asked to adjust: bars before a split stay unsplit
+        raw = request.url.params.get("adjustment", "raw") not in ("split", "all")
+        bars = []
+        for i, d in enumerate(days):
+            base = float(self.prices[symbol])
+            if raw and i < len(days) - 1:
+                base *= self.splits.get(symbol, 1)
+            bars.append(
+                {
+                    "t": d.strftime("%Y-%m-%dT04:00:00Z"),
+                    "o": base,
+                    "h": base + 1,
+                    "l": base - 1,
+                    "c": base + 0.5,
+                    "v": 1000 + i,
+                    "n": 10,
+                    "vw": base,
+                }
+            )
         token = request.url.params.get("page_token")
         if token is None:  # two pages, to exercise pagination
             return self._json(200, {"bars": bars[:2], "symbol": symbol, "next_page_token": "p2"})
