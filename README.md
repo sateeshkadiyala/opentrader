@@ -116,6 +116,32 @@ the broker's real-money account. Until `live enable`, every order there is block
 `allow_live = false` in `risk.toml` or a playbook turns live trading off everywhere, even for
 accounts you turned it on for. Interactive Brokers is still paper only.
 
+## Charles Schwab
+
+Schwab's API has no paper trading, so Schwab is live only: its orders stay blocked until you
+run `live enable schwab:live`, and every rule above applies.
+
+1. Create an app at [developer.schwab.com](https://developer.schwab.com/) with the
+   "Accounts and Trading Production" and "Market Data Production" products and the callback
+   URL `https://127.0.0.1:8182`. Schwab has to approve it, which can take a few days.
+2. Sign in and turn it on:
+
+```shell
+uv run opentrader connect schwab:live         # app key + secret, then a browser sign-in
+uv run opentrader live enable schwab:live     # pick the account by typing its number
+uv run opentrader chat --broker schwab:live
+```
+
+`connect` opens Schwab's sign-in page. After you allow access the browser lands on
+`https://127.0.0.1:8182` and shows an error page; copy that whole address and paste it back.
+The tokens are kept in the OS keychain and refresh on their own, but Schwab ends every sign-in
+after 7 days, so run `connect schwab:live` again once a week (`opentrader connectors --check`
+shows when it runs out). With more than one Schwab account, save its number at `connect`.
+
+Stocks only for now: market, limit, stop and stop-limit orders, and brackets as Schwab
+one-triggers-OCO orders. Quotes and bars come from Schwab. Orders you place in Schwab's own
+app show up too; options and other kinds opentrader can't read yet are skipped.
+
 ## Interactive Brokers paper trading
 
 opentrader talks to TWS or IB Gateway running on your machine, through the TWS API, so you
