@@ -185,6 +185,7 @@ def test_connector_registers_resolves_credentials_and_opens_live_on_the_live_end
     assert str(live._trading.base_url).startswith("https://api.alpaca.markets")
     assert str(broker._trading.base_url).startswith("https://paper-api.alpaca.markets")
     assert live.account().account_number == "PA3FAKE0001"
+    assert live.account().last_close_equity == Decimal("100000")
     with pytest.raises(MissingCredentialsError):
         resolve_credentials(AlpacaConnector.descriptor, "paper", environ={}, keyring_get=None)
 

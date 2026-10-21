@@ -63,3 +63,29 @@ def test_persists_across_sessions(tmp_path):
     j = Journal(path, session_id="two")
     j.record("note")
     assert [e.session_id for e in j.events()] == ["one", "two"]
+
+
+def test_events_after_an_id_and_from_threads():
+    import threading
+
+    journal = Journal(check_same_thread=False)
+    first = journal.record("a", {"n": 1})
+    journal.record("a", {"n": 2})
+    assert [e.payload["n"] for e in journal.events(kind="a", after=first)] == [2]
+    errors = []
+
+    def write():
+        try:
+            for i in range(200):
+                journal.record("b", {"i": i})
+                journal.record_if("c", {}, ticket_id="t", allow=lambda events: True)
+                journal.events(kind="b", newest_first=True, limit=5)
+        except Exception as exc:  # one shared connection: calls must not interleave
+            errors.append(exc)
+
+    threads = [threading.Thread(target=write) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == [] and journal.count("b") == 800

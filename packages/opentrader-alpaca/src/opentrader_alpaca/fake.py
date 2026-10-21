@@ -48,6 +48,7 @@ def _iso(when: datetime) -> str:
 class FakeAlpaca:
     def __init__(self, cash: Decimal = Decimal("100000"), **prices: float) -> None:
         self.cash = cash
+        self.last_equity = cash  # equity at the last close: where the account started
         self.prices = {s: Decimal(str(p)) for s, p in (prices or {"AAPL": 100}).items()}
         self.positions: dict[str, tuple[Decimal, Decimal]] = {}
         self.orders: dict[str, dict[str, Any]] = {}
@@ -149,6 +150,7 @@ class FakeAlpaca:
             "currency": "USD",
             "cash": str(self.cash),
             "equity": str(equity),
+            "last_equity": str(self.last_equity),
             "buying_power": str(self.cash - self._reserved()),
             "trading_blocked": False,
             "account_blocked": False,

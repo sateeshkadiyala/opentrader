@@ -2,6 +2,7 @@ import http.cookiejar
 import urllib.request
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -9,6 +10,7 @@ from opentrader import cli
 from opentrader.builtin import PaperBroker
 from opentrader.core import Account, Instrument, OrderIntent, Position, Quote, Side
 from opentrader.governance import OrderGate
+from opentrader.governance.calendar import MARKET_TZ
 from opentrader.journal import Journal
 from opentrader.surfaces.web import Snapshot, WebApp, WebServer
 from opentrader.triggers import Inbox, SignalQueue, manual_signal
@@ -625,7 +627,8 @@ def test_desk_tiles_risk_and_actions(tmp_path):
     journal.record("equity_snapshot", {"equity": "58000"}, account_ref="paper:main")
     body = get(web, "/").body
     assert "Equity · paper:main" in body and "$58,400.00" in body
-    assert "+$400.00" in body and "+0.69% since the open" in body
+    stamp = journal.events(kind="equity_snapshot")[0].ts.astimezone(MARKET_TZ)
+    assert "+$400.00" in body and f"+0.69% since {stamp:%H:%M} New York time" in body
     # NVDA: (210 - 190) * 40 at risk; AAPL has no stop
     assert "$800.00" in body and "1 without a stop" in body
     assert 'href="/symbol?s=NVDA"' in body and "confirm=close" in body
@@ -785,3 +788,349 @@ def test_one_signal_loop_per_journal(tmp_path, capsys):
     assert second is not None
     second.close()
     assert cli.run_lock(":memory:") is True
+
+
+# -- fixes from the phase 3 UI review -----------------------------------------------------
+
+
+def test_a_refused_chat_message_says_why(tmp_path):
+    from opentrader.surfaces.chat import WebChat
+
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str)
+    web.chat._ended = True  # the chat used its token budget
+    resp = post(web, "/chat/send", "text=hello", **{"x-opentrader": "fetch"})
+    assert resp.content_type == "application/json"
+    assert "token budget" in __import__("json").loads(resp.body)["msg"]
+    page = get(web, "/").body
+    assert 'id="said"' in page  # where the script puts the reason
+    script = get(web, "/app.js").body
+    # the script reads the reply, and puts the text back when the UI refused it
+    assert "(await r.json()).msg" in script and "box.value = text" in script
+
+
+def test_a_slow_broker_holds_up_only_its_own_page(tmp_path):
+    import threading
+    import time
+
+    from opentrader.surfaces.chat import WebChat
+
+    release, inside = threading.Event(), threading.Event()
+
+    def slow_snapshot():
+        inside.set()
+        release.wait(5)
+        return Snapshot(error="slow")
+
+    web, journal, _ = app(tmp_path, snapshot=slow_snapshot)
+    web.chat = WebChat(lambda c: None, str)
+    queue_ticket(journal)
+    desk = threading.Thread(target=lambda: get(web, "/"))
+    desk.start()
+    try:
+        assert inside.wait(5)
+        started = time.monotonic()
+        assert get(web, "/chat/log").status == 200
+        assert "BUY 10 AAPL" in get(web, "/inbox").body
+        assert post(web, "/halt", "").status == 303
+        assert time.monotonic() - started < 1
+    finally:
+        release.set()
+        desk.join(5)
+
+
+def test_the_inbox_reads_only_what_is_new(tmp_path):
+    web, journal, _ = app(tmp_path)
+    first = queue_ticket(journal)
+    assert [i.ticket_id for i in web.inbox.pending(datetime.now(UTC))] == [first]
+    for _ in range(50):
+        journal.record("model_turn", {})
+    read = []
+    events = journal.events
+
+    def counting(**kw):
+        found = events(**kw)
+        read.extend(found)
+        return found
+
+    journal.events = counting
+    get(web, "/risk")  # its sidebar badge asks the inbox
+    assert read == []
+    second = queue_ticket(journal)
+    Inbox(journal).decline(first, "test")
+    read.clear()
+    pending = web.inbox.pending(datetime.now(UTC))
+    assert [i.ticket_id for i in pending] == [second]
+    assert {e.kind for e in read} <= {"inbox_added", "inbox_resolved"} and len(read) == 2
+    assert web.inbox.get(first, datetime.now(UTC)).status == "declined"
+
+
+def test_the_ui_opens_its_broker_once(monkeypatch, tmp_path):
+    from opentrader.models import AssistantTurn
+
+    web, _ = ui(monkeypatch, tmp_path, [AssistantTurn("hi")], str(tmp_path / "paper.json"))
+    opened = []
+    real = cli.open_connectors
+    monkeypatch.setattr(cli, "open_connectors", lambda *a, **kw: opened.append(a) or real(*a, **kw))
+    for _ in range(3):
+        assert "Equity · paper:main" in get(web, "/").body
+    assert len(opened) == 1
+
+
+def test_the_pill_names_the_broker_mode(monkeypatch, tmp_path):
+    web, _, _ = app(tmp_path)
+    assert '<span class="pill none"' in get(web, "/").body and "no broker" in get(web, "/").body
+    web.broker_mode = lambda: "paper"
+    assert '<span class="pill ">paper</span>' in get(web, "/inbox").body
+    web.broker_mode = lambda: "live"
+    assert '<span class="pill live">live</span>' in get(web, "/inbox").body
+    # the real UI: from the opened broker, and "no broker" when it can't be opened
+    captured = []
+    monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
+    journal = str(tmp_path / "j.db")
+    (tmp_path / "ABC.csv").write_text(CSV)
+    data = ["--data", "csv", "--data-dir", str(tmp_path), "--no-signals"]
+    cli.main(["ui", "--journal", journal, *data])
+    real = cli.build_ui(captured[-1], journal)
+    real.key, real.port = "k3y", 8700
+    assert '<span class="pill ">paper</span>' in get(real, "/inbox").body
+    cli.main(["ui", "--journal", journal, *data, "--broker", "nope"])
+    broken = cli.build_ui(captured[-1], journal)
+    broken.key, broken.port = "k3y", 8700
+    assert ">no broker</span>" in get(broken, "/inbox").body
+
+
+def test_tables_stack_on_a_phone(tmp_path):
+    web, _, _ = app(tmp_path, snapshot=desk_snapshot)
+    body = get(web, "/").body
+    assert '<div class="table stack">' in body
+    assert '<td class="num" data-label="P&amp;L">' in body and 'data-label="Stop"' in body
+    # the Close link and the Cancel button stay in their own labelled-off cells
+    assert '<td class="act" data-label=""><a href="/symbol?s=NVDA&amp;confirm=close">' in body
+    assert '<td data-label=""><form method="post" action="/orders/cancel"' in body
+    assert "@media (max-width: 640px)" in body and "content: attr(data-label)" in body
+
+
+def test_a_halt_shows_on_every_page(tmp_path):
+    from opentrader.surfaces.chat import WebChat
+
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str)
+    for path in ("/", "/inbox", "/journal", "/risk", "/signals"):
+        assert "Trading is halted" not in get(web, path).body
+    (tmp_path / "HALT").touch()  # set from the CLI or Telegram, not this page
+    for path in ("/", "/inbox", "/journal", "/risk", "/signals"):
+        assert '<div class="halted" role="alert">' in get(web, path).body, path
+    assert __import__("json").loads(get(web, "/chat/log").body)["halted"] is True
+    script = get(web, "/app.js").body
+    assert "halted(!!s.halted)" in script and '".side .status"' in script
+
+
+def test_chat_errors_are_red():
+    from opentrader.surfaces.web import _CSS
+
+    assert ".note.bad { color: var(--bad); }" in _CSS
+    assert _CSS.index(".note.bad") > _CSS.index(".note {")
+
+
+@pytest.mark.parametrize("days", ["1e400", "1e9", "nan", "-5", "inf", "abc", "99999999999"])
+def test_report_days_never_fail(tmp_path, days):
+    web, _, _ = app(tmp_path)
+    resp = get(web, f"/report?days={days}")
+    assert resp.status == 200 and "Results for the last 30 days" in resp.body
+
+
+def test_report_days_choices(tmp_path):
+    web, _, _ = app(tmp_path)
+    assert "the last 7 days" in get(web, "/report?days=7").body
+    assert "all time" in get(web, "/report?days=0").body
+    assert "all time" in get(web, "/report?days=all").body
+
+
+@pytest.mark.parametrize(
+    "form, why",
+    [
+        ("side=buy&entry=400&stop=500&targets=420", "stop goes below the entry"),
+        ("side=buy&entry=400&stop=380&targets=380", "targets go above the entry"),
+        ("side=buy&entry=400&stop=400", "stop goes below the entry"),
+        ("side=sell&entry=400&stop=380&targets=350", "stop goes above the entry"),
+        ("side=sell&entry=400&stop=420&targets=410+450", "targets go below the entry"),
+        ("side=buy&stop=400&targets=390", "targets go above the stop"),
+    ],
+)
+def test_a_signal_plan_must_make_sense(tmp_path, form, why):
+    web, journal, _ = app(tmp_path)
+    resp = post(web, "/signals/new", f"symbol=NVDA&{form}")
+    assert why in dict(resp.headers)["Location"].replace("%20", " ")
+    assert SignalQueue(journal).unhandled() == []
+
+
+def test_a_sensible_sell_plan_is_queued(tmp_path):
+    web, journal, _ = app(tmp_path)
+    post(web, "/signals/new", "symbol=NVDA&side=sell&entry=400&stop=420&targets=380+360")
+    [signal] = SignalQueue(journal).unhandled()
+    assert signal.stop == D(420) and signal.targets == (D(380), D(360))
+
+
+def test_class_shares_and_crypto_pairs_are_symbols(tmp_path):
+    web, journal, _ = app(tmp_path)
+    for symbol in ("BRK-B", "BRK.B", "BTC/USD"):
+        assert f"<h1>{symbol}</h1>" in get(web, f"/symbol?s={symbol.lower()}").body
+    resp = post(web, "/signals/new", "symbol=brk-b&side=buy")
+    assert "Queued%20buy%20BRK-B" in dict(resp.headers)["Location"]
+    for bad in ("-B", "BRK B", "BTC/EUR", "A" * 11):
+        assert 'name="s"' in get(web, f"/symbol?s={bad}").body  # back to the search box
+
+
+def test_activity_times_are_new_york_time(tmp_path):
+    import sys
+
+    from opentrader.surfaces.runner import SignalRunner
+
+    web, _, _ = app(tmp_path)
+    script = "import time; print(time.strftime('%Z'))"
+    web.runner = SignalRunner([sys.executable, "-c", script])
+    web.runner.start()
+    assert wait_for(lambda: web.runner.state().exit_code == 0)
+    lines = web.runner.state().lines
+    started = datetime.now(UTC).astimezone(MARKET_TZ)
+    assert lines[0].startswith(f"--- started {started:%b %d %H:}")
+    assert lines[0].endswith("New York time ---")
+    assert lines[1] in ("EST", "EDT")  # the loop's own stamps: New York too
+    assert "Times below are New York time" in get(web, "/activity").body
+
+
+def test_today_is_measured_from_the_last_close_when_the_broker_knows_it(tmp_path):
+    import dataclasses
+
+    snap = desk_snapshot()
+    account = dataclasses.replace(snap.account, last_close_equity=D(58_000))
+    web, journal, _ = app(tmp_path, snapshot=lambda: dataclasses.replace(snap, account=account))
+    journal.record("equity_snapshot", {"equity": "58300"}, account_ref="paper:main")
+    body = get(web, "/").body
+    assert "+$400.00" in body and "+0.69% since the last close" in body
+    web, _, _ = app(tmp_path, snapshot=desk_snapshot)  # nothing recorded today
+    assert "no equity recorded yet today" in get(web, "/").body
+
+
+def test_new_chat_goes_back_to_the_default_model():
+    from opentrader.surfaces.chat import WebChat
+
+    chat = WebChat(lambda c: None, str, model="ollama:default", playbook="swing")
+    chat.configure("anthropic:claude-x", None)
+    assert chat.state().model == "anthropic:claude-x" and chat.playbook is None
+    chat.reset()
+    assert chat.state().model == "ollama:default" and chat.playbook == "swing"
+
+
+def raw_request(server, data):
+    import socket
+
+    with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+        sock.sendall(data)
+        reply = b""
+        while chunk := sock.recv(4096):
+            reply += chunk
+    return reply
+
+
+@pytest.mark.parametrize("length", ["abc", "-1", "1.5", "²"])
+def test_a_bad_content_length_gets_a_400(tmp_path, length):
+    web, _, _ = app(tmp_path)
+    server = WebServer(web, port=0)
+    server.start()
+    try:
+        head = (
+            f"POST /halt HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n"
+            f"Cookie: opentrader_ui=k3y\r\nContent-Length: {length}\r\n\r\n"
+        )
+        reply = raw_request(server, head.encode())
+        assert reply.startswith(b"HTTP/1.0 400") or reply.startswith(b"HTTP/1.1 400")
+        assert not (tmp_path / "HALT").exists()
+    finally:
+        server.stop()
+
+
+def test_the_empty_chat_list_lines_up(tmp_path):
+    from opentrader.surfaces.chat import ChatStore, WebChat
+
+    web, _, _ = app(tmp_path)
+    web.chat = WebChat(lambda c: None, str, store=ChatStore(tmp_path / "none"))
+    body = get(web, "/").body
+    assert '<li class="muted none">None yet</li>' in body and "0_10px" not in body
+    assert ".chats .none { padding: 0 10px; }" in body
+
+
+# -- the signal loop dies with the UI ---------------------------------------------------------
+
+
+def test_the_loop_has_its_own_process_group_and_outlives_the_page_thread():
+    import os
+    import sys
+    import threading
+    import time
+
+    from opentrader.surfaces.runner import SignalRunner
+
+    script = (
+        "from opentrader.surfaces.runner import watch_parent\n"
+        "import time\nprint(watch_parent(), flush=True)\ntime.sleep(30)"
+    )
+    runner = SignalRunner([sys.executable, "-c", script])
+    # a page's thread starts it and ends: on Linux the parent-death signal follows the
+    # thread that started the child, so the loop mustn't die with that thread
+    page = threading.Thread(target=runner.start)
+    page.start()
+    page.join()
+    try:
+        assert wait_for(lambda: "True" in runner.state().lines)
+        time.sleep(1.5)
+        assert runner.state().running
+        if os.name == "posix":
+            assert os.getpgid(runner._proc.pid) != os.getpgid(0)
+    finally:
+        runner.stop()
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="kills a process with SIGKILL")
+def test_the_loop_ends_when_the_ui_is_killed(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    pidfile = tmp_path / "loop.pid"
+    loop = (
+        "import os, time\nfrom opentrader.surfaces.runner import watch_parent\nwatch_parent()\n"
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)"
+    )
+    ui = (
+        "import sys, time\nfrom opentrader.surfaces.runner import SignalRunner\n"
+        f"SignalRunner([sys.executable, '-c', {loop!r}]).start()\ntime.sleep(60)"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", ui])
+    try:
+        assert wait_for(lambda: pidfile.exists() and pidfile.read_text(), timeout=10)
+        child = int(pidfile.read_text())
+        parent.send_signal(signal.SIGKILL)  # no chance to stop the loop itself
+        parent.wait(5)
+
+        def gone():
+            try:
+                state = Path(f"/proc/{child}/status").read_text()
+                return "\nState:\tZ" in state  # dead, not yet reaped by init
+            except FileNotFoundError:
+                return True
+            except OSError:
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    return True
+                return False
+
+        started = time.monotonic()
+        assert wait_for(gone, timeout=5)
+        assert time.monotonic() - started < 3
+    finally:
+        parent.kill()

@@ -257,3 +257,17 @@ def test_a_sell_stop_protects_shares_already_held():
     data.prices["AAPL"] = D(94)
     (filled,) = [o for o in b.orders(OrderStatus.FILLED) if o.order_id == stop.order_id]
     assert filled.avg_fill_price == D(94) and b.positions() == []
+
+
+def test_a_kept_broker_sees_trades_made_on_its_file(tmp_path):
+    # The web UI keeps one broker for its pages while `opentrader run` (or a click, through
+    # another broker) trades the same file.
+    path = tmp_path / "paper.json"
+    shown = PaperBroker(Prices(AAPL=100), starting_cash=D(1000), state_path=path)
+    trader = PaperBroker(Prices(AAPL=100), starting_cash=D(1000), state_path=path)
+    assert shown.positions() == []
+    trader.submit(approved(Side.BUY, 2))
+    [position] = shown.positions()
+    assert position.quantity == D(2) and shown.account().cash == D(800)
+    shown.submit(approved(Side.SELL, 1))  # trades on the fresh state, not the stale one
+    assert trader.positions()[0].quantity == D(1) and trader.account().cash == D(900)

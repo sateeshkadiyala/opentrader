@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS events (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_kind_ts ON events (kind, ts);
+CREATE INDEX IF NOT EXISTS events_kind_id ON events (kind, id);
 CREATE INDEX IF NOT EXISTS events_ticket ON events (ticket_id);
 CREATE INDEX IF NOT EXISTS events_order ON events (order_id);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
@@ -63,6 +65,8 @@ class Journal:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(path), check_same_thread=check_same_thread)
         self._db.executescript(SCHEMA)
+        # one connection, maybe shared by threads (the web UI's pages): one call at a time
+        self._lock = threading.RLock()
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self._clock = clock
         self.clock = clock  # what "now" is for this journal's records
@@ -76,7 +80,7 @@ class Journal:
         ticket_id: str | None = None,
         order_id: str | None = None,
     ) -> int:
-        with self._db:
+        with self._lock, self._db:
             return self._insert(kind, payload, account_ref, ticket_id, order_id)
 
     def record_if(
@@ -93,17 +97,18 @@ class Journal:
         the same journal (`opentrader run` and a terminal) can't both pass. Returns the new
         event's id, or None when `allow` refused.
         """
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
-            if not allow(self.events(ticket_id=ticket_id)):
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if not allow(self.events(ticket_id=ticket_id)):
+                    self._db.rollback()
+                    return None
+                event_id = self._insert(kind, payload, None, ticket_id, None)
+            except BaseException:
                 self._db.rollback()
-                return None
-            event_id = self._insert(kind, payload, None, ticket_id, None)
-        except BaseException:
-            self._db.rollback()
-            raise
-        self._db.commit()
-        return event_id
+                raise
+            self._db.commit()
+            return event_id
 
     def _insert(
         self,
@@ -139,9 +144,11 @@ class Journal:
         ticket_id: str | None = None,
         order_id: str | None = None,
         since: datetime | None = None,
+        after: int | None = None,
         limit: int | None = None,
         newest_first: bool = False,
     ) -> list[JournalEvent]:
+        """`after` keeps events with a larger id than that: what was added since a read."""
         where, args = [], []
         for column, value in (
             ("kind", kind),
@@ -155,6 +162,9 @@ class Journal:
         if since is not None:
             where.append("ts >= ?")
             args.append(since.isoformat())
+        if after is not None:
+            where.append("id > ?")
+            args.append(after)
         sql = (
             "SELECT id, ts, session_id, kind, account_ref, ticket_id, order_id, payload FROM events"
         )
@@ -164,9 +174,11 @@ class Journal:
         if limit is not None:
             sql += " LIMIT ?"
             args.append(limit)
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
         return [
             JournalEvent(r[0], datetime.fromisoformat(r[1]), *r[2:7], json.loads(r[7]))
-            for r in self._db.execute(sql, args)
+            for r in rows
         ]
 
     def count(
@@ -175,4 +187,5 @@ class Journal:
         return len(self.events(kind=kind, account_ref=account_ref, since=since))
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()

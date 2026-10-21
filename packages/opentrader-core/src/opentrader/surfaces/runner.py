@@ -4,19 +4,32 @@ process, so signals turn into inbox tickets without a second terminal.
 A separate process, not a thread: `run` keeps its own journal connection, its own model
 calls and its own Ctrl-C, and stopping it can't leave the UI half-way through a page. Its
 output is kept (the last few hundred lines) for the UI's Activity page.
+
+The child gets a session (and process group) of its own, and dies with the UI: if the UI is
+killed outright (SIGKILL, the OOM killer) it gets no chance to stop the loop, and a loop left
+running would hold the journal's run lock against the next `opentrader ui`. So the child
+asks Linux for a SIGTERM when its parent goes (`watch_parent`), and everywhere also checks
+every second that its parent is still the UI.
 """
 
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import sys
 import threading
+import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from ..governance.calendar import MARKET_TZ
+
 KEEP_LINES = 300
+PARENT_ENV = "OPENTRADER_PARENT_PID"  # set for the child: the UI's process id
+PR_SET_PDEATHSIG = 1
 
 
 @dataclass(frozen=True)
@@ -49,24 +62,31 @@ class SignalRunner:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return "The signal loop is already running."
-            env = {**os.environ, **(self.env or {}), "PYTHONUNBUFFERED": "1"}
-            try:
-                proc = subprocess.Popen(
-                    self.command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    env=env,
-                )
-            except OSError as exc:
-                self._lines.append(f"couldn't start the signal loop: {exc}")
-                return f"Couldn't start the signal loop: {exc}"
+            # The loop's own time stamps in New York time, like the rest of the UI. (Windows
+            # reads TZ differently: there they stay in local time.)
+            zone = {"TZ": str(MARKET_TZ)} if os.name == "posix" else {}
+            env = {
+                **os.environ,
+                **zone,
+                **(self.env or {}),
+                "PYTHONUNBUFFERED": "1",
+                PARENT_ENV: str(os.getpid()),
+            }
+            # Linux sends the parent-death signal when the *thread* that started the child
+            # ends, and pages run on short-lived threads. So the child is started by the
+            # thread that reads its output, which lives exactly as long as the child.
+            started: list[subprocess.Popen[str] | OSError] = []
+            ready = threading.Event()
+            threading.Thread(target=self._spawn, args=(env, started, ready), daemon=True).start()
+            ready.wait()
+            proc = started[0]
+            if isinstance(proc, OSError):
+                self._lines.append(f"couldn't start the signal loop: {proc}")
+                return f"Couldn't start the signal loop: {proc}"
             self._proc = proc
             self._started = datetime.now(UTC)
-            self._lines.append(f"--- started {self._started.astimezone():%b %d %H:%M:%S} ---")
-        threading.Thread(target=self._read, args=(proc,), daemon=True).start()
+            stamp = self._started.astimezone(MARKET_TZ)
+            self._lines.append(f"--- started {stamp:%b %d %H:%M:%S} New York time ---")
         return "Signal loop started."
 
     def stop(self, timeout: float = 5.0) -> str:
@@ -90,6 +110,34 @@ class SignalRunner:
                 proc is not None and code is None, self._started, code, tuple(self._lines)
             )
 
+    def _spawn(
+        self,
+        env: dict[str, str],
+        started: list[subprocess.Popen[str] | OSError],
+        ready: threading.Event,
+    ) -> None:
+        try:
+            proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+                # its own process group: a Ctrl-C meant for the UI isn't also the loop's,
+                # and the UI stops it itself
+                start_new_session=os.name == "posix",
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+        except OSError as exc:
+            started.append(exc)
+            ready.set()
+            return
+        started.append(proc)
+        ready.set()
+        self._read(proc)
+
     def _read(self, proc: subprocess.Popen[str]) -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -99,3 +147,40 @@ class SignalRunner:
         with self._lock:
             if code:
                 self._lines.append(f"--- exited with code {code} ---")
+
+
+def watch_parent(interval: float = 1.0) -> bool:
+    """In a loop the UI started: end this process when the UI's process ends. Does nothing
+    (and returns False) in a loop started from a terminal."""
+    try:
+        parent = int(os.environ.get(PARENT_ENV, ""))
+    except ValueError:
+        return False
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+        except (OSError, AttributeError):
+            pass  # the check below still ends it, a second later
+
+    def orphaned() -> bool:
+        return os.getppid() != parent
+
+    def watch() -> None:
+        while not orphaned():
+            time.sleep(interval)
+        _end()
+
+    if orphaned():  # the UI went before the parent-death signal was set up
+        _end()
+    threading.Thread(target=watch, daemon=True, name="watch-parent").start()
+    return True
+
+
+def _end() -> None:
+    """Stop the way Ctrl-C or `kill` would, so the loop's cleanup runs; then for sure."""
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(5)
+    os._exit(1)
