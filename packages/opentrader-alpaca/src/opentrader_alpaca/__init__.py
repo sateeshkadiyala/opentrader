@@ -200,6 +200,7 @@ class AlpacaAdapter:
             _dec(a.get("equity")) or Decimal(0),
             _dec(a.get("buying_power")) or Decimal(0),
             account_number=a.get("account_number") or None,
+            last_close_equity=_dec(a.get("last_equity")),  # as of the last close, 4pm New York
         )
 
     def positions(self) -> list[Position]:

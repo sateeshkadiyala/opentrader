@@ -13,8 +13,9 @@ tap can't both place the same ticket.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -54,6 +55,13 @@ class Inbox:
         self.journal = journal
         self.ttl = ttl
         self._clock = clock or journal.clock
+        # What `items` has read so far. The journal only grows, so each call reads just the
+        # events added since the last one: the web UI asks on every page.
+        self._read_lock = threading.Lock()
+        self._added: list[InboxItem] = []
+        self._resolved: dict[str, tuple[Status, str]] = {}
+        self._seen_added = 0
+        self._seen_resolved = 0
 
     def add(self, ticket: Ticket) -> None:
         self.journal.record(
@@ -116,32 +124,36 @@ class Inbox:
 
     def items(self, now: datetime) -> list[InboxItem]:
         """Every ticket that came through the inbox, oldest first, with its current status."""
-        resolved = {e.ticket_id: e.payload for e in self.journal.events(kind="inbox_resolved")}
-        out = []
-        for e in self.journal.events(kind="inbox_added"):
-            p = e.payload
-            expires = datetime.fromisoformat(p["expires_at"])
-            status: Status = "pending"
-            note = ""
-            if e.ticket_id in resolved:
-                status, note = resolved[e.ticket_id]["status"], resolved[e.ticket_id]["note"]
-            elif now >= expires:
-                status = "expired"
-            out.append(
-                InboxItem(
-                    e.ticket_id or "",
-                    intent_from_json(p["intent"]),
-                    p.get("origin", ""),
-                    p.get("playbook"),
-                    _dec(p.get("est_price")),
-                    _dec(p.get("est_notional")),
-                    e.ts,
-                    expires,
-                    status,
-                    note,
-                    _dec(p.get("ref_price")),
+        with self._read_lock:
+            for e in self.journal.events(kind="inbox_resolved", after=self._seen_resolved):
+                self._resolved[e.ticket_id or ""] = (e.payload["status"], e.payload["note"])
+                self._seen_resolved = e.id
+            for e in self.journal.events(kind="inbox_added", after=self._seen_added):
+                p = e.payload
+                self._added.append(
+                    InboxItem(
+                        e.ticket_id or "",
+                        intent_from_json(p["intent"]),
+                        p.get("origin", ""),
+                        p.get("playbook"),
+                        _dec(p.get("est_price")),
+                        _dec(p.get("est_notional")),
+                        e.ts,
+                        datetime.fromisoformat(p["expires_at"]),
+                        ref_price=_dec(p.get("ref_price")),
+                    )
                 )
-            )
+                self._seen_added = e.id
+            added, resolved = list(self._added), dict(self._resolved)
+        out = []
+        for item in added:
+            if item.ticket_id in resolved:
+                status, note = resolved[item.ticket_id]
+                out.append(replace(item, status=status, note=note))
+            elif now >= item.expires_at:
+                out.append(replace(item, status="expired"))
+            else:
+                out.append(item)
         return out
 
     def pending(self, now: datetime) -> list[InboxItem]:

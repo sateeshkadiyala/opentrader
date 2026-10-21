@@ -48,7 +48,9 @@ from .runner import SignalRunner
 
 COOKIE = "opentrader_ui"
 MAX_FORM = 8 * 1024
-SYMBOL = re.compile(r"^[A-Z][A-Z0-9.]{0,9}$")
+# a ticker (BRK.B, or BRK-B as Yahoo writes it), or a crypto pair such as BTC/USD
+SYMBOL = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|[A-Z0-9]{2,10}/USD)$")
+REPORT_DAYS = {"7": 7, "30": 30, "0": 0, "all": 0}
 QUIET_KINDS = {"model_turn", "tool_run", "session_start", "equity_snapshot"}
 
 
@@ -96,7 +98,11 @@ class Response:
 
 class WebApp:
     """The pages and actions, as a plain function from request to response, so tests need
-    no sockets. `snapshot` and `place` reach the broker; the CLI supplies both."""
+    no sockets. `snapshot` and `place` reach the broker; the CLI supplies both, and
+    `broker_mode` says which account that is (paper or live; None when there's no broker).
+
+    Requests run side by side: the journal guards its own connection, and a slow broker or
+    price feed holds up only the pages that wait for it."""
 
     def __init__(
         self,
@@ -117,6 +123,7 @@ class WebApp:
         runner: SignalRunner | None = None,
         backtest: Callable[[BacktestRequest], str] | None = None,
         backtests: BacktestStore | None = None,
+        broker_mode: Callable[[], str | None] | None = None,
         key: str | None = None,
         port: int = 0,
     ) -> None:
@@ -130,6 +137,7 @@ class WebApp:
         self.runner = runner
         self.backtest = backtest
         self.backtests = backtests
+        self.broker_mode = broker_mode
         self.inbox = Inbox(journal)
         self.signals = SignalQueue(journal)
         self.snapshot = snapshot
@@ -140,7 +148,6 @@ class WebApp:
         self.calendar = calendar or MarketCalendar()
         self.key = key or secrets.token_urlsafe(24)
         self.port = port
-        self._lock = threading.Lock()  # one request at a time: one journal connection
 
     # -- requests ------------------------------------------------------------------------
     def handle(
@@ -158,8 +165,7 @@ class WebApp:
         if not hmac.compare_digest(_cookie(headers.get("cookie", "")), self.key):
             return Response(401, _page("Locked", _LOCKED))
         if method == "GET":
-            with self._lock:
-                return self._get(url.path, query)
+            return self._get(url.path, query)
         if method != "POST":
             return Response(405, "method not allowed")
         origin = headers.get("origin")
@@ -169,10 +175,8 @@ class WebApp:
             return Response(413, "form too large")
         form = {k: v[-1] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
         if url.path == "/backtest/run":
-            # Fetching history can take a while: run it without holding up other pages.
             return self._run_backtest(form)
-        with self._lock:
-            resp = self._post(url.path, form)
+        resp = self._post(url.path, form)
         if headers.get("x-opentrader") == "fetch" and resp.status == 303:
             # the chat script posts in the background: no page to load, just the note
             location = dict(resp.headers).get("Location", "")
@@ -220,6 +224,7 @@ class WebApp:
                 "stopping": state.stopping,
                 "model": state.model,
                 "html": _chat_log(state),
+                "halted": self.halt_path.exists(),  # so every page learns of a halt
             }
             return Response(200, json.dumps(data), (), "application/json")
         page = self._pages().get(path)
@@ -229,6 +234,9 @@ class WebApp:
         flash = query.get("msg")
         if flash:
             html = f'<p class="flash">{escape(flash)}</p>' + html
+        halted = self.halt_path.exists()
+        if halted:
+            html = _HALTED + html
         here = self._safe_back(f"{path}?s={query.get('s', '')}") if path == "/symbol" else path
         waiting = len(self.inbox.pending(datetime.now(UTC)))
         chats: list[ChatSummary] = []
@@ -239,7 +247,8 @@ class WebApp:
             chat = _chat_pane(state, here, self.models, self.playbooks)
         live = path in ("/", "/inbox", "/activity")
         loop = self.runner.state().summary if self.runner is not None else None
-        side = _side(path, waiting, self.halt_path.exists(), chats, self.chat, here, loop)
+        mode = self.broker_mode() if self.broker_mode is not None else None
+        side = _side(path, waiting, halted, chats, self.chat, here, loop, mode)
         return Response(200, _page(title, html, side=side, chat=chat, live=live))
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
@@ -327,8 +336,7 @@ class WebApp:
                 raise BacktestError("That playbook isn't installed.")
             signals = None
             if strategy == "signals":
-                with self._lock:
-                    signals = journal_signals(self.journal, form.get("source", "")[:100] or None)
+                signals = journal_signals(self.journal, form.get("source", "")[:100] or None)
             elif not symbols:
                 raise BacktestError("Name at least one symbol, such as AAPL.")
             run_id = self.backtest(
@@ -352,7 +360,9 @@ class WebApp:
     def _new_signal(self, form: dict[str, str]) -> Response:
         symbol = form.get("symbol", "").strip().upper()
         if not SYMBOL.match(symbol):
-            return _back("/signals", "A symbol is letters, digits and dots, such as AAPL.")
+            return _back(
+                "/signals", "A symbol is letters, digits, dots and dashes, such as AAPL or BRK-B."
+            )
         try:
             side = Side(form.get("side", "buy"))
             entry, stop = (_price(form.get(k)) for k in ("entry", "stop"))
@@ -361,6 +371,9 @@ class WebApp:
             )
         except ValueError as exc:
             return _back("/signals", str(exc))
+        wrong = _wrong_side(side, entry, stop, targets)
+        if wrong:
+            return _back("/signals", wrong)
         signal = manual_signal(
             f"w-{uuid.uuid4().hex[:10]}",
             symbol,
@@ -426,25 +439,8 @@ class WebApp:
         snaps = self.journal.events(
             kind="equity_snapshot", account_ref=a.account_ref, newest_first=True, limit=120
         )
-        today = now.astimezone(MARKET_TZ).date()
-        opening = next(
-            (
-                Decimal(str(e.payload["equity"]))
-                for e in snaps
-                if e.ts.astimezone(MARKET_TZ).date() == today
-            ),
-            None,
-        )
         curve = [Decimal(str(e.payload["equity"])) for e in reversed(snaps)] + [a.equity]
-        day = (
-            _tile(
-                "Today",
-                _signed(a.equity - opening, colored=True),
-                f"{(a.equity - opening) / opening:+.2%} since the open" if opening else "",
-            )
-            if opening
-            else _tile("Today", "-", "no opening snapshot yet")
-        )
+        day = _today_tile(a, snaps, now)
         risk, bare = _open_risk(snap)
         risk_note = (
             f'<span class="bad">{bare} without a stop</span>'
@@ -600,7 +596,8 @@ class WebApp:
                 '<button class="primary">Start the loop</button></form></div>'
             )
         lines = "\n".join(state.lines[-200:]) or "Nothing yet."
-        return "Activity", head + f'<pre class="console">{escape(lines)}</pre>'
+        zone = '<p class="muted">Times below are New York time.</p>'
+        return "Activity", head + zone + f'<pre class="console">{escape(lines)}</pre>'
 
     def _inbox(self, query: dict[str, str]) -> tuple[str, str]:
         now = datetime.now(UTC)
@@ -702,17 +699,14 @@ class WebApp:
         return "Journal", head + _table(["When", "What", "Ticket", "Detail"], rows)
 
     def _report(self, query: dict[str, str]) -> tuple[str, str]:
-        try:
-            days = float(query.get("days", "30"))
-        except ValueError:
-            days = 30.0
+        days = REPORT_DAYS.get(query.get("days", "30").strip().lower(), 30)
         since = datetime.now(UTC) - timedelta(days=days) if days > 0 else None
         results = trade_results(self.journal, since=since)
         s = results.summary
         rate = f"{s.win_rate:.0f}%" if s.win_rate is not None else "-"
         pf = f"{s.profit_factor:.2f}" if s.profit_factor is not None else "-"
         avg_r = f"{s.average_r:+.2f}R" if s.average_r is not None else "-"
-        window = f"the last {days:g} days" if since else "all time"
+        window = f"the last {days} days" if since else "all time"
         parts = [
             f'<p>Results for {window}. <a href="/report?days=7">7 days</a> · '
             '<a href="/report?days=30">30 days</a> · <a href="/report?days=0">all time</a></p>',
@@ -853,7 +847,13 @@ class WebServer:
             timeout = 30
 
             def _serve(self, method: str) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
+                raw = (self.headers.get("Content-Length") or "0").strip()
+                if not re.fullmatch(r"[0-9]{1,12}", raw):
+                    # a body we can't measure: answer, then hang up (it may still be coming)
+                    self.close_connection = True
+                    self._send(Response(400, _page("Bad request", "<p>Bad Content-Length.</p>")))
+                    return
+                length = int(raw)
                 body = self.rfile.read(min(length, MAX_FORM + 1)) if length else b""
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 try:
@@ -863,6 +863,9 @@ class WebServer:
                         500,
                         _page("Error", f"<p>{escape(type(exc).__name__)}: {escape(str(exc))}</p>"),
                     )
+                self._send(resp)
+
+            def _send(self, resp: Response) -> None:
                 data = resp.body.encode()
                 self.send_response(resp.status)
                 self.send_header("Content-Type", resp.content_type)
@@ -941,6 +944,8 @@ body { margin: 0; background: var(--bg); color: var(--fg);
 .brand strong { font-size: 16px; letter-spacing: -.01em; }
 .pill { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
   color: var(--good); background: var(--good-soft); border-radius: 999px; padding: 1px 8px; }
+.pill.live { color: var(--bad); background: var(--bad-soft); }
+.pill.none { color: var(--muted); background: var(--hover); }
 .side nav { display: flex; flex-direction: column; gap: 1px; }
 .side nav a, .chats button { display: flex; justify-content: space-between; align-items: center;
   width: 100%; padding: 6px 10px; border-radius: 8px; color: var(--fg); text-decoration: none;
@@ -958,6 +963,7 @@ body { margin: 0; background: var(--bg); color: var(--fg);
 .chats { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
 .chats form { margin: 0; }
 .chats button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chats .none { padding: 0 10px; }
 .status { margin-top: auto; padding: 8px 10px 0; font-size: 12.5px; color: var(--muted);
   border-top: 1px solid var(--line); line-height: 1.8; }
 .status .loop { color: var(--muted); text-decoration: none; }
@@ -1029,6 +1035,9 @@ td .sym:hover { color: var(--accent); }
 .card .order { font-weight: 600; } .muted { color: var(--muted); font-size: 13px; }
 .confirm { border-color: var(--bad); }
 .flash { background: var(--accent-soft); border-radius: 10px; padding: 9px 14px; margin: 0 0 16px; }
+.halted { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad);
+  border-radius: 10px; padding: 9px 14px; margin: 0 0 16px; }
+.halted a { color: inherit; font-weight: 600; }
 .good { color: var(--good); } .bad { color: var(--bad); }
 button { font: inherit; font-size: 13.5px; padding: 6px 14px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
@@ -1085,6 +1094,7 @@ code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; background: var(--
 .tools div { font: 11.5px/1.45 ui-monospace, Menlo, Consolas, monospace; margin: 4px 0 0 14px;
   overflow-wrap: anywhere; }
 .note { color: var(--muted); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.note.bad { color: var(--bad); }
 .typing { display: flex; gap: 4px; padding: 4px 2px; }
 .typing span { width: 6px; height: 6px; border-radius: 50%; background: var(--faint);
   animation: blink 1.2s infinite ease-in-out; }
@@ -1115,6 +1125,7 @@ label.live input { margin-right: 6px; }
 .compose textarea { flex: 1; resize: none; min-height: 40px; max-height: 200px; border: 0;
   background: none; padding: 6px 0; outline: none; }
 .compose .hint { color: var(--faint); font-size: 11.5px; margin: 5px 4px 0; }
+.compose .said { color: var(--bad); font-size: 12.5px; margin: 0 4px 6px; }
 @media (max-width: 1250px) { .app { grid-template-columns: 200px minmax(0, 1fr) 360px; } }
 @media (max-width: 900px) {
   .app { display: block; height: auto; }
@@ -1125,6 +1136,22 @@ label.live input { margin-right: 6px; }
   .section, .chats, .status { display: none; }
   .center { overflow: visible; padding: 18px 16px; }
   .chat { border-left: none; border-top: 1px solid var(--line); height: 88vh; } }
+/* a phone: each table row becomes a card, every column on its own line beside its name, so
+   nothing (Close, Cancel, P&L) sits off-screen to the right */
+@media (max-width: 640px) {
+  .table.stack { overflow: visible; background: none; border: 0; box-shadow: none; }
+  .table.stack table, .table.stack tbody, .table.stack tr { display: block; width: 100%; }
+  .table.stack thead { display: none; }
+  .table.stack tr { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    box-shadow: var(--shadow); margin: 0 0 10px; padding: 6px 0; }
+  .table.stack td, .table.stack td.num, .table.stack td.act { display: flex; width: auto;
+    justify-content: space-between; align-items: baseline; gap: 14px; text-align: right;
+    border: 0; padding: 4px 14px; white-space: normal; overflow-wrap: anywhere; }
+  .table.stack td::before { content: attr(data-label); flex: none; color: var(--muted);
+    font-size: 12.5px; text-align: left; }
+  .table.stack td[data-label=""] { justify-content: flex-end; }
+  .table.stack td[data-label=""]::before { content: none; }
+  .table.stack td:empty { display: none; } }
 """
 
 _NAV = [
@@ -1139,7 +1166,10 @@ _NAV = [
 ]
 
 # Our one script: send chat messages and answers in the background, poll the chat while the
-# agent works, and refresh the open page now and then. Every page works without it.
+# agent works, and refresh the open page now and then. Every page works without it. A
+# message the UI refuses (the chat is busy, or used its budget) goes back in the box, with
+# the reason under it. The chat poll also carries the kill switch, so a halt set from the
+# CLI or Telegram shows on any open page.
 _SCRIPT = r"""(() => {
   const log = document.getElementById("log");
   const form = document.getElementById("compose");
@@ -1150,6 +1180,8 @@ _SCRIPT = r"""(() => {
   let timer = null;
   const open = new Set();
 
+  const said = document.getElementById("said");
+  const say = (text) => { if (said) { said.textContent = text || ""; said.hidden = !text; } };
   const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
   const toBottom = () => { log.scrollTop = log.scrollHeight; };
 
@@ -1170,11 +1202,25 @@ _SCRIPT = r"""(() => {
       const doc = new DOMParser().parseFromString(await r.text(), "text/html");
       const fresh = doc.querySelector(".center");
       if (fresh) center.innerHTML = fresh.innerHTML;
-      for (const part of [".side nav", ".chats"]) {
+      for (const part of [".side nav", ".chats", ".side .status", ".brand"]) {
         const fresh = doc.querySelector(part), here = document.querySelector(part);
         if (fresh && here) here.innerHTML = fresh.innerHTML;
       }
     } catch (e) {}
+  }
+
+  function halted(on) {
+    const inner = center && center.querySelector(".inner");
+    const banner = inner && inner.querySelector(".halted");
+    if (on && inner && !banner) {
+      const div = document.createElement("div");
+      div.className = "halted";
+      div.setAttribute("role", "alert");
+      div.innerHTML = '<strong>Trading is halted.</strong> Every new order is blocked until ' +
+        'you resume trading on the <a href="/">Desk</a>.';
+      const title = inner.querySelector("h1");
+      inner.insertBefore(div, title ? title.nextSibling : inner.firstChild);
+    } else if (!on && banner) banner.remove();
   }
 
   async function poll() {
@@ -1183,6 +1229,7 @@ _SCRIPT = r"""(() => {
       const r = await fetch("/chat/log", {headers});
       if (r.ok) {
         const s = await r.json();
+        halted(!!s.halted);
         if (String(s.v) !== version) {
           log.querySelectorAll("details[data-k]").forEach((d) => {
             if (d.open) open.add(d.dataset.k); else open.delete(d.dataset.k);
@@ -1206,16 +1253,30 @@ _SCRIPT = r"""(() => {
     timer = setTimeout(poll, busy ? 800 : 5000);
   }
 
+  // Resolves to what the UI said back: "" when it took the message, else why not.
   async function post(action, data) {
+    let msg = "";
     try {
-      await fetch(action, {method: "POST", headers, body: new URLSearchParams(data)});
-    } catch (e) {}
+      const r = await fetch(action, {method: "POST", headers, body: new URLSearchParams(data)});
+      const json = (r.headers.get("Content-Type") || "").startsWith("application/json");
+      if (json) msg = (await r.json()).msg || "";
+      else if (!r.ok) msg = `The UI refused that (${r.status}). Reload the page.`;
+    } catch (e) {
+      msg = "Couldn't reach the UI. Is opentrader ui still running?";
+    }
     poll();
+    return msg;
   }
 
+  function refused(text, msg) {
+    if (!box.value) { box.value = text; grow(); }  // unless they already typed again
+    say(msg);
+  }
+
+  const box = form ? form.querySelector("textarea") : null;
+  const grow = () => { box.style.height = "auto"; box.style.height = box.scrollHeight + "px"; };
+
   if (log && form) {
-    const box = form.querySelector("textarea");
-    const grow = () => { box.style.height = "auto"; box.style.height = box.scrollHeight + "px"; };
     toBottom();
     form.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -1223,9 +1284,13 @@ _SCRIPT = r"""(() => {
       if (!text || busy) return;
       box.value = "";
       grow();
+      say("");
       busy = true;
       buttons(false);
-      post("/chat/send", {text}).then(toBottom);
+      post("/chat/send", {text}).then((msg) => {
+        if (msg) refused(text, msg);
+        toBottom();
+      });
     });
     form.querySelector(".stop").addEventListener("click", (e) => {
       e.preventDefault();
@@ -1246,7 +1311,13 @@ _SCRIPT = r"""(() => {
       const data = new FormData(f);
       if (e.submitter && e.submitter.name) data.set(e.submitter.name, e.submitter.value);
       f.querySelectorAll("button").forEach((b) => { b.disabled = true; });
-      post("/chat/answer", data).then(refreshCenter);
+      post("/chat/answer", data).then((msg) => {
+        if (msg && msg !== "Approved." && msg !== "Declined.") {
+          say(msg);  // such as: tick Real money first
+          f.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+        } else say("");
+        refreshCenter();
+      });
     });
     document.addEventListener("submit", (e) => {
       const f = e.target;
@@ -1255,7 +1326,10 @@ _SCRIPT = r"""(() => {
       if (busy) return;
       busy = true;
       buttons(false);
-      post("/chat/send", new FormData(f)).then(toBottom);
+      post("/chat/send", new FormData(f)).then((msg) => {
+        say(msg);
+        toBottom();
+      });
     });
     buttons(log.dataset.stopping === "1");
     poll();
@@ -1278,6 +1352,13 @@ def _page(title: str, body: str, *, side: str = "", chat: str = "", live: bool =
     )
 
 
+_NO_CHATS = '<li class="muted none">None yet</li>'
+_HALTED = (
+    '<div class="halted" role="alert"><strong>Trading is halted.</strong> Every new order is '
+    'blocked until you resume trading on the <a href="/">Desk</a>.</div>'
+)
+
+
 def _side(
     here: str,
     waiting: int,
@@ -1286,6 +1367,7 @@ def _side(
     chat: WebChat | None = None,
     back: str = "/",
     loop: str | None = None,
+    mode: str | None = None,
 ) -> str:
     links = []
     for href, name in _NAV:
@@ -1323,12 +1405,15 @@ def _side(
         convo = (
             '<div class="section"><span>Chats</span><form method="post" action="/chat/new">'
             f'{back_field}<button class="small">New</button></form></div>'
-            f'<ul class="chats">{items or "<li class=muted style=padding:0_10px>None yet</li>"}'
-            "</ul>"
+            f'<ul class="chats">{items or _NO_CHATS}</ul>'
         )
+    pill = (
+        f'<span class="pill {"live" if mode == "live" else ""}">{escape(mode)}</span>'
+        if mode
+        else '<span class="pill none" title="The broker could not be opened">no broker</span>'
+    )
     return (
-        '<aside class="side"><div class="brand"><strong>opentrader</strong>'
-        '<span class="pill">paper</span></div>'
+        f'<aside class="side"><div class="brand"><strong>opentrader</strong>{pill}</div>'
         f'{search}<nav>{"".join(links)}</nav>{convo}<div class="status">{status}</div></aside>'
     )
 
@@ -1350,7 +1435,8 @@ def _chat_pane(
       <datalist id="models">{options}</datalist>
       <label>Playbook <select name="playbook">{books}</select></label>
       <button class="primary">Use for this chat</button>
-      <span class="muted">The chat keeps its history when you switch.</span>
+      <span class="muted">The chat keeps its history when you switch. New chat starts on the
+        default again.</span>
     </form></details>"""
     return f"""
 <section class="chat" aria-label="Chat with the agent">
@@ -1360,6 +1446,7 @@ def _chat_pane(
   <div class="log" id="log" data-v="{state.version}" data-busy="{int(state.busy)}"
     data-stopping="{int(state.stopping)}">{_chat_log(state)}</div>
   <form method="post" action="/chat/send" class="compose" id="compose">{back_field}
+    <div class="said" id="said" role="status" hidden></div>
     <div class="box"><textarea name="text" rows="1" maxlength="4000" required
       placeholder="Ask about a stock, your positions, or a trade"></textarea>
     <button class="primary send"{" hidden" if state.busy else ""}>Send</button>
@@ -1476,12 +1563,19 @@ def _table(head: list[str], rows: list[list[str]], num: Sequence[int] = ()) -> s
         return ' class="num"' if i in num else ""
 
     th = "".join(f"<th{cls(i)}>{escape(h)}</th>" for i, h in enumerate(head))
+    # each cell carries its column's name: on a phone the rows stack, label beside value
+    labels = [f' data-label="{escape(h)}"' for h in head]
     trs = "".join(
-        "<tr>" + "".join(f"<td{cls(i)}>{c}</td>" for i, c in enumerate(row)) + "</tr>"
+        "<tr>"
+        + "".join(
+            f"<td{cls(i)}{labels[i] if i < len(labels) else ''}>{c}</td>" for i, c in enumerate(row)
+        )
+        + "</tr>"
         for row in rows
     )
     return (
-        f'<div class="table"><table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table></div>'
+        f'<div class="table stack"><table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody>'
+        "</table></div>"
     )
 
 
@@ -1609,6 +1703,27 @@ def _backtest_result(d: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _today_tile(a: Account, snaps: Sequence[JournalEvent], now: datetime) -> str:
+    """Today's change, measured from the last close when the broker says what the account was
+    worth then. Otherwise from the first equity on record today (the risk gate records one
+    at the day's first order), and the tile says when that was: it isn't the open."""
+    if a.last_close_equity:
+        base, since = a.last_close_equity, "since the last close"
+    else:
+        today = now.astimezone(MARKET_TZ).date()
+        first = None
+        for e in snaps:  # newest first: the last one of today is the day's first
+            if e.ts.astimezone(MARKET_TZ).date() != today:
+                break
+            first = e
+        if first is None or not Decimal(str(first.payload["equity"])):
+            return _tile("Today", "-", "no equity recorded yet today")
+        base = Decimal(str(first.payload["equity"]))
+        since = f"since {first.ts.astimezone(MARKET_TZ):%H:%M} New York time"
+    move = a.equity - base
+    return _tile("Today", _signed(move, colored=True), f"{move / base:+.2%} {since}")
+
+
 def _empty(text: str) -> str:
     return f'<div class="empty">{escape(text)}</div>'
 
@@ -1696,7 +1811,7 @@ def _positions(snap: Snapshot) -> str:
         )
     head = ["Symbol", "Shares", "Average", "Last", "Value", "P&L", "P&L %", "Stop", ""]
     return _table(head, rows, num=(1, 2, 3, 4, 5, 6, 7)).replace(
-        "<td>" + '<a href="/symbol?s=', '<td class="act"><a href="/symbol?s='
+        '<td data-label=""><a href="/symbol?s=', '<td class="act" data-label=""><a href="/symbol?s='
     )
 
 
@@ -1790,6 +1905,27 @@ def _signed(value: Decimal, colored: bool = False) -> str:
     if colored:
         return f'<span class="{"good" if value >= 0 else "bad"}">{text}</span>'
     return text
+
+
+def _wrong_side(
+    side: Side, entry: Decimal | None, stop: Decimal | None, targets: Sequence[Decimal]
+) -> str | None:
+    """Why a plan makes no sense, or None: a buy's stop goes below the entry and its targets
+    above; a sell the other way round. Without an entry, the stop and targets still can't
+    cross."""
+    buy = side == Side.BUY
+    word, low, high = ("buy", "below", "above") if buy else ("sell", "above", "below")
+    if entry is not None:
+        if stop is not None and (stop >= entry if buy else stop <= entry):
+            return f"For a {word}, the stop goes {low} the entry ({entry}), not at {stop}."
+        bad = [t for t in targets if (t <= entry if buy else t >= entry)]
+        if bad:
+            return f"For a {word}, targets go {high} the entry ({entry}), not at {bad[0]}."
+    elif stop is not None:
+        bad = [t for t in targets if (t <= stop if buy else t >= stop)]
+        if bad:
+            return f"For a {word}, targets go {high} the stop ({stop}), not at {bad[0]}."
+    return None
 
 
 def _price(text: str | None) -> Decimal | None:

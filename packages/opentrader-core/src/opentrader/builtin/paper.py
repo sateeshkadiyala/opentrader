@@ -21,7 +21,9 @@ Rules, kept deliberately simple for phase 0:
   brackets and no short selling.
 - No fees or slippage.
 State lives in memory, or in a JSON file when `state_path` is given. The file keeps cash,
-positions, orders and fills, so resting orders survive a restart.
+positions, orders and fills, so resting orders survive a restart. Another process (or another
+broker on the same file) may trade it too: when the file changed since this one last read or
+wrote it, it is read again before the next call.
 """
 
 from __future__ import annotations
@@ -79,16 +81,18 @@ class PaperBroker:
         self._positions: dict[str, tuple[Decimal, Decimal]] = {}  # symbol -> (qty, avg price)
         self._orders: dict[str, Order] = {}
         self.fills: list[Fill] = []
-        if state_path and state_path.exists():
-            self._load(state_path)
+        self._stamp: tuple[int, int, int] | None = None  # the file as last read or written
+        self._refresh()
 
     # -- BrokerPort ------------------------------------------------------------------
     def account(self) -> Account:
+        self._refresh()
         self._work_resting_orders()
         equity = self.cash + sum((self._value(sym) for sym in self._positions), Decimal(0))
         return Account(self._ref, "USD", self.cash, equity, self.cash - self._reserved_cash())
 
     def positions(self) -> list[Position]:
+        self._refresh()
         self._work_resting_orders()
         return [
             Position(self._ref, resolve_instrument(sym), qty, avg, self._value(sym))
@@ -96,12 +100,14 @@ class PaperBroker:
         ]
 
     def orders(self, status: OrderStatus | None = None) -> list[Order]:
+        self._refresh()
         self._work_resting_orders()
         return [o for o in self._orders.values() if status is None or o.status is status]
 
     def submit(self, order: ApprovedOrder) -> Order:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("PaperBroker.submit needs an ApprovedOrder from the governance layer")
+        self._refresh()
         intent = order.intent
         new = Order(
             f"paper-{uuid.uuid4().hex[:12]}", intent, OrderStatus.OPEN, submitted_at=self._clock()
@@ -119,6 +125,7 @@ class PaperBroker:
         return new
 
     def cancel(self, order_id: str) -> Order:
+        self._refresh()
         if order_id not in self._orders:
             raise KeyError(f"no paper order {order_id!r}")
         order = self._orders[order_id]
@@ -451,6 +458,15 @@ class PaperBroker:
         tmp = self._path.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, indent=2, default=str))
         tmp.replace(self._path)
+        self._stamp = _stamp(self._path)
+
+    def _refresh(self) -> None:
+        if not self._path:
+            return
+        stamp = _stamp(self._path)
+        if stamp is not None and stamp != self._stamp:
+            self._load(self._path)
+            self._stamp = stamp
 
     def _load(self, path: Path) -> None:
         state = json.loads(path.read_text())
@@ -459,6 +475,14 @@ class PaperBroker:
         orders = [order_from_json(o) for o in state.get("orders", [])]
         self._orders = {o.order_id: o for o in orders}
         self.fills = [fill_from_json(f) for f in state.get("fills", [])]
+
+
+def _stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
 
 
 def _group(order: Order) -> str:

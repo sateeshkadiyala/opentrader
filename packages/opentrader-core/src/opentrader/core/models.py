@@ -117,6 +117,7 @@ class Account:
     equity: Decimal
     buying_power: Decimal
     account_number: str | None = None  # the broker's own number, where it gives one
+    last_close_equity: Decimal | None = None  # equity at the last close, where it gives one
 
 
 @dataclass(frozen=True)

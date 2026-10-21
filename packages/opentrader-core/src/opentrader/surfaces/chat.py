@@ -179,6 +179,7 @@ class WebChat:
         self.store = store
         self.model = model  # what the user picked; None means the CLI's default
         self.playbook = playbook
+        self._defaults = (model, playbook)  # what a new chat starts with
         self._wait = wait
         self._lock = threading.Lock()
         self._entries: list[Entry] = []
@@ -262,12 +263,16 @@ class WebChat:
         return "Stopping after the current step."
 
     def reset(self) -> str:
+        """Start a new chat, on the model and playbook the UI started with: a choice in the
+        settings is for the chat it was made in."""
         with self._lock:
             if self._busy:
                 return "Wait for the agent to finish, or press Stop, then start over."
             self._entries.clear()
             self._history = []
             self._desk = None  # a fresh session, and fresh connectors, on the next message
+            self._running_model = None
+            self.model, self.playbook = self._defaults
             self._ended = False
             self._chat_id = secrets.token_hex(6)
             self._created = datetime.now(UTC)

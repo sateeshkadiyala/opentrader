@@ -12,6 +12,7 @@ import math
 import os
 import sys
 import textwrap
+import threading
 import time as clock
 import uuid
 from collections.abc import Callable
@@ -63,7 +64,7 @@ from .connectors.mcp import (
 )
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, Side, Timeframe
-from .core.options import OptionsDataPort, describe_contract
+from .core.options import OptionsDataPort, describe_contract, resolve_instrument
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
     GATE_APPROVED,
@@ -2064,6 +2065,9 @@ def run_lock(journal_path: str) -> Any:
 
 
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
+    from .surfaces.runner import watch_parent
+
+    watch_parent()  # started by `opentrader ui`: stop when it does, even if it was killed
     if args.webhook is not None and args.once:
         print(
             "error: --webhook listens while `opentrader run` keeps going; drop --once",
@@ -2503,14 +2507,55 @@ def show_parse(text: str) -> int:
     return 0
 
 
-def ui_snapshot(args: argparse.Namespace) -> Any:
+class UiConnectors:
+    """The web UI's market data and broker, opened once and kept: pages ask on every load.
+    A broker that failed to open is tried again at most every RETRY seconds. `use` holds
+    them for one page at a time, since an adapter needn't take calls from two threads."""
+
+    RETRY = 30.0
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.use = threading.Lock()
+        self._open_lock = threading.Lock()
+        self._pair: tuple[MarketDataPort | None, BrokerPort | None] | None = None
+        self._tried = 0.0
+
+    def get(self) -> tuple[MarketDataPort | None, BrokerPort | None]:
+        with self._open_lock:
+            stale = self._pair is None or (
+                self._pair[1] is None and clock.monotonic() - self._tried > self.RETRY
+            )
+            if stale:
+                a = self.args
+                self._pair = open_connectors(a.data, a.data_dir, _path(a.paper_state), a.broker)
+                self._tried = clock.monotonic()
+            assert self._pair is not None
+            return self._pair
+
+    def mode(self) -> str | None:
+        """paper or live, from the opened broker; None when it couldn't be opened. Only the
+        first call opens anything: the sidebar asks on every page, the desk retries."""
+        pair = self._pair or self.get()
+        return getattr(pair[1], "mode", None) if pair[1] is not None else None
+
+
+def ui_snapshot(args: argparse.Namespace, connectors: UiConnectors | None = None) -> Any:
     """The account, positions, quotes and open orders, read fresh for each page: `opentrader
     run` may be trading in another process."""
     from .surfaces.web import Snapshot
 
-    data, broker = open_connectors(args.data, args.data_dir, _path(args.paper_state), args.broker)
+    connectors = connectors or UiConnectors(args)
+    data, broker = connectors.get()
     if broker is None:
         return Snapshot(error=f"{args.broker} could not be opened; see the terminal")
+    with connectors.use:
+        return _read_snapshot(data, broker)
+
+
+def _read_snapshot(data: MarketDataPort | None, broker: BrokerPort) -> Any:
+    from .surfaces.web import Snapshot
+
     try:
         account, positions = broker.account(), broker.positions()
         orders = [
@@ -2537,6 +2582,9 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     journal = Journal(journal_path, check_same_thread=False)
     inbox = Inbox(journal)
     risk = _path(args.risk)
+    # Opened once, not per page. Charts get their own, so a slow price history doesn't hold
+    # up the desk.
+    desk_connectors, charts = UiConnectors(args), UiConnectors(args)
 
     def limits() -> dict[str, str]:
         return RiskLimits.load(Path(risk) if risk else None).describe()
@@ -2632,10 +2680,14 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         return f"Not closed: {result.message}.{bare}"
 
     def symbol_data(symbol: str) -> SymbolData:
-        data, _ = open_connectors(args.data, args.data_dir, _path(args.paper_state), args.broker)
+        data, _ = charts.get()
         if data is None:
             return SymbolData(error="no market data connector")
-        instrument = Instrument(symbol)
+        with charts.use:
+            return read_symbol(data, symbol)
+
+    def read_symbol(data: MarketDataPort, symbol: str) -> SymbolData:
+        instrument = resolve_instrument(symbol)
         quote = None
         bars: list[Any] = []
         errors = []
@@ -2696,7 +2748,8 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
 
     return WebApp(
         journal,
-        snapshot=lambda: ui_snapshot(args),
+        snapshot=lambda: ui_snapshot(args, desk_connectors),
+        broker_mode=desk_connectors.mode,
         place=tap_placer(args, journal, inbox),
         halt_path=halt_path(),
         limits=limits,
