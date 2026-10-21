@@ -166,6 +166,7 @@ def test_views_show_status_tools_and_secret_names_only(desk):
         tools["show_key"].tier is Tier.TRADE
         and "asks before every call" in tools["show_key"].source
     )
+    assert tools["bad.name"].tier is None and "skipped" in tools["bad.name"].hidden
     assert by["other"].status == "down" and by["other"].where == "https://x.test/mcp"
     assert "hunter2" not in repr(views)
 

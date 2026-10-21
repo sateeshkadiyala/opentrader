@@ -2546,7 +2546,8 @@ def test_results_window_and_the_month_grid(tmp_path):
     assert "No equity snapshots in this window" in body and "Realized P&amp;L" in body
     from datetime import date
 
-    assert "-$5.00" in pnl_calendar(2026, 2, {date(2026, 2, 3): D(-5)})
+    cal = pnl_calendar(2026, 2, {date(2026, 2, 3): D("-5.25")})
+    assert ">-$5</span>" in cal and 'title="-$5.25"' in cal
 
 
 # -- the symbol page: ranges, intraday bars, live price -------------------------------------

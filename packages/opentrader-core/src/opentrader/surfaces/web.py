@@ -12,8 +12,9 @@ terminal), and the chat is `opentrader chat`, with its order prompts as buttons.
 the user enters on a symbol's page (the order ticket, Add or Change stop and target, an
 option's Close) are reviewed and then placed through the order gate (see `trading.py`).
 
-It listens on 127.0.0.1 only, and every request needs the session key from the link that
-`opentrader ui` prints, kept in a strict same-site cookie. Requests whose Host header isn't
+It listens on 127.0.0.1 only, and every request needs the key from the link that
+`opentrader ui` prints (kept in ~/.opentrader/ui.key, so it survives a restart; see
+`login_key`), held in a strict same-site cookie. Requests whose Host header isn't
 this machine are refused, so a web page can't reach the UI by rebinding a domain name to
 127.0.0.1. The pages are plain HTML from the standard library, and work without scripts; one
 small script of our own (no others may load) keeps the chat live, counts waiting tickets in
@@ -2468,8 +2469,7 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
   stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
 .chart .dot { fill: currentColor; }
 .chartbox { padding: 10px 12px 4px; }
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px;
-  margin: 12px 0; }
+.charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 12px 0; }
 .charts .chartbox, .cals .card { margin: 0; min-width: 0; }
 .charthead { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   font-weight: 600; font-size: 13.5px; }

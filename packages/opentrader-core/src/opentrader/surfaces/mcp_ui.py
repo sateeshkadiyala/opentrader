@@ -40,6 +40,7 @@ from ..connectors.mcp import (
     McpServerConfig,
     find_secret,
     load_mcp_config,
+    tool_name,
 )
 from ..tools.registry import Tier
 
@@ -173,6 +174,10 @@ class McpPanel:
         robinhood = _is_robinhood(config)
         for info in state.tools if state is not None else []:
             name, hint = info["name"], bool(info["read_only_hint"])
+            if tool_name(config.name, name) is None:
+                why = "skipped: the name has characters agent tools can't use"
+                tools.append(ToolView(name, None, "", hint, why, False))
+                continue
             if not config.shows(name, hint):
                 why = (
                     "hidden: read_only is on and the server doesn't say it only reads"
@@ -341,7 +346,7 @@ class McpPanel:
                 "its tools, and whether they only read, come from the server"
             )
         hint = bool(info["read_only_hint"])
-        if not config.shows(tool, hint):
+        if not config.shows(tool, hint) or tool_name(server, tool) is None:
             raise ValueError(f"{tool} is hidden on {server}; its tier can't be set here")
         old = config.tier_for(tool, hint)
         change = TierChange(server, tool, old, new)

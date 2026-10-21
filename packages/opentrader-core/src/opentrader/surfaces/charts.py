@@ -63,12 +63,14 @@ def price_chart(
     each amount ("$")."""
     if len(closes) < 2:
         return f'<p class="muted">{escape(empty)}</p>'
-    left, right, top, bottom = 8, width - 64, 10, height - 26
     vals = [float(c) for c in closes]
     marks = [float(v) for _, v in levels]
     lo, hi = min(vals + marks), max(vals + marks)
     pad = (hi - lo) * 0.06 or 1.0
     lo, hi = lo - pad, hi + pad
+    # room on the right for the longest axis label (about 6.6px a character at 11px)
+    longest = max(len(_amount(v, unit)) for v in (lo, hi))
+    left, right, top, bottom = 8, width - max(64, int(longest * 6.6) + 10), 10, height - 26
     ys = _scale(vals, lo, hi, top, bottom)
     step = (right - left) / (len(vals) - 1)
     xs = [left + i * step for i in range(len(vals))]
@@ -171,7 +173,8 @@ def pnl_calendar(
                 body = ""
             else:
                 cls.append("good" if pnl > 0 else "bad" if pnl < 0 else "flat")
-                body = f'<span class="pnl">{_amount(float(pnl), "$")}</span>'
+                whole = f"-${-pnl:,.0f}" if pnl < 0 else f"${pnl:,.0f}"  # cents in the title
+                body = f'<span class="pnl" title="{_amount(float(pnl), "$")}">{whole}</span>'
             cells.append(f'<td class="{" ".join(cls)}"><span class="n">{n}</span>{body}</td>')
         rows.append("<tr>" + "".join(cells) + "</tr>")
     name = date(year, month, 1).strftime("%B %Y")
