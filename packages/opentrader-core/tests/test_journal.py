@@ -89,3 +89,48 @@ def test_events_after_an_id_and_from_threads():
     for t in threads:
         t.join()
     assert errors == [] and journal.count("b") == 800
+
+
+def test_pages_by_id_and_leaves_out_kinds():
+    j = Journal(clock=Clock())
+    ids = [j.record("model_turn" if i % 3 == 0 else "note", {"i": i}) for i in range(10)]
+    page = j.events(before=ids[7], newest_first=True, limit=3, exclude_kinds={"model_turn"})
+    assert [e.payload["i"] for e in page] == [5, 4, 2]
+    assert [e.payload["i"] for e in j.events(after=ids[5], before=ids[9])] == [6, 7, 8]
+    assert j.kinds() == ["model_turn", "note"] and j.last_id() == ids[-1]
+
+
+def test_symbol_filter_follows_tickets_and_orders():
+    clock = Clock()
+    j = Journal(clock=clock)
+    intent = OrderIntent("paper:main", Instrument("MSFT"), Side.BUY, Decimal("5"))
+    j.record("proposal", {"intent": intent}, ticket_id="t-1")
+    j.record("approval", {"by": "me"}, ticket_id="t-1")  # names no symbol itself
+    j.record("signal", {"signal": {"symbol": "aapl"}})
+    j.record("order", {"order": {"intent": {"instrument": {"symbol": "NVDA"}}}}, order_id="o-1")
+    clock.now = T0 + timedelta(days=2)
+    j.record("fill", {"quantity": "1", "price": "200"}, order_id="o-1")
+    j.record("rule_added", {"rule": {"symbols": ["MSFT", "TSLA"]}})
+    assert [e.kind for e in j.events(symbol="MSFT")] == ["proposal", "approval", "rule_added"]
+    assert [e.kind for e in j.events(symbol="AAPL")] == ["signal"]
+    assert [e.kind for e in j.events(symbol="NVDA", newest_first=True)] == ["fill", "order"]
+    # later events are noted on the next query, the ticket's symbol still known
+    j.record("inbox_resolved", {"status": "approved"}, ticket_id="t-1")
+    assert j.events(symbol="MSFT", newest_first=True, limit=1)[0].kind == "inbox_resolved"
+    assert j.events(symbol="ZZZ") == []
+    first = j.first_id_since(T0 + timedelta(days=1))
+    assert first is not None and j.events(after=first - 1)[0].kind == "fill"
+    assert j.first_id_since(T0 + timedelta(days=9)) is None
+
+
+def test_the_symbol_index_is_kept_outside_the_append_only_record(tmp_path):
+    path = tmp_path / "j.db"
+    j = Journal(path)
+    j.record("signal", {"signal": {"symbol": "AAPL"}})
+    assert len(j.events(symbol="AAPL")) == 1
+    j.close()
+    again = Journal(path)  # a second process: the mark is kept, nothing is noted twice
+    again.record("signal", {"signal": {"symbol": "AAPL"}})
+    assert len(again.events(symbol="AAPL")) == 2
+    with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+        again._db.execute("DELETE FROM events")

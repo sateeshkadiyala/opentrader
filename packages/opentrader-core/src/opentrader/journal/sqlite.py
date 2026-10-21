@@ -4,6 +4,13 @@ One `events` table records everything that happened, in order: model turns, tool
 proposals, risk checks, approvals, orders and fills. A ticket id ties together the rows for
 one proposed order, so "why did I buy this" always has an answer. Triggers refuse UPDATE and
 DELETE, so history can only grow.
+
+For the web UI's Journal page, `events` also pages by id (`before`, `after`), leaves out kinds
+(`exclude_kinds`) and filters by symbol. Payloads are JSON, so symbols are kept in a side
+table, `event_symbols`, filled in lazily: the first symbol query after new events reads just
+those events and notes the symbols in them (and those of the ticket or order they belong to),
+so a symbol filter is an index lookup however long the journal is. The side table is derived
+data and never part of the record; the events table stays append-only.
 """
 
 from __future__ import annotations
@@ -12,7 +19,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +40,14 @@ CREATE INDEX IF NOT EXISTS events_kind_ts ON events (kind, ts);
 CREATE INDEX IF NOT EXISTS events_kind_id ON events (kind, id);
 CREATE INDEX IF NOT EXISTS events_ticket ON events (ticket_id);
 CREATE INDEX IF NOT EXISTS events_order ON events (order_id);
+CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE TABLE IF NOT EXISTS event_symbols (
+    symbol TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    PRIMARY KEY (symbol, event_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS event_symbols_event ON event_symbols (event_id);
+CREATE TABLE IF NOT EXISTS journal_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
 BEGIN SELECT RAISE(ABORT, 'the journal is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
@@ -145,11 +160,22 @@ class Journal:
         order_id: str | None = None,
         since: datetime | None = None,
         after: int | None = None,
+        before: int | None = None,
+        exclude_kinds: Collection[str] = (),
+        symbol: str | None = None,
         limit: int | None = None,
         newest_first: bool = False,
     ) -> list[JournalEvent]:
-        """`after` keeps events with a larger id than that: what was added since a read."""
-        where, args = [], []
+        """`after` keeps events with a larger id than that: what was added since a read, or
+        the next page; `before` those with a smaller one (the page before). `symbol` keeps
+        the events that name it (see `index_symbols`)."""
+        where: list[str] = []
+        args: list[Any] = []
+        join = ""
+        if symbol is not None:
+            self.index_symbols()
+            join = " JOIN event_symbols s ON s.event_id = events.id AND s.symbol = ?"
+            args.append(symbol)
         for column, value in (
             ("kind", kind),
             ("account_ref", account_ref),
@@ -165,12 +191,21 @@ class Journal:
         if after is not None:
             where.append("id > ?")
             args.append(after)
+        if before is not None:
+            where.append("id < ?")
+            args.append(before)
+        if exclude_kinds:
+            where.append(f"kind NOT IN ({', '.join('?' * len(exclude_kinds))})")
+            args.extend(exclude_kinds)
         sql = (
             "SELECT id, ts, session_id, kind, account_ref, ticket_id, order_id, payload FROM events"
+            + join
         )
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC" if newest_first else " ORDER BY id"
+        # by the side table's key when filtering by symbol, so SQLite reads it in order
+        order = "s.event_id" if join else "id"
+        sql += f" ORDER BY {order} DESC" if newest_first else f" ORDER BY {order}"
         if limit is not None:
             sql += " LIMIT ?"
             args.append(limit)
@@ -181,6 +216,86 @@ class Journal:
             for r in rows
         ]
 
+    def kinds(self) -> list[str]:
+        """Every kind of event recorded so far, sorted."""
+        with self._lock:
+            rows = self._db.execute("SELECT DISTINCT kind FROM events ORDER BY kind").fetchall()
+        return [r[0] for r in rows]
+
+    def first_id_since(self, ts: datetime) -> int | None:
+        """The id of the first event at or after `ts`, None when there is none. Events are
+        recorded in time order, so an id bound stands in for a time bound (see the web UI's
+        date filter), and paging stays on the primary key."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id FROM events WHERE ts >= ? ORDER BY ts, id LIMIT 1",
+                (ts.astimezone(UTC).isoformat(),),
+            ).fetchone()
+        return int(row[0]) if row else None
+
+    def last_id(self) -> int:
+        with self._lock:
+            row = self._db.execute("SELECT MAX(id) FROM events").fetchone()
+        return int(row[0] or 0)
+
+    def index_symbols(self, batch: int = 5000) -> None:
+        """Note the symbols of events recorded since the last call in `event_symbols`: each
+        symbol, underlying and symbols value in the payload, plus those of the event's
+        ticket and order (a fill names only its order). Another process may be doing the
+        same; the inserts are idempotent and the mark only moves forward."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM journal_meta WHERE name = 'symbols_through'"
+            ).fetchone()
+            mark = int(row[0]) if row else 0
+            tickets: dict[str, set[str]] = {}
+            orders: dict[str, set[str]] = {}
+            while True:
+                rows = self._db.execute(
+                    "SELECT id, ticket_id, order_id, payload FROM events WHERE id > ?"
+                    " ORDER BY id LIMIT ?",
+                    (mark, batch),
+                ).fetchall()
+                if not rows:
+                    return
+                found: list[tuple[str, int]] = []
+                for key, cache, column in ((1, tickets, "ticket_id"), (2, orders, "order_id")):
+                    # what earlier events (already noted) of these tickets and orders named
+                    wanted = list({r[key] for r in rows if r[key] and r[key] not in cache})
+                    for i in range(0, len(wanted), 500):
+                        part = wanted[i : i + 500]
+                        for k in part:
+                            cache[k] = set()
+                        for k, name in self._db.execute(
+                            f"SELECT e.{column}, s.symbol FROM events e CROSS JOIN event_symbols s"
+                            f" ON s.event_id = e.id WHERE e.id <= ? AND e.{column} IN"
+                            f" ({', '.join('?' * len(part))})",
+                            (mark, *part),
+                        ):
+                            cache[k].add(name)
+                for event_id, ticket_id, order_id, payload in rows:
+                    try:
+                        names = set(_symbols(json.loads(payload)))
+                    except ValueError:
+                        names = set()
+                    for key, cache in ((ticket_id, tickets), (order_id, orders)):
+                        if key:
+                            cache[key] |= names
+                            names |= cache[key]
+                    found.extend((name, event_id) for name in names)
+                mark = rows[-1][0]
+                with self._db:
+                    self._db.executemany(
+                        "INSERT OR IGNORE INTO event_symbols (symbol, event_id) VALUES (?, ?)",
+                        found,
+                    )
+                    self._db.execute(
+                        "INSERT INTO journal_meta (name, value) VALUES ('symbols_through', ?)"
+                        " ON CONFLICT (name) DO UPDATE SET value = MAX(CAST(value AS INTEGER),"
+                        " CAST(excluded.value AS INTEGER))",
+                        (str(mark),),
+                    )
+
     def count(
         self, kind: str, *, account_ref: str | None = None, since: datetime | None = None
     ) -> int:
@@ -189,3 +304,19 @@ class Journal:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+
+def _symbols(value: Any) -> Iterator[str]:
+    """The symbols a payload names: values of its symbol and underlying keys, and the items
+    of a symbols list, at any depth."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ("symbol", "underlying") and isinstance(item, str) and item:
+                yield item.upper()
+            elif key == "symbols" and isinstance(item, list):
+                yield from (s.upper() for s in item if isinstance(s, str) and s)
+            else:
+                yield from _symbols(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _symbols(item)

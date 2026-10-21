@@ -2252,3 +2252,112 @@ def test_a_new_target_never_cancels_a_stop(monkeypatch, tmp_path):
     assert 'action="/trade/confirm"' not in page
     _, after = paper_orders(tmp_path)
     assert [o.status for o in after] == [o.status for o in orders]
+
+
+# -- the journal: filters and pages -----------------------------------------------------------
+
+
+def _links(body):
+    import re
+    from html import unescape
+
+    return {
+        m.group(2): unescape(m.group(1))
+        for m in re.finditer(r'<a href="(/journal\?[^"]*)" rel="(prev|next)"', body)
+    }
+
+
+def test_journal_pages_older_and_newer(tmp_path):
+    web, journal, _ = app(tmp_path)
+    for i in range(250):
+        journal.record("note", {"symbol": "AAPL" if i % 2 else "MSFT", "i": i})
+        journal.record("model_turn", {"tool_calls": [], "text": "hm"})  # hidden unless asked
+    first = get(web, "/journal").body
+    assert first.count("<tr>") == 101 and "Older" in first  # a header row and 100 events
+    assert set(_links(first)) == {"next"}
+    second = get(web, _links(first)["next"]).body
+    assert set(_links(second)) == {"prev", "next"} and "Newest" in second
+    third = get(web, _links(second)["next"]).body
+    assert third.count("<tr>") == 51 and set(_links(third)) == {"prev"}
+    back = get(web, _links(third)["prev"]).body
+    assert back.count("<tr>") == 101
+    assert _links(back)["next"] == _links(second)["next"]  # the same page as before
+    shown = get(web, "/journal?all=1").body
+    assert "model_turn" in shown and "model_turn" not in first.split("<table")[1]
+
+
+def test_journal_filters_by_kind_symbol_and_day(tmp_path):
+    from datetime import timedelta
+
+    web, journal, _ = app(tmp_path)
+    clock = {"now": datetime(2026, 10, 1, 16, tzinfo=UTC)}
+    journal._clock = lambda: clock["now"]
+    for day in range(10):
+        clock["now"] = datetime(2026, 10, 1, 16, tzinfo=UTC) + timedelta(days=day)
+        journal.record("signal", {"signal": manual_signal(f"s{day}", "NVDA", Side.BUY, NOW)})
+        journal.record("halted", {"by": "me"})
+    body = get(web, "/journal?kind=signal&symbol=nvda&from=2026-10-03&to=2026-10-05").body
+    rows = body.split("<table")[1]
+    assert rows.count("<tr>") == 4 and "halted" not in rows
+    assert "Oct 05" in rows and "Oct 06" not in rows and "Oct 02" not in rows
+    assert (
+        "naming NVDA" in body
+        and 'value="NVDA"' in body
+        and '<option value="signal" selected' in body
+    )
+    assert "Nothing matches" in get(web, "/journal?symbol=AAPL").body
+    assert "Nothing matches" in get(web, "/journal?from=2027-01-01").body
+    # nonsense is ignored, not an error
+    for q in ("kind=<x>", "symbol=<x>", "from=yesterday", "older=abc", "newer=-1"):
+        assert get(web, f"/journal?{q}").status == 200, q
+    assert "&lt;x&gt;" not in get(web, "/journal?kind=<x>").body
+
+
+def test_journal_stays_fast_on_a_long_journal(tmp_path):
+    """100,000 events: each page is a handful of indexed queries, not a scan."""
+    import json
+    import time
+    from datetime import timedelta
+
+    web, journal, _ = app(tmp_path)
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    kinds = ["model_turn", "note", "memo", "order_note", "mark"]
+    rows = [
+        (
+            (t0 + timedelta(minutes=i)).isoformat(),
+            "s",
+            kinds[i % 5],
+            None,
+            f"t-{i // 5}",
+            None,
+            json.dumps({"symbol": "RARE" if i % 997 == 0 else "AAPL", "tool_calls": []}),
+        )
+        for i in range(100_000)
+    ]
+    with journal._db:
+        journal._db.executemany(
+            "INSERT INTO events (ts, session_id, kind, account_ref, ticket_id, order_id, payload)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    get(web, "/journal?symbol=RARE")  # the first symbol query notes every event's symbols
+    statements = []
+    journal._db.set_trace_callback(statements.append)
+    pages = [
+        "/journal",
+        "/journal?older=50000",
+        "/journal?newer=50000",
+        "/journal?symbol=RARE",
+        "/journal?symbol=AAPL&older=60000",
+        "/journal?kind=memo&from=2026-02-01&to=2026-02-10",
+        "/journal?all=1&older=1000",
+    ]
+    for path in pages:
+        statements.clear()
+        start = time.perf_counter()
+        body = get(web, path).body
+        took = time.perf_counter() - start
+        assert "<table" in body, path
+        assert len(statements) <= 12, (path, statements)
+        assert took < 0.5, (path, took)
+    journal._db.set_trace_callback(None)

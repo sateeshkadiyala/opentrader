@@ -87,6 +87,7 @@ REPORT_DAYS = {"7": 7, "30": 30, "0": 0, "all": 0}
 SIDEBAR_CHATS = 30  # the sidebar lists the newest; the Chats page has the rest
 REVIEW_FOR = timedelta(minutes=15)  # how long an order ticket's review can wait for Approve
 MAX_SHARES = 1_000_000
+JOURNAL_PAGE = 100  # events on one page of the Journal
 # what looks like a key or token, to blank out of settings shown on a page: a Telegram bot
 # token, a long run of letters and digits, or anything after key=, token= and the like
 _SECRET = re.compile(
@@ -147,6 +148,120 @@ class Draft:
     created: datetime
     cancels: tuple[Order, ...] = ()
     replaced: str = ""  # why the cancels go, in words
+
+
+@dataclass(frozen=True)
+class _JournalFilter:
+    """The Journal page's filters, from its query string: one kind, a symbol, a range of
+    market-time days, and whether model turns and tool runs show."""
+
+    kind: str | None = None
+    symbol: str | None = None
+    start: date | None = None
+    end: date | None = None
+    everything: bool = False
+    kinds: Sequence[str] = ()
+
+    @classmethod
+    def read(cls, query: dict[str, str], kinds: Sequence[str]) -> _JournalFilter:
+        kind = query.get("kind", "").strip()
+        symbol = query.get("symbol", "").strip().upper()
+
+        def day(name: str) -> date | None:
+            try:
+                return date.fromisoformat(query.get(name, "").strip()[:10])
+            except ValueError:
+                return None
+
+        start, end = day("from"), day("to")
+        if start and end and end < start:
+            start, end = end, start
+        return cls(
+            kind if kind in kinds else None,
+            symbol if SYMBOL.match(symbol) else None,
+            start,
+            end,
+            query.get("all") == "1",
+            kinds,
+        )
+
+    @property
+    def active(self) -> bool:
+        return bool(self.kind or self.symbol or self.start or self.end)
+
+    def bounds(self, journal: Journal) -> tuple[int, int | None]:
+        """The ids the dates allow: after `low`, before `high` (None: no upper bound)."""
+        low, high = 0, None
+        if self.start is not None:
+            first = journal.first_id_since(_market_midnight(self.start))
+            low = first - 1 if first is not None else journal.last_id()
+        if self.end is not None:
+            high = journal.first_id_since(_market_midnight(self.end + timedelta(days=1)))
+        return low, high
+
+    def describe(self) -> str:
+        bits = []
+        if self.kind:
+            bits.append(f"{self.kind} events")
+        if self.symbol:
+            bits.append(f"naming {self.symbol}")
+        if self.start and self.end:
+            bits.append(f"from {self.start:%b %d, %Y} to {self.end:%b %d, %Y}")
+        elif self.start:
+            bits.append(f"since {self.start:%b %d, %Y}")
+        elif self.end:
+            bits.append(f"up to {self.end:%b %d, %Y}")
+        return "Showing " + ", ".join(bits) + " (New York days)." if bits else ""
+
+    def query(self, **extra: str) -> str:
+        values = {
+            "kind": self.kind or "",
+            "symbol": self.symbol or "",
+            "from": self.start.isoformat() if self.start else "",
+            "to": self.end.isoformat() if self.end else "",
+            "all": "1" if self.everything else "",
+            **extra,
+        }
+        return "&".join(f"{k}={quote(v)}" for k, v in values.items() if v)
+
+    def pager(self, newer: int | None, older: int | None) -> str:
+        if newer is None and older is None:
+            return ""
+        links = [
+            f'<a href="/journal?{self.query(newer=str(newer))}" rel="prev">&larr; Newer</a>'
+            if newer is not None
+            else '<span class="muted">&larr; Newer</span>',
+            f'<a href="/journal?{self.query()}">Newest</a>' if newer is not None else "",
+            f'<a href="/journal?{self.query(older=str(older))}" rel="next">Older &rarr;</a>'
+            if older is not None
+            else '<span class="muted">Older &rarr;</span>',
+        ]
+        return (
+            f'<nav class="pager" aria-label="Journal pages">{" ".join(x for x in links if x)}</nav>'
+        )
+
+    def form(self) -> str:
+        options = '<option value="">every kind</option>' + "".join(
+            f'<option value="{escape(k)}"{" selected" * (k == self.kind)}>{escape(k)}</option>'
+            for k in self.kinds
+        )
+        checked = " checked" if self.everything else ""
+        clear = ' <a href="/journal">Clear</a>' if self.active or self.everything else ""
+        return (
+            '<form method="get" action="/journal" class="filters">'
+            f'<label>Kind <select name="kind">{options}</select></label>'
+            f'<label>Symbol <input name="symbol" value="{escape(self.symbol or "")}" '
+            'maxlength="20" placeholder="any" autocomplete="off"></label>'
+            f'<label>From <input type="date" name="from" value="{self.start or ""}"></label>'
+            f'<label>To <input type="date" name="to" value="{self.end or ""}"></label>'
+            f'<label class="check"><input type="checkbox" name="all" value="1"{checked}> '
+            "Model turns and tool runs</label>"
+            f'<button class="primary">Filter</button>{clear}</form>'
+        )
+
+
+def _market_midnight(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, tzinfo=MARKET_TZ)
 
 
 @dataclass(frozen=True)
@@ -913,32 +1028,19 @@ class WebApp:
             parts.append(_orders(listed, f"/symbol?s={symbol}", changes))
         if trading is not None and stock:
             parts.append(self._options_part(symbol, snap, query, draft))
-        mentions = []
-        needle = f'"{symbol}"'
-        for e in self.journal.events(newest_first=True, limit=600):
-            if e.kind in QUIET_KINDS:
-                continue
-            if needle in json.dumps(e.payload, default=str):
-                mentions.append(e)
-            if len(mentions) >= 15:
-                break
-        parts.append("<h2>History</h2>")
-        parts.append(
-            _table(
-                ["When", "What", "Ticket", "Detail"],
-                [
-                    [
-                        _when(e.ts),
-                        escape(e.kind),
-                        _link_ticket(e.ticket_id) if e.ticket_id else "",
-                        escape(self.describe(e)),
-                    ]
-                    for e in mentions
-                ],
-            )
-            if mentions
-            else _empty(f"Nothing in the journal about {symbol} yet.")
+        mentions = self.journal.events(
+            symbol=symbol, exclude_kinds=sorted(QUIET_KINDS), newest_first=True, limit=16
         )
+        parts.append("<h2>History</h2>")
+        if mentions:
+            parts.append(self._event_table(mentions[:15]))
+            if len(mentions) > 15:
+                parts.append(
+                    f'<p><a href="/journal?symbol={quote(symbol)}">Everything about {symbol} '
+                    "in the journal</a></p>"
+                )
+        else:
+            parts.append(_empty(f"Nothing in the journal about {symbol} yet."))
         return symbol, "\n".join(parts)
 
     def _exit_part(
@@ -1228,35 +1330,75 @@ class WebApp:
 
     def _journal(self, query: dict[str, str]) -> tuple[str, str]:
         ticket = query.get("ticket") or None
-        everything = query.get("all") == "1"
-        events = self.journal.events(
-            ticket_id=ticket, newest_first=True, limit=None if ticket else 400
-        )
-        if not everything:
-            events = [e for e in events if e.kind not in QUIET_KINDS]
-        rows = [
-            [
-                _when(e.ts),
-                escape(e.kind),
-                _link_ticket(e.ticket_id) if e.ticket_id else "",
-                escape(self.describe(e)),
-            ]
-            for e in events[:150]
-        ]
-        switch = (
-            '<a href="/journal">Hide model turns</a>'
-            if everything
-            else '<a href="/journal?all=1">Show model turns and tool runs</a>'
-        )
-        head = f"<p>Everything for ticket {escape(ticket)}.</p>" if ticket else f"<p>{switch}</p>"
-        if not rows:
-            return "Journal", head + _empty(
-                f"Nothing recorded for ticket {ticket}."
-                if ticket
-                else "Nothing in the journal yet. Orders, signals, approvals and halts show up "
-                "here as they happen."
+        if ticket:
+            events = self.journal.events(ticket_id=ticket[:40])
+            head = (
+                f'<p>Everything for ticket {escape(ticket)}. <a href="/journal">All events</a></p>'
             )
-        return "Journal", head + _table(["When", "What", "Ticket", "Detail"], rows)
+            if not events:
+                return "Journal", head + _empty(f"Nothing recorded for ticket {ticket}.")
+            return "Journal", head + self._event_table(events)
+        f = _JournalFilter.read(query, self.journal.kinds())
+        # dates become id bounds (events are recorded in time order), so every page is a
+        # walk down the primary key, or the symbol index, however long the journal is
+        low, high = f.bounds(self.journal)
+        newer = query.get("newer", "")
+        older = query.get("older", "")
+        args: dict[str, Any] = {
+            "kind": f.kind,
+            "symbol": f.symbol,
+            "exclude_kinds": () if f.kind or f.everything else sorted(QUIET_KINDS),
+        }
+        if newer.isdigit():  # the page after an id, read upwards, shown newest first
+            after = max(int(newer), low)
+            events = self.journal.events(after=after, before=high, limit=JOURNAL_PAGE + 1, **args)
+            more_newer = len(events) > JOURNAL_PAGE
+            events = list(reversed(events[:JOURNAL_PAGE]))
+            more_older = bool(events) and bool(
+                self.journal.events(after=low, before=events[-1].id, limit=1, **args)
+            )
+        else:
+            before = int(older) if older.isdigit() else None
+            if high is not None:
+                before = high if before is None else min(before, high)
+            events = self.journal.events(
+                after=low, before=before, newest_first=True, limit=JOURNAL_PAGE + 1, **args
+            )
+            more_older = len(events) > JOURNAL_PAGE
+            events = events[:JOURNAL_PAGE]
+            more_newer = (
+                older.isdigit()
+                and bool(events)
+                and bool(self.journal.events(after=events[0].id, before=high, limit=1, **args))
+            )
+        parts = [f.form(), f'<p class="muted">{escape(f.describe())}</p>' if f.active else ""]
+        if not events:
+            parts.append(
+                _empty(
+                    "Nothing matches these filters."
+                    if f.active
+                    else "Nothing in the journal yet. Orders, signals, approvals and halts show "
+                    "up here as they happen."
+                )
+            )
+            return "Journal", "\n".join(parts)
+        pager = f.pager(events[0].id if more_newer else None, events[-1].id if more_older else None)
+        parts += [pager, self._event_table(events), pager]
+        return "Journal", "\n".join(p for p in parts if p)
+
+    def _event_table(self, events: Sequence[JournalEvent]) -> str:
+        return _table(
+            ["When", "What", "Ticket", "Detail"],
+            [
+                [
+                    _when(e.ts),
+                    escape(e.kind),
+                    _link_ticket(e.ticket_id) if e.ticket_id else "",
+                    escape(self.describe(e)),
+                ]
+                for e in events
+            ],
+        )
 
     def _report(self, query: dict[str, str]) -> tuple[str, str]:
         days = REPORT_DAYS.get(query.get("days", "30").strip().lower(), 30)
@@ -1969,6 +2111,13 @@ td .sym:hover { color: var(--accent); }
 .hint pre { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: var(--hover);
   border-radius: 8px; padding: 8px 10px; overflow-x: auto; }
 .tabs { font-size: 13.5px; }
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 0 0 10px; }
+.filters label { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px;
+  color: var(--muted); }
+.filters label.check { flex-direction: row; padding-bottom: 6px; }
+.filters input[type=date], .filters select { width: 11em; max-width: 100%; }
+.filters input[name=symbol] { width: 7em; }
+.pager { display: flex; gap: 16px; align-items: center; margin: 10px 0; font-size: 13.5px; }
 label.check { flex-direction: row; align-items: center; gap: 8px; font-size: 13.5px;
   color: var(--fg); }
 label.check.live { color: var(--bad); font-weight: 600; margin: 10px 0; }
