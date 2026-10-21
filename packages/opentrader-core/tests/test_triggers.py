@@ -35,8 +35,11 @@ CSV = "date,open,high,low,close,volume\n2026-10-14,10,11,9,10.5,100\n"
 
 
 class Prices:
+    def __init__(self, at=NOW):
+        self.at = at
+
     def quote(self, instrument):
-        return Quote(instrument, D(100), D(100), D(100), NOW)
+        return Quote(instrument, D(100), D(100), D(100), self.at)
 
     def bars(self, instrument, timeframe, start, end):
         return []
@@ -52,7 +55,7 @@ class Clock:
 
 def queued_gate(clock=None):
     clock = clock or Clock()
-    data = Prices()
+    data = Prices(clock.now)
     journal = Journal(clock=clock)
     inbox = Inbox(journal)
     asked = []

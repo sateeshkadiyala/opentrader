@@ -1434,13 +1434,23 @@ def list_skills() -> int:
     return 0
 
 
+def _from(intent: dict[str, Any]) -> str:
+    """Where the user's own order came from, so it's easy to spot in the journal: the web UI's
+    order ticket (or its option ticket, stop and target forms), or its Close button."""
+    if intent.get("source") != "user":
+        return ""
+    if str(intent.get("rationale") or "").startswith("closed from the web UI"):
+        return " from Close in the web UI"
+    return " from the order ticket"
+
+
 def summarize(event: JournalEvent) -> str:
     p = event.payload
     if event.kind == "proposal":
         i = p["intent"]
         how = f"limit {i['limit_price']}" if i.get("limit_price") else i["order_type"]
         why = f" ({i['rationale']})" if i.get("rationale") else ""
-        return f"{i['side']} {i['quantity']} {i['instrument']['symbol']} {how}{why}"
+        return f"{i['side']} {i['quantity']} {i['instrument']['symbol']} {how}{_from(i)}{why}"
     if event.kind == "risk_check":
         failed = [f"{c['name']}: {c['detail']}" for c in p["checks"] if not c["passed"]]
         return "passed" if p["passed"] else "blocked: " + "; ".join(failed)
@@ -1449,7 +1459,8 @@ def summarize(event: JournalEvent) -> str:
         fill = f" at {o['avg_fill_price']}" if o.get("avg_fill_price") else ""
         return f"{event.order_id} {o['status']}{fill}"
     if event.kind == "approval":
-        return f"approved by {p['approval']['approved_by']}"
+        by = p["approval"]["approved_by"]
+        return f"approved by {by}" + (" (your click in the web UI)" if by == "web:local" else "")
     if event.kind == "rule_added":
         return f"{p['rule']['rule_id']} {StandingRule.from_payload(p['rule']).describe()}"
     if event.kind == "rule_revoked":

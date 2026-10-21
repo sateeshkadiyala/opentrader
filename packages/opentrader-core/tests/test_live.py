@@ -362,6 +362,29 @@ def test_the_web_order_ticket_needs_the_box_on_a_live_account(tmp_path):
     assert "per-order limit" in trader.place(buy("20"), seen=D(100), live_ok=True)
 
 
+def test_a_live_review_in_the_inbox_needs_the_box_too(tmp_path):
+    import urllib.parse
+
+    web, journal, broker, _ = web_trader(tmp_path)
+    headers = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
+    form = b"kind=order&page=AAPL&side=buy&order_type=market&quantity=2"
+    location = dict(web.handle("POST", "/trade/preview", headers, form).headers)["Location"]
+    token = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["review"][0]
+    page = web.handle("GET", "/inbox", headers).body
+    assert "From the order ticket" in page and "LIVE: real money in alpaca:live" in page
+    assert 'name="real_money"' in page and "Approve: real money" in page
+    body = f"review={token}&back=/inbox".encode()
+    resp = web.handle("POST", "/trade/confirm", headers, body)
+    where = urllib.parse.unquote(dict(resp.headers)["Location"])
+    assert where.startswith("/inbox?msg=Nothing placed: tick Real money"), where
+    assert not journal.events(kind="approval") and not broker.positions()
+    assert "Approve: real money" in web.handle("GET", "/inbox", headers).body  # still there
+    resp = web.handle("POST", "/trade/confirm", headers, body + b"&real_money=1")
+    where = urllib.parse.unquote(dict(resp.headers)["Location"])
+    assert where.startswith("/inbox?placed=") and "Bought 2 AAPL at 100.00." in where
+    assert len(journal.events(kind="approval")) == 1
+
+
 def test_a_web_stop_on_a_live_account_needs_the_box_too(tmp_path):
     from opentrader.core import OrderType, TimeInForce
 

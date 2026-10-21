@@ -108,6 +108,7 @@ QUIET_KINDS = {"model_turn", "tool_run", "session_start", "equity_snapshot"}
 # what the broker hooks say about an order, to put in words from the journal's record of it
 _ORDER_IS = re.compile(r"(?:Placed: |Closing \S+: )?[Oo]rder (\S+) is ([a-z_]+)\.")
 _ORDER_DONE = re.compile(r"^(?:Bought|Sold|Order to|Cancelled the order|The broker rejected)")
+_CLOSED = (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED)
 
 
 @dataclass(frozen=True)
@@ -417,6 +418,7 @@ class WebApp:
         self.trading = trading  # the order ticket, stops and option closes; None: none here
         self.mcp = mcp  # the MCP page; None: off here
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
+        self._drafts_lock = threading.Lock()  # pages and actions read and change them side by side
         self._doctor_lock = threading.Lock()
         self._doctor_last: tuple[datetime, bool, Sequence[tuple[str, str]]] | None = None
         # risk changes waiting for a confirm (they loosen a limit), and what was typed into
@@ -553,25 +555,27 @@ class WebApp:
             return Response(200, json.dumps({"html": html}), (), "application/json")
         if path == "/inbox/poll":
             # every page asks: the count goes in the tab's title, and new tickets can notify
-            pending = self.inbox.pending(datetime.now(UTC))
+            # the user's own reviews count, but never notify: they were just made on this UI
+            now = datetime.now(UTC)
+            pending = self.inbox.pending(now)
             tickets = [
                 {"id": i.ticket_id, "what": f"{_order_text(i)}, from {i.origin}"} for i in pending
             ]
-            return Response(
-                200, json.dumps({"n": len(pending), "tickets": tickets}), (), "application/json"
-            )
+            n = len(pending) + len(self.open_reviews(now))
+            return Response(200, json.dumps({"n": n, "tickets": tickets}), (), "application/json")
         page = self._pages().get(path)
         if page is None:
             return Response(404, _page("Not found", "<p>No such page.</p>"))
         title, html = page(query)
         flash = query.get("msg")
         if flash:
-            html = f'<p class="flash">{escape(flash)}</p>' + html
+            where = self._where(query.get("placed", "")[:100])
+            html = f'<p class="flash">{escape(flash)}{where}</p>' + html
         halted = self.halt_path.exists()
         if halted:
             html = _HALTED + html
         here = self._safe_back(f"{path}?s={query.get('s', '')}") if path == "/symbol" else path
-        waiting = len(self.inbox.pending(datetime.now(UTC)))
+        waiting = self._waiting(datetime.now(UTC))
         chats: list[ChatSummary] = []
         older = 0
         chat = ""
@@ -626,8 +630,10 @@ class WebApp:
                 return _back("/inbox", text)
             live = is_live_ref(item.intent.account_ref)
             extra = {"live_ok": form.get("real_money") == "1"} if live else {}
-            text = self._order_words(self.place(item, "web:local", **extra))
-            return _back("/inbox", text if _ORDER_DONE.match(text) else f"{what}: {text}")
+            said = self.place(item, "web:local", **extra)
+            text = self._order_words(said)
+            back = _placed("/inbox", said)
+            return _back(back, text if _ORDER_DONE.match(text) else f"{what}: {text}")
         if path == "/theme":
             theme = form.get("theme", "")
             if theme not in THEMES:
@@ -666,7 +672,8 @@ class WebApp:
             if not SYMBOL.match(symbol):
                 return _back(back, "That isn't a symbol.")
             extra = {"live_ok": True} if form.get("real_money") == "1" else {}
-            return _back(f"/symbol?s={symbol}", self._order_words(self.close(symbol, **extra)))
+            said = self.close(symbol, **extra)
+            return _back(_placed(f"/symbol?s={symbol}", said), self._order_words(said))
         if path.startswith("/chat/") and self.chat is not None:
             chat = self.chat
             if path == "/chat/send":
@@ -705,18 +712,22 @@ class WebApp:
         if path == "/trade/preview":
             return self._preview_trade(form)
         token = form.get("review", "")[:40]
-        if path == "/trade/discard":
-            draft = self._drafts.pop(token, None)
-            return _back(f"/symbol?s={draft.symbol}" if draft else "/symbol", "Discarded.")
-        if path != "/trade/confirm":
+        if path not in ("/trade/discard", "/trade/confirm"):
             return Response(404, _page("Not found", "<p>No such action.</p>"))
-        draft = self._drafts.pop(token, None)  # one Approve per review, even on a double click
+        with self._drafts_lock:  # one Approve per review, from any page, even on a double click
+            draft = self._drafts.pop(token, None)
+        # back to the page the button was on: the inbox, or the symbol's page
+        back = self._safe_back(form["back"]) if form.get("back") else ""
         if draft is None:
-            return _back(
-                "/symbol",
-                "Nothing placed: that review is gone (placed or discarded). Fill it in again.",
+            gone = (
+                "Nothing discarded: that review was already gone."
+                if path == "/trade/discard"
+                else "Nothing placed: that review is gone (placed or discarded). Fill it in again."
             )
-        back = f"/symbol?s={draft.symbol}"
+            return _back(back or "/symbol", gone)
+        back = back or f"/symbol?s={draft.symbol}"
+        if path == "/trade/discard":
+            return _back(back, "Discarded. Nothing was sent or recorded.")
         p = draft.preview
         if datetime.now(UTC) - draft.created > REVIEW_FOR:
             return _back(
@@ -727,17 +738,65 @@ class WebApp:
         live = p.ticket.mode != "paper" or is_live_ref(p.intent.account_ref)
         live_ok = live and form.get("real_money") == "1"
         if live and not live_ok:
-            self._drafts[token] = draft  # still under review: tick the box and approve again
-            return _back(
-                f"{back}&review={token}", "Nothing placed: tick Real money to approve a live order."
-            )
+            with self._drafts_lock:  # still under review: tick the box and approve again
+                self._drafts[token] = draft
+            again = f"{back}&review={token}" if back.startswith("/symbol?") else back
+            return _back(again, "Nothing placed: tick Real money to approve a live order.")
         text = self.trading.place(
             p.intent,
             seen=p.ticket.ref_price or p.ticket.est_price,
             live_ok=live_ok,
             cancel_first=[o.order_id for o in draft.cancels],
         )
-        return _back(back, self._order_words(text))
+        return _back(_placed(back, text), self._order_words(text))
+
+    def open_reviews(self, now: datetime) -> list[tuple[str, Draft]]:
+        """The order ticket's reviews still waiting for Approve or Discard, oldest first, by
+        their token: unused, under REVIEW_FOR old, and with a ticket (a form that made no
+        sense has nothing to approve). Read-only; the inbox lists them."""
+        with self._drafts_lock:
+            drafts = list(self._drafts.items())
+        return [
+            (token, d)
+            for token, d in drafts
+            if d.preview.ticket is not None and now - d.created <= REVIEW_FOR
+        ]
+
+    def _waiting(self, now: datetime) -> int:
+        """What waits for the user in the inbox: queued tickets and open order reviews."""
+        return len(self.inbox.pending(now)) + len(self.open_reviews(now))
+
+    def _where(self, order_id: str) -> str:
+        """Where a placed order shows now, with links, from the order the journal recorded:
+        " It's on the Desk under Positions and in the Journal." "" when it isn't known."""
+        if not order_id:
+            return ""
+        try:
+            [event] = self.journal.events(
+                kind="order", order_id=order_id, newest_first=True, limit=1
+            )
+            o = order_from_json(event.payload["order"])
+        except (KeyError, TypeError, ValueError):
+            return ""
+        i = o.intent
+        journal = (
+            f"/journal?ticket={quote(event.ticket_id)}"
+            if event.ticket_id
+            else f"/journal?symbol={quote(i.instrument.symbol)}"
+        )
+        in_journal = f'the <a href="{escape(journal)}">Journal</a>'
+        desk = '<a href="/">Desk</a>'
+        exits = i.stop_loss is not None or i.take_profit is not None
+        if o.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and i.side == Side.BUY:
+            under = "Positions"
+            if o.status == OrderStatus.PARTIALLY_FILLED:
+                under += " and Open orders"
+            elif exits:
+                under += " (its exits under Open orders)"
+            return f" It's on the {desk} under {under} and in {in_journal}."
+        if o.status in _CLOSED:
+            return f" It's in {in_journal}."
+        return f" It's on the {desk} under Open orders and in {in_journal}."
 
     def _preview_trade(self, form: dict[str, str]) -> Response:
         assert self.trading is not None
@@ -771,7 +830,8 @@ class WebApp:
             else:
                 preview = self.trading.preview(intent, risk, [o.order_id for o in cancels])
         draft = Draft(page, kind, preview, typed, title, datetime.now(UTC), cancels, replaced)
-        token = _remember(self._drafts, draft)
+        with self._drafts_lock:
+            token = _remember(self._drafts, draft)
         return _back(f"/symbol?s={page}&review={token}", "")
 
     def _retry_signal(self, signal_id: str) -> Response:
@@ -1090,11 +1150,11 @@ class WebApp:
             if snap.open_orders:
                 parts.append("<h2>Open orders</h2>")
                 parts.append(_orders(snap.open_orders, "/", _changeable(snap) if trade else {}))
-        waiting = self.inbox.pending(now)
+        waiting = self._waiting(now)
         if waiting:
             parts.append(
-                f'<p class="flash"><a href="/inbox">{len(waiting)} ticket'
-                f"{'s' * (len(waiting) != 1)} waiting for you</a></p>"
+                f'<p class="flash"><a href="/inbox">{_count(waiting, "ticket")} waiting for '
+                "you</a></p>"
             )
         month = trade_results(self.journal, since=now - timedelta(days=30)).summary
         rate = f", {month.win_rate:.0f}% won" if month.win_rate is not None else ""
@@ -1151,9 +1211,10 @@ class WebApp:
         draft = None
         token = query.get("review", "")[:40]
         if token and self.trading is not None:
-            draft = self._drafts.get(token)
+            with self._drafts_lock:
+                draft = self._drafts.get(token)
             if draft is not None and draft.symbol == symbol:
-                parts.append(_review_card(token, draft))
+                parts.append(_review_card(token, draft, f"/symbol?s={symbol}"))
             else:
                 draft = None
                 parts.append(
@@ -1375,9 +1436,10 @@ class WebApp:
 
     def _activity(self, query: dict[str, str]) -> tuple[str, str]:
         if self.runner is None:
-            return "Activity", _empty(
-                "The signal loop is off in this UI (--no-signals). Run `opentrader run` in a "
-                "terminal to turn signals into inbox tickets."
+            return "Activity", (
+                '<div class="empty">The signal loop is off in this UI (--no-signals). Run '
+                "<code>opentrader run</code> in a terminal to turn signals into inbox tickets. "
+                f"{_ORDERS_ELSEWHERE}</div>"
             )
         state = self.runner.state()
         if state.running:
@@ -1420,7 +1482,14 @@ class WebApp:
                 '<p class="muted"><code>opentrader chats telegram:main</code> lists the chat ids '
                 "a connector can read.</p></div>"
             )
-        lines = "\n".join(state.lines[-200:]) or "Nothing yet."
+        if not state.lines:
+            # nothing logged yet: what this page is for
+            return "Activity", head + (
+                '<div class="empty">This is the signal loop\'s log: each pass reads your signal '
+                "sources and puts the agent's orders in the inbox. Nothing logged yet. "
+                f"{_ORDERS_ELSEWHERE}</div>"
+            ) + hint
+        lines = "\n".join(state.lines[-200:])
         zone = '<p class="muted">Times below are New York time.</p>'
         return "Activity", head + hint + zone + f'<pre class="console">{escape(lines)}</pre>'
 
@@ -1432,8 +1501,20 @@ class WebApp:
             "<p>Approving checks every risk limit again on fresh prices, and refuses when the "
             "price moved more than 2% since the ticket.</p>"
         ]
-        if not pending:
-            parts.append(_empty("Nothing waiting. Tickets from signals and jobs show up here."))
+        reviews = self.open_reviews(now) if self.trading is not None else []
+        if reviews:
+            parts.append("<h2>From the order ticket</h2>")
+            parts.extend(_review_card(token, d, "/inbox", now) for token, d in reviews)
+            if pending:
+                parts.append("<h2>From signals and jobs</h2>")
+        if not pending and not reviews:
+            parts.append(
+                _empty(
+                    "Nothing waiting. Tickets from signals and jobs show up here, and so do "
+                    "orders you review on a symbol's order ticket, for 15 minutes, until you "
+                    "approve or discard them."
+                )
+            )
         for item in pending:
             parts.append(self._ticket_card(item, now))
         parts.append(_NOTIFY_CARD)
@@ -1551,7 +1632,7 @@ class WebApp:
         table = (
             _table(["When", "Source", "Call", "Plan", "Author", "Outcome", ""], rows)
             if rows
-            else _empty("No signals yet. Queue an idea above, or connect a source on Activity.")
+            else _NO_SIGNALS
         )
         return "Signals", form + "<h2>Recent signals</h2>" + table
 
@@ -2773,6 +2854,7 @@ _SCRIPT = r"""(() => {
   const url = new URL(location.href);
   if (url.searchParams.has("msg")) {
     url.searchParams.delete("msg");
+    url.searchParams.delete("placed");
     history.replaceState(null, "", url.pathname + url.search + url.hash);
   }
 
@@ -3205,6 +3287,16 @@ def _page(
 
 
 _HTML_OPEN = '<!doctype html><html lang="en">'
+_NO_SIGNALS = (
+    '<div class="empty">No signals yet. Signals are trade calls from your sources (set up on '
+    '<a href="/activity">Activity</a>) or from the form above. Orders from a symbol\'s order '
+    'ticket aren\'t signals: they wait in the <a href="/inbox">Inbox</a>, then show in the '
+    '<a href="/journal">Journal</a>.</div>'
+)
+_ORDERS_ELSEWHERE = (
+    "Orders from a symbol's order ticket don't go through the loop: find them in the "
+    '<a href="/inbox">Inbox</a> and the <a href="/journal">Journal</a>.'
+)
 _NO_CHATS = '<li class="muted none">None yet</li>'
 _SHEET = "#chat"  # on a phone, a chat form's redirect comes back to the open chat sheet
 _HALTED = (
@@ -3714,14 +3806,17 @@ def _order_brief(o: Order) -> str:
     return f"{i.side.value} {_remaining(o).normalize():f} {describe_contract(i.instrument)} {how}"
 
 
-def _review_card(token: str, d: Draft) -> str:
+def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -> str:
     """The confirm step: the full ticket (price, cost, $ at risk, % of equity, R:R), every
     risk check, what it cancels first, and Approve (with the Real money box for a live
-    account) or, when the checks block it, only Discard."""
+    account) or, when the checks block it, only Discard. `back`: the page it shows on, where
+    Approve and Discard return; on the inbox it also says when it expires (from `now`) and
+    links to the symbol's page."""
     p = d.preview
+    inbox = back == "/inbox"
+    keep = f'<input type="hidden" name="review" value="{escape(token)}">{_back_field(back)}'
     discard = (
-        '<form method="post" action="/trade/discard" class="inline">'
-        f'<input type="hidden" name="review" value="{escape(token)}">'
+        f'<form method="post" action="/trade/discard" class="inline">{keep}'
         "<button>Discard</button></form>"
     )
     if p.ticket is None:
@@ -3776,7 +3871,8 @@ def _review_card(token: str, d: Draft) -> str:
     note = f'<p class="muted">{escape(p.note)}</p>' if p.note else ""
     banner = f'<div class="live">LIVE: real money in {escape(i.account_ref)}</div>' if live else ""
     if failures:
-        lead = "The risk checks block this order, so it can't be placed. Change it below."
+        change = "on its page" if inbox else "below"
+        lead = f"The risk checks block this order, so it can't be placed. Change it {change}."
         approve = ""
     else:
         lead = (
@@ -3784,15 +3880,24 @@ def _review_card(token: str, d: Draft) -> str:
             "prices, and refuses if the price moved more than 2%."
         )
         approve = (
-            '<form method="post" action="/trade/confirm" class="inline">'
-            f'<input type="hidden" name="review" value="{escape(token)}">'
+            f'<form method="post" action="/trade/confirm" class="inline">{keep}'
             f"{_REAL_MONEY if live else ''}"
             f'<button class="primary">{"Approve: real money" if live else "Approve"}</button>'
             "</form>"
         )
     cls = "card review confirm" if live or failures else "card review"
+    where = ' id="review"'
+    if inbox:
+        where = ""
+        left = REVIEW_FOR - ((now or datetime.now(UTC)) - d.created)
+        minutes = max(int(-(-left.total_seconds() // 60)), 1)
+        page = f"/symbol?s={quote(d.symbol)}&review={quote(token)}#review"
+        note += (
+            f'<p class="muted from">From the order ticket · expires in {minutes} min · '
+            f'<a href="{escape(page)}">Open it on the {escape(d.symbol)} page</a></p>'
+        )
     return (
-        f'<div class="{cls}" id="review" role="region" aria-label="Review the order">'
+        f'<div class="{cls}"{where} role="region" aria-label="Review the order">'
         f"<p><strong>{escape(d.title)}.</strong> {lead}</p>{banner}"
         f'<div class="tk">{_card_body(card)}</div>{note}{checks}{cancels}'
         f'<div class="acts">{approve}{discard}</div></div>'
@@ -4761,6 +4866,15 @@ def _back(path: str, message: str) -> Response:
     joiner = "&" if "?" in path else "?"
     location = f"{path}{joiner}msg={quote(message)}" if message else path
     return Response(303, "", (("Location", location),))
+
+
+def _placed(path: str, said: str) -> str:
+    """`path` with the order a result placed ("Placed: order X is filled."), for the page to
+    say where it shows now (`WebApp._where`)."""
+    m = _ORDER_IS.search(said)
+    if m is None:
+        return path
+    return f"{path}{'&' if '?' in path else '?'}placed={quote(m.group(1))}"
 
 
 def _count(n: int, noun: str) -> str:
