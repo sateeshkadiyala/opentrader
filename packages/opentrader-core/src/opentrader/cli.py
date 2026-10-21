@@ -2955,7 +2955,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
 
 
 def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
-    from .surfaces.web import WebServer
+    from .surfaces.web import WebServer, login_key
 
     if not journal_path or journal_path == ":memory:":
         print(
@@ -2963,6 +2963,10 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         )
         return 2
     app = build_ui(args, journal_path)
+    # the same key every run, so the link and open tabs survive a restart
+    app.key, note = login_key(home() / "ui.key", new=args.new_key)
+    if note:
+        print(note)
     try:
         server = WebServer(app, args.port)
     except OSError as exc:
@@ -2973,7 +2977,10 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         app.runner.start()
         print("signal loop started: signals become inbox tickets (see Activity in the UI)")
     print(f"opentrader UI at {server.login_url}")
-    print("the link carries this session's key; only this machine can open it · Ctrl-C stops")
+    print(
+        "the link carries the UI's key (the same each run; `opentrader ui --new-key` makes a "
+        "new one and locks open tabs); only this machine can open it · Ctrl-C stops"
+    )
     if not args.no_browser:
         import webbrowser
 
@@ -3236,6 +3243,11 @@ def main(argv: list[str] | None = None) -> int:
     ui_cmd.add_argument("--journal", default=journal_default)
     ui_cmd.add_argument("--port", type=_whole_number, default=8700, help="default 8700")
     ui_cmd.add_argument("--no-browser", action="store_true", help="print the link only")
+    ui_cmd.add_argument(
+        "--new-key",
+        action="store_true",
+        help="make a new login key: the old link and signed-in tabs stop working",
+    )
     ui_cmd.add_argument(
         "--no-signals",
         action="store_true",

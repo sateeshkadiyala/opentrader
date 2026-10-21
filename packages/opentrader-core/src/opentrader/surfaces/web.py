@@ -24,12 +24,15 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import secrets
+import stat
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
@@ -80,6 +83,8 @@ from .runner import RunnerState, SignalRunner
 from .trading import OptionsView, Preview, UiTrader
 
 COOKIE = "opentrader_ui"
+THEME_COOKIE = "opentrader_theme"  # light, dark, or none: follow the OS
+THEMES = ("auto", "light", "dark")
 MAX_FORM = 8 * 1024
 # a ticker (BRK.B, or BRK-B as Yahoo writes it), or a crypto pair such as BTC/USD
 SYMBOL = re.compile(r"^(?:[A-Z][A-Z0-9.-]{0,9}|[A-Z0-9]{2,10}/USD)$")
@@ -349,6 +354,18 @@ class WebApp:
     def handle(
         self, method: str, target: str, headers: dict[str, str], body: bytes = b""
     ) -> Response:
+        resp = self._handle(method, target, headers, body)
+        if resp.content_type.startswith("text/html") and resp.body.startswith(_HTML_OPEN):
+            # the theme the user picked, in the page itself: the right colours from the start
+            theme = _cookie(headers.get("cookie", ""), THEME_COOKIE)
+            if theme in ("light", "dark"):
+                html = f'{_HTML_OPEN[:-1]} data-theme="{theme}">'
+                resp = replace(resp, body=html + resp.body[len(_HTML_OPEN) :])
+        return resp
+
+    def _handle(
+        self, method: str, target: str, headers: dict[str, str], body: bytes = b""
+    ) -> Response:
         url = urlsplit(target)
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
         if not self._local_host(headers.get("host", "")):
@@ -361,6 +378,8 @@ class WebApp:
         if not hmac.compare_digest(_cookie(headers.get("cookie", "")), self.key):
             return Response(401, _page("Locked", _LOCKED))
         if method == "GET":
+            # which theme button shows as chosen (the cookie, never the address)
+            query["_theme"] = _cookie(headers.get("cookie", ""), THEME_COOKIE)
             return self._get(url.path, query)
         if method != "POST":
             return Response(405, "method not allowed")
@@ -468,7 +487,9 @@ class WebApp:
         live = path in ("/", "/inbox", "/activity")
         loop = self.runner.state() if self.runner is not None else None
         mode = self.broker_mode() if self.broker_mode is not None else None
-        side = _side(path, waiting, halted, chats, self.chat, here, loop, mode, older)
+        side = _side(
+            path, waiting, halted, chats, self.chat, here, loop, mode, older, query["_theme"]
+        )
         return Response(200, _page(title, html, side=side, chat=chat, live=live, waiting=waiting))
 
     def _order_words(self, text: str) -> str:
@@ -505,6 +526,15 @@ class WebApp:
             extra = {"live_ok": form.get("real_money") == "1"} if live else {}
             text = self._order_words(self.place(item, "web:local", **extra))
             return _back("/inbox", text if _ORDER_DONE.match(text) else f"{what}: {text}")
+        if path == "/theme":
+            theme = form.get("theme", "")
+            if theme not in THEMES:
+                return _back(self._safe_back(form.get("back", "/")), "")
+            # not a secret, so not HttpOnly; kept a year, and cleared for auto
+            age = "0" if theme == "auto" else str(365 * 86400)
+            cookie = f"{THEME_COOKIE}={theme}; SameSite=Strict; Path=/; Max-Age={age}"
+            back = self._safe_back(form.get("back", "/"))
+            return Response(303, "", (("Location", back), ("Set-Cookie", cookie)))
         if path == "/halt":
             self.halt_path.parent.mkdir(parents=True, exist_ok=True)
             self.halt_path.touch()
@@ -1559,7 +1589,12 @@ sell after this many days.</li></ul></details>"""
             f'<div class="muted">{about[href]}</div></div>'
             for href, name in _SETTINGS
         )
-        return "Settings", cards + _NOTIFY_CARD
+        appearance = (
+            '<div class="card"><strong>Appearance</strong><div class="muted">Auto follows '
+            "your computer's light or dark setting. The choice is kept in this browser.</div>"
+            f"{_theme_switch(query.get('_theme', ''), '/settings')}</div>"
+        )
+        return "Settings", cards + appearance + _NOTIFY_CARD
 
     def _doctor_page(self, query: dict[str, str]) -> tuple[str, str]:
         parts = [_settings_tabs("/settings/doctor")]
@@ -1908,6 +1943,68 @@ stays on record in the journal.</p>"""
         return "Chats", "\n".join(parts)
 
 
+# -- the login key ------------------------------------------------------------------------
+
+_KEY_TEXT = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+
+
+def login_key(path: Path, new: bool = False) -> tuple[str, str]:
+    """The UI's login key, kept in `path` (~/.opentrader/ui.key) so the link, and the tabs
+    signed in with it, keep working when the UI restarts. Made on first use, or when `new`
+    (`opentrader ui --new-key`): random, written to a private file (0600) in one step, so a
+    second UI starting at the same moment reads the same key. A key file anyone else could
+    read, a link or one that isn't ours is not used, and is replaced with a new key. Returns
+    the key and a note for the terminal ("" when the saved key was used)."""
+    why = "made a new login key" if new else ""
+    if not new:
+        key, problem = _read_key(path)
+        if key:
+            return key, ""
+        why = problem
+    key = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".ui-key-", dir=path.parent)  # mkstemp: mode 0600
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(key + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if new or why:
+            os.replace(tmp, path)  # rotate, or replace a file that can't be used
+        else:
+            try:
+                os.link(tmp, path)  # never over a key another UI just wrote
+            except FileExistsError:
+                theirs, _ = _read_key(path)
+                if theirs:
+                    return theirs, ""
+                os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return key, (why or "made a login key") + f", saved in {path}"
+
+
+def _read_key(path: Path) -> tuple[str | None, str]:
+    """The saved key, or None and why it can't be used ("" when there's no file)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, ""
+    except OSError:
+        return None, f"{path} can't be read (a link?), so made a new login key"
+    with os.fdopen(fd) as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return None, f"{path} isn't a file, so made a new login key"
+        if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            return None, f"{path} could be read by others, so made a new login key"
+        text = fh.read(200).strip()
+    if not _KEY_TEXT.match(text):
+        return None, f"{path} didn't hold a key, so made a new login key"
+    return text, ""
+
+
 # -- the server ---------------------------------------------------------------------------
 
 
@@ -1988,23 +2085,37 @@ class WebServer:
 # -- html ---------------------------------------------------------------------------------
 
 _LOCKED = (
-    "<p>Open the link that <code>opentrader ui</code> printed in your terminal. "
-    "It carries this session's key.</p>"
+    "<p>This tab isn't signed in to the opentrader UI, or its key was changed.</p>"
+    "<p>To get the link, run <code>opentrader ui</code> in a terminal on this machine. It "
+    "prints the link (and opens it in your browser); if the UI is already running, the link "
+    "is in that terminal. The link stays the same when the UI restarts, so open tabs keep "
+    "working, until a new key is made with <code>opentrader ui --new-key</code>.</p>"
 )
 
-_CSS = """
+# The dark colours, used when the OS asks for dark (unless the theme cookie says light) and
+# when the cookie says dark. The server writes the cookie's choice into <html data-theme>,
+# so the page is drawn in the right colours from the first paint.
+_DARK = """--bg: #1b1b1a; --fg: #ecebe6; --muted: #a3a29b; --faint: #93928b; --line: #32322f;
+    --card: #222220; --side: #161615; --hover: #2c2c29; --accent: #8aa8f5;
+    --accent-soft: #24304d; --good: #6fcf97; --good-soft: #1d3326; --bad: #f2877c;
+    --bad-soft: #3d2220; --warn: #e0a54a; --warn-soft: #3a2e1a; --focus: #8aa8f5;
+    --shadow: none; color-scheme: dark;"""
+
+_CSS = (
+    """
 /* --faint is for small print: at least 4.5:1 on the cards, the page and the sidebar */
 :root { --bg: #fbfbf9; --fg: #1c1c1a; --muted: #6e6d68; --faint: #6c6b66; --line: #e6e5df;
   --card: #ffffff; --side: #f4f3ef; --hover: #ebeae4; --accent: #2f5bd3; --accent-soft: #e8eefc;
   --good: #1e7b45; --good-soft: #e6f4ea; --bad: #b42318; --bad-soft: #fdecea;
   --warn: #9a5b00; --warn-soft: #fdf3e1; --focus: #2f5bd3;
-  --shadow: 0 1px 2px rgba(20, 20, 18, .05), 0 1px 1px rgba(20, 20, 18, .03); }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #1b1b1a; --fg: #ecebe6; --muted: #a3a29b; --faint: #93928b; --line: #32322f;
-    --card: #222220; --side: #161615; --hover: #2c2c29; --accent: #8aa8f5;
-    --accent-soft: #24304d; --good: #6fcf97; --good-soft: #1d3326; --bad: #f2877c;
-    --bad-soft: #3d2220; --warn: #e0a54a; --warn-soft: #3a2e1a; --focus: #8aa8f5;
-    --shadow: none; } }
+  --shadow: 0 1px 2px rgba(20, 20, 18, .05), 0 1px 1px rgba(20, 20, 18, .03);
+  color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { """
+    + _DARK
+    + """ } }
+:root[data-theme="dark"] { """
+    + _DARK
+    + """ }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg);
@@ -2043,6 +2154,12 @@ body { margin: 0; background: var(--bg); color: var(--fg);
   border-top: 1px solid var(--line); line-height: 1.8; }
 .status .loop { color: var(--muted); text-decoration: none; }
 .status .loop:hover { color: var(--fg); }
+form.theme { display: flex; align-items: center; gap: 4px; margin-top: 6px; }
+form.theme span { margin-right: 4px; }
+form.theme button { padding: 1px 8px; font-size: 12px; border-radius: 999px; }
+form.theme button.on { background: var(--accent-soft); border-color: var(--accent);
+  color: var(--fg); font-weight: 600; }
+.card form.theme { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
 .status .loop .why { color: var(--warn); }
 .console { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
   padding: 12px 14px; font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace;
@@ -2303,6 +2420,7 @@ label.live input { margin-right: 6px; }
   .chart.wide { display: none; } .chart.narrow { display: block; }
   .tk dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 """
+)
 
 _NAV = [
     ("/", "Desk"),
@@ -2399,6 +2517,20 @@ _SCRIPT = r"""(() => {
     } else if (!on && banner) banner.remove();
   }
 
+  // the UI answered 401: the key changed (opentrader ui --new-key). Say how to get back in.
+  let isLocked = false;
+  function locked() {
+    isLocked = true;
+    const inner = center && center.querySelector(".inner");
+    if (!inner || inner.querySelector(".locked")) return;
+    const div = document.createElement("div");
+    div.className = "halted locked";
+    div.setAttribute("role", "alert");
+    div.innerHTML = "<strong>This tab is locked.</strong> The UI's key changed. Run " +
+      "<code>opentrader ui</code> in a terminal on this machine to get the new link.";
+    inner.insertBefore(div, inner.firstChild);
+  }
+
   function model(name, nokey) {
     const label = document.querySelector(".settings summary .model");
     if (name && label) label.textContent = name;
@@ -2412,6 +2544,7 @@ _SCRIPT = r"""(() => {
     if (document.hidden) return;  // picked up again when the tab shows
     try {
       const r = await fetch("/chat/log", {headers});
+      if (r.status === 401) { locked(); return; }
       if (r.ok) {
         const s = await r.json();
         halted(!!s.halted);
@@ -2593,6 +2726,7 @@ _SCRIPT = r"""(() => {
     if (document.hidden && !notifying()) return;  // picked up again when the tab shows
     try {
       const r = await fetch("/inbox/poll", {headers});
+      if (r.status === 401) { locked(); return; }
       if (r.ok) {
         const s = await r.json();
         count(s.n);
@@ -2644,7 +2778,7 @@ _SCRIPT = r"""(() => {
   const live = center && center.dataset.live === "1";
   if (live) setInterval(() => { if (!document.hidden) refreshCenter(); }, 30000);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) return;
+    if (document.hidden || isLocked) return;
     if (log && !timer) poll();
     if (!inboxTimer && document.querySelector(".side")) inboxPoll();
     if (live && Date.now() - refreshed > 30000) refreshCenter();
@@ -2668,7 +2802,7 @@ def _page(
     script = '<script src="/app.js"></script>' if chat or side else ""
     badge = f"({waiting}) " if waiting else ""
     return (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        _HTML_OPEN + '<head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{badge}{escape(title)} · opentrader</title><style>{_CSS}</style></head>"
         f'<body><div class="app{solo}">{side}'
@@ -2677,6 +2811,7 @@ def _page(
     )
 
 
+_HTML_OPEN = '<!doctype html><html lang="en">'
 _NO_CHATS = '<li class="muted none">None yet</li>'
 _SHEET = "#chat"  # on a phone, a chat form's redirect comes back to the open chat sheet
 _HALTED = (
@@ -2695,6 +2830,7 @@ def _side(
     loop: RunnerState | None = None,
     mode: str | None = None,
     older: int = 0,
+    theme: str = "",
 ) -> str:
     links = []
     settings = here == "/risk" or here.startswith("/settings")
@@ -2735,7 +2871,22 @@ def _side(
     )
     return (
         f'<aside class="side"><div class="brand"><strong>opentrader</strong>{pill}</div>'
-        f'{search}<nav>{"".join(links)}</nav>{convo}<div class="status">{status}</div></aside>'
+        f'{search}<nav>{"".join(links)}</nav>{convo}<div class="status">{status}'
+        f"{_theme_switch(theme, back)}</div></aside>"
+    )
+
+
+def _theme_switch(theme: str, back: str) -> str:
+    """Auto (follow the OS), Light and Dark: a form, so it works without the script."""
+    chosen = theme if theme in THEMES else "auto"
+    buttons = "".join(
+        f'<button name="theme" value="{t}" aria-pressed="{str(t == chosen).lower()}"'
+        f"{' class=on' if t == chosen else ''}>{t.capitalize()}</button>"
+        for t in THEMES
+    )
+    return (
+        f'<form method="post" action="/theme" class="theme" aria-label="Colour theme">'
+        f"{_back_field(back)}<span>Theme</span>{buttons}</form>"
     )
 
 
@@ -4002,10 +4153,10 @@ def _price(text: str | None) -> Decimal | None:
     return value
 
 
-def _cookie(header: str) -> str:
+def _cookie(header: str, wanted: str = COOKIE) -> str:
     for part in header.split(";"):
         name, _, value = part.strip().partition("=")
-        if name == COOKIE:
+        if name == wanted:
             return value
     return ""
 

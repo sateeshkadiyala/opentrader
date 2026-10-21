@@ -1400,7 +1400,7 @@ def test_faint_text_meets_wcag_aa_in_both_themes():
 
     from opentrader.surfaces.web import _CSS
 
-    light, dark = re.findall(r":root \{([^}]*)\}", _CSS)[:2]
+    light, dark = re.findall(r':root(?:\[data-theme="dark"\])? \{([^}]*)\}', _CSS)[:2]
     for theme in (light, dark):
         colors = dict(re.findall(r"--([a-z-]+): (#[0-9a-f]{6})", theme))
         for background in ("card", "side", "bg"):
@@ -2361,3 +2361,95 @@ def test_journal_stays_fast_on_a_long_journal(tmp_path):
         assert len(statements) <= 12, (path, statements)
         assert took < 0.5, (path, took)
     journal._db.set_trace_callback(None)
+
+
+# -- the theme and the login key --------------------------------------------------------------
+
+
+def test_theme_cookie_sets_the_page_theme(tmp_path):
+    web, _, _ = app(tmp_path)
+    page = get(web, "/").body
+    assert page.startswith('<!doctype html><html lang="en"><head>')  # auto: follow the OS
+    assert "prefers-color-scheme: dark" in page and ':root[data-theme="dark"]' in page
+    assert 'value="auto" aria-pressed="true"' in page
+    resp = post(web, "/theme", "theme=dark&back=/journal")
+    assert resp.status == 303 and dict(resp.headers)["Location"] == "/journal"
+    cookie = dict(resp.headers)["Set-Cookie"]
+    assert cookie.startswith("opentrader_theme=dark;") and "SameSite=Strict" in cookie
+    dark = web.handle(
+        "GET", "/journal", {**HOST, "cookie": "opentrader_ui=k3y; opentrader_theme=dark"}
+    )
+    assert dark.body.startswith('<!doctype html><html lang="en" data-theme="dark">')
+    assert 'value="dark" aria-pressed="true"' in dark.body
+    # the locked page is drawn in it too; nonsense is ignored
+    locked = web.handle("GET", "/", {**HOST, "cookie": "opentrader_theme=light"})
+    assert locked.status == 401 and 'data-theme="light"' in locked.body
+    odd = web.handle("GET", "/", {**HOST, "cookie": 'opentrader_ui=k3y; opentrader_theme="><x'})
+    assert odd.body.startswith('<!doctype html><html lang="en"><head>')
+    assert "Max-Age=0" in dict(post(web, "/theme", "theme=auto").headers)["Set-Cookie"]
+    assert "Set-Cookie" not in dict(post(web, "/theme", "theme=pink").headers)
+    # a form post from another site is refused, as for every other action
+    assert post(web, "/theme", "theme=dark", origin="https://evil.example").status == 403
+    assert "Appearance" in get(web, "/settings").body
+
+
+def test_locked_tabs_say_how_to_get_the_link(tmp_path):
+    web, _, _ = app(tmp_path)
+    body = get(web, "/", cookie=False).body
+    assert "run <code>opentrader ui</code>" in body and "--new-key" in body
+
+
+def test_login_key_is_kept_private_and_stable(tmp_path):
+    import os
+    import stat
+
+    from opentrader.surfaces.web import login_key
+
+    path = tmp_path / "home" / "ui.key"
+    key, note = login_key(path)
+    assert len(key) >= 32 and "saved in" in note
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert login_key(path) == (key, "")  # the next run: same key, nothing to say
+    rotated, note = login_key(path, new=True)
+    assert rotated != key and "new login key" in note and login_key(path)[0] == rotated
+    os.chmod(path, 0o644)  # readable by others: not used
+    loose, note = login_key(path)
+    assert loose != rotated and "read by others" in note
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path.write_text("short")
+    os.chmod(path, 0o600)
+    assert "didn't hold a key" in login_key(path)[1]
+    path.unlink()
+    path.symlink_to(tmp_path / "elsewhere")
+    assert "a link" in login_key(path)[1] and not path.is_symlink()
+    assert [p.name for p in path.parent.iterdir()] == ["ui.key"]  # no temp files left
+
+
+def test_ui_uses_the_saved_key(monkeypatch, tmp_path, isolated_home, capsys):
+    from opentrader.surfaces import web as web_module
+
+    started = []
+
+    class Server:
+        def __init__(self, app, port):
+            self.app = app
+            self.login_url = f"http://127.0.0.1:{port}/login?key={app.key}"
+            started.append(app.key)
+
+        def start(self):
+            raise KeyboardInterrupt  # stop at once
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(web_module, "WebServer", Server)
+    argv = ["ui", "--journal", str(tmp_path / "j.db"), "--no-browser", "--no-signals"]
+    for extra in ([], [], ["--new-key"]):
+        try:
+            cli.main([*argv, *extra])
+        except KeyboardInterrupt:
+            pass
+    assert started[0] == started[1] != started[2]
+    assert (isolated_home / "ui.key").read_text().strip() == started[2]
+    out = capsys.readouterr().out
+    assert "made a new login key" in out
