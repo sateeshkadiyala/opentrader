@@ -24,6 +24,7 @@ from ..core.crypto import floor_quantity
 from ..core.models import (
     Account,
     AssetClass,
+    Instrument,
     OptionRight,
     Order,
     OrderIntent,
@@ -243,6 +244,28 @@ class RiskContext:
         held = self.held_quantity(self.intent.instrument.symbol)
         return held == 0 or (held > 0) == (self.intent.side is Side.BUY)
 
+    def reduces(self) -> bool:
+        """Whether the order only shrinks a position: against what is held, and for no more
+        than is held less what open orders on the same side already take off it. Such an order
+        can't open or grow anything, whatever it is worth."""
+        if self.opens():
+            return False
+        i = self.intent
+        held = abs(self.held_quantity(i.instrument.symbol))
+        return i.quantity <= held - self.pending(i.instrument.symbol, i.side)
+
+    def pending(self, symbol: str, side: Side) -> Decimal:
+        """What open orders on this side of `symbol` would still fill. A bracket's stop and
+        target legs count once: when one fills, the other is cancelled."""
+        legs: dict[str, Decimal] = {}
+        for o in self.open_orders:
+            if o.intent.instrument.symbol == symbol and o.intent.side is side:
+                group = o.parent_id or o.order_id
+                legs[group] = max(
+                    legs.get(group, Decimal(0)), o.intent.quantity - o.filled_quantity
+                )
+        return sum(legs.values(), Decimal(0))
+
     def held(self, symbol: str) -> Position | None:
         return next((p for p in self.positions if p.instrument.symbol == symbol), None)
 
@@ -369,6 +392,10 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         band = limits.option_price_band_pct
         if q.bid and q.ask and q.ask >= q.bid:
             ref = (q.bid + q.ask) / 2
+    if (limit < ref) if i.side is Side.BUY else (limit > ref):
+        # a resting limit (a target, a buy below the market) fills only at its price or better,
+        # so the band, which catches a typo that would trade at once, doesn't apply
+        return CheckResult("price", True, f"limit {limit} rests away from the quote {ref}")
     off = abs(limit - ref) / ref * 100
     if off > band:
         return CheckResult(
@@ -459,6 +486,9 @@ def check_order_notional(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     notional = ctx.notional
     if notional is None:
         return CheckResult("order_notional", False, "cannot value the order without a price")
+    if ctx.reduces():
+        # closing a position worth more than the cap (or protecting it with a stop) must work
+        return CheckResult("order_notional", True, f"{_money(notional)}; only reduces a position")
     if notional > limits.max_order_notional:
         return CheckResult(
             "order_notional",
@@ -634,24 +664,33 @@ def check_open_positions(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
-    """Options only: no expired contracts, no new positions on expiry day unless allowed, no
-    flipping a position through zero, and writing only covered calls and cash-secured puts."""
+    """Options: no expired contracts, no new positions on expiry day unless allowed, no
+    flipping a position through zero, and writing only covered calls and cash-secured puts.
+    Shares: no sale of the shares that cover written calls."""
     option = ctx.intent.instrument.option
-    if option is None:
-        return CheckResult("option", True, "not an option")
     i = ctx.intent
+    if option is None:
+        if i.side is Side.SELL and i.instrument.asset_class is AssetClass.EQUITY:
+            return _keeps_calls_covered(ctx)
+        return CheckResult("option", True, "not an option")
     today = ctx.now.astimezone(MARKET_TZ).date()
     expiry = expiry_date(option)
     if expiry < today:
         return CheckResult("option", False, f"the contract expired on {expiry}")
     held = ctx.held_quantity(i.instrument.symbol)
     if not ctx.opens():
-        if i.quantity > abs(held):
+        if not ctx.reduces():
+            pending = ctx.pending(i.instrument.symbol, i.side)
+            most = (
+                f"{max(abs(held) - pending, 0):f}, as {pending:f} are on open orders to close"
+                if pending
+                else "that many"
+            )
             return CheckResult(
                 "option",
                 False,
-                f"holding {abs(held):f} contracts; {i.side.value} at most that many to close "
-                "(an order can't close and open at once)",
+                f"holding {abs(held):f} contracts; {i.side.value} at most {most} to close (an "
+                "order can't close and open at once)",
             )
         return CheckResult("option", True, f"closes {i.quantity:f} of {abs(held):f} contracts")
     if expiry == today and not limits.allow_same_day_expiry:
@@ -666,32 +705,12 @@ def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     if not limits.allow_covered_options:
         return CheckResult("option", False, "writing options is turned off (allow_covered_options)")
     mult = ctx.multiplier
-    shorts = [
-        p
-        for p in ctx.positions
-        if p.instrument.option is not None
-        and p.quantity < 0
-        and p.instrument.option.underlying == option.underlying
-        and p.instrument.option.right is option.right
-    ]
-    open_writes = [
-        o
-        for o in ctx.open_orders
-        if o.intent.side is Side.SELL
-        and o.intent.instrument.option is not None
-        and o.intent.instrument.option.underlying == option.underlying
-        and o.intent.instrument.option.right is option.right
-        and ctx.held_quantity(o.intent.instrument.symbol) <= 0
-    ]
+    written = _written(ctx, option.underlying, option.right)
     if option.right is OptionRight.CALL:
+        # shares an open sell (a stop, a target) would take can't cover a call as well
         shares = ctx.held_quantity(option.underlying)
-        covering = sum((-p.quantity * multiplier(p.instrument) for p in shorts), Decimal(0)) + sum(
-            (
-                (o.intent.quantity - o.filled_quantity) * multiplier(o.intent.instrument)
-                for o in open_writes
-            ),
-            Decimal(0),
-        )
+        shares -= ctx.pending(option.underlying, Side.SELL)
+        covering = sum((n * multiplier(inst) for inst, n in written), Decimal(0))
         free = shares - covering
         need = i.quantity * mult
         if need > free:
@@ -703,14 +722,67 @@ def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
             )
         return CheckResult("option", True, f"covered by {need:f} shares of {option.underlying}")
     need = option.strike * mult * i.quantity
-    if need > ctx.account.buying_power:
+    # Cash, not margin buying power, and less what puts already written hold back. (A broker
+    # whose buying power already sets that cash aside, as paper does, is the lower figure.)
+    held_back = sum(
+        (inst.option.strike * multiplier(inst) * n for inst, n in written if inst.option),
+        Decimal(0),
+    )
+    free = min(ctx.account.buying_power, ctx.account.cash - held_back)
+    if need > free:
+        also = f" after {_money(held_back)} for puts already written" if held_back else ""
         return CheckResult(
             "option",
             False,
-            f"a cash-secured put needs {_money(need)} set aside; buying power is "
-            f"{_money(ctx.account.buying_power)} (naked puts are never allowed)",
+            f"a cash-secured put needs {_money(need)} set aside; {_money(max(free, 0))} of cash "
+            f"is free{also} (naked puts are never allowed)",
         )
     return CheckResult("option", True, f"secured by {_money(need)} of cash")
+
+
+def _written(
+    ctx: RiskContext, underlying: str, right: OptionRight
+) -> list[tuple[Instrument, Decimal]]:
+    """The calls or puts on `underlying` written: short contracts held, and open sells of
+    contracts not held (sells to open), with how many of each."""
+    out: list[tuple[Instrument, Decimal]] = []
+    for p in ctx.positions:
+        o = p.instrument.option
+        if o is not None and p.quantity < 0 and o.underlying == underlying and o.right is right:
+            out.append((p.instrument, -p.quantity))
+    for order in ctx.open_orders:
+        i = order.intent
+        o = i.instrument.option
+        if (
+            i.side is Side.SELL
+            and o is not None
+            and o.underlying == underlying
+            and o.right is right
+            and ctx.held_quantity(i.instrument.symbol) <= 0
+        ):
+            out.append((i.instrument, i.quantity - order.filled_quantity))
+    return out
+
+
+def _keeps_calls_covered(ctx: RiskContext) -> CheckResult:
+    """A sale of shares that cover written calls would leave those calls naked."""
+    i = ctx.intent
+    symbol = i.instrument.symbol
+    calls = sum(
+        (n * multiplier(inst) for inst, n in _written(ctx, symbol, OptionRight.CALL)), Decimal(0)
+    )
+    if not calls:
+        return CheckResult("option", True, "not an option")
+    left = ctx.held_quantity(symbol) - ctx.pending(symbol, Side.SELL) - i.quantity
+    if left < calls:
+        return CheckResult(
+            "option",
+            False,
+            f"{calls:f} shares of {symbol} cover written calls; this sale would leave "
+            f"{max(left, Decimal(0)):f} after open sells (buy the calls back first; naked calls "
+            "are never allowed)",
+        )
+    return CheckResult("option", True, f"leaves {left:f} shares for {calls:f} of written calls")
 
 
 def check_options_exposure(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
@@ -768,6 +840,8 @@ def check_daily_loss(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     start = ctx.start_of_day_equity
     if ctx.intent.side is Side.SELL or not start:
         return CheckResult("daily_loss", True)
+    if ctx.reduces():
+        return CheckResult("daily_loss", True, "buys back a short")
     loss_pct = (start - ctx.account.equity) / start * 100
     if loss_pct >= limits.max_daily_loss_pct:
         return CheckResult(

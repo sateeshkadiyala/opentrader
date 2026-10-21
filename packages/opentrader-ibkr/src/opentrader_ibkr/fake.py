@@ -7,6 +7,11 @@ Orders sent with transmit=False wait for the order that transmits them, as TWS d
 bracket: the legs stay PreSubmitted until the buy fills, and when one leg fills the other is
 canceled. Resting orders are re-checked whenever trades are listed. Options are prices keyed
 by OCC symbol and cost 100 times their price.
+
+Like TWS, it reports a portfolio only for the account subscribed with reqAccountUpdates
+(ib_async subscribes on connect only when the login manages a single account or `account=`
+is passed), and lists only this client id's orders until reqAllOpenOrders fetches the open
+orders of every client.
 """
 
 from __future__ import annotations
@@ -62,10 +67,17 @@ class FakeIB:
         self._ids = itertools.count(1)
         self.client = _Client(self._ids)
         self._perm = itertools.count(900001)
+        self.subscribed = ""  # the account reqAccountUpdates streams portfolio items for
+        self._shared: set[int] = set()  # other clients' trades fetched by reqAllOpenOrders
 
     # -- connection ----------------------------------------------------------------------
     async def connectAsync(  # noqa: N802
-        self, host: str = "127.0.0.1", port: int = 7497, clientId: int = 1, timeout: float = 4
+        self,
+        host: str = "127.0.0.1",
+        port: int = 7497,
+        clientId: int = 1,
+        timeout: float = 4,
+        account: str = "",
     ) -> FakeIB:
         await asyncio.sleep(0)
         if self.refuse:
@@ -74,13 +86,22 @@ class FakeIB:
             raise TimeoutError()
         self.connected, self.client_id, self.port = True, clientId, port
         self.connects += 1
+        if not account and len(self.accounts) == 1:  # as ib_async's connectAsync does
+            account = self.accounts[0]
+        self.subscribed = account
         return self
+
+    async def reqAccountUpdatesAsync(self, account: str) -> None:  # noqa: N802
+        await asyncio.sleep(0)
+        self.subscribed = account
 
     def isConnected(self) -> bool:  # noqa: N802
         return self.connected
 
     def disconnect(self) -> None:
         self.connected = False
+        self.subscribed = ""
+        self._shared.clear()
 
     def managedAccounts(self) -> list[str]:  # noqa: N802
         return list(self.accounts)
@@ -103,6 +124,8 @@ class FakeIB:
         return out
 
     def portfolio(self, account: str = "") -> list[PortfolioItem]:
+        if not self.subscribed or (account and account != self.subscribed):
+            return []
         out = []
         for symbol, (qty, avg) in sorted(self.positions.items()):
             price = self.prices[symbol]
@@ -116,7 +139,7 @@ class FakeIB:
                     float(avg * mult),  # IBKR's average cost is per contract for options
                     0.0,
                     0.0,
-                    account or self.accounts[0],
+                    self.subscribed,
                 )
             )
         return out
@@ -139,7 +162,24 @@ class FakeIB:
 
     def trades(self) -> list[Trade]:
         self._work()
-        return list(self._trades)
+        return [
+            t for t in self._trades if t.order.clientId == self.client_id or id(t) in self._shared
+        ]
+
+    async def reqAllOpenOrdersAsync(self) -> list[Trade]:  # noqa: N802
+        await asyncio.sleep(0)
+        self._work()
+        fresh = [t for t in self._trades if t.orderStatus.status not in OrderStatus.DoneStates]
+        self._shared.update(id(t) for t in fresh)
+        return fresh
+
+    def place_from_client(self, client_id: int, contract: Any, order: Any) -> Trade:
+        """An order placed by another API client or by hand in TWS (client id 0)."""
+        mine, self.client_id = self.client_id, client_id
+        try:
+            return self.placeOrder(contract, order)
+        finally:
+            self.client_id = mine
 
     def placeOrder(self, contract: Any, order: Any) -> Trade:  # noqa: N802
         order.orderId = order.orderId or next(self._ids)

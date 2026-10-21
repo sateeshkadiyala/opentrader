@@ -357,3 +357,49 @@ def test_riskfile_says_which_changes_loosen():
     ):
         new = dataclasses.replace(now, **{name: value})
         assert _looser(now, name, new) is looser, (name, value)
+
+
+def test_orders_that_only_reduce_skip_the_per_order_cap():
+    held = Position("paper:main", AAPL, D("300"), D("100"), D("30000"))
+    close = ctx(intent(side=Side.SELL, qty="300"), positions=[held])  # $30,000 sell
+    assert "order_notional" not in failures(close)
+    # selling more than is held opens a short: capped as usual
+    assert "order_notional" in failures(ctx(intent(side=Side.SELL, qty="301"), positions=[held]))
+    # an open sell of the same shares already takes them: a second one could go short
+    resting = Order("o1", intent(side=Side.SELL, qty="300", limit=101), OrderStatus.OPEN)
+    again = ctx(intent(side=Side.SELL, qty="300"), positions=[held], open_orders=[resting])
+    assert "over the $10,000.00" in failures(again)["order_notional"]
+    # a bracket's stop and target legs take the shares once
+    legs = [
+        dataclasses.replace(
+            resting,
+            order_id=leg,
+            parent_id="buy1",
+            intent=intent(side=Side.SELL, qty="100", limit=101),
+        )
+        for leg in ("stop1", "target1")
+    ]
+    rest = ctx(intent(side=Side.SELL, qty="200"), positions=[held], open_orders=legs)
+    assert "order_notional" not in failures(rest)
+    assert "order_notional" in failures(
+        dataclasses.replace(rest, intent=intent(side=Side.SELL, qty="201"))
+    )
+
+
+def test_daily_loss_lets_a_short_be_bought_back_but_no_more():
+    down = dict(equity="96000", start_of_day_equity=D("100000"))
+    short = Position("paper:main", AAPL, D("-10"), D("100"), D("-1000"))
+    assert "daily_loss" not in failures(ctx(intent(qty="10"), positions=[short], **down))
+    assert "daily_loss" in failures(ctx(intent(qty="11"), positions=[short], **down))
+    cover = Order("o1", intent(qty="10", limit=99), OrderStatus.OPEN)
+    twice = ctx(intent(qty="10"), positions=[short], open_orders=[cover], **down)
+    assert "daily_loss" in failures(twice)
+
+
+def test_the_price_band_only_catches_limits_that_would_trade_at_once():
+    held = Position("paper:main", AAPL, D("10"), D("90"), D("900"))
+    target = ctx(intent(side=Side.SELL, limit=120), positions=[held])  # a target 20% up
+    assert "price" not in failures(target)
+    assert "band" in failures(ctx(intent(side=Side.SELL, limit=80), positions=[held]))["price"]
+    assert "price" not in failures(ctx(intent(limit=80)))  # a buy waiting 20% down
+    assert "band" in failures(ctx(intent(limit=120)))["price"]

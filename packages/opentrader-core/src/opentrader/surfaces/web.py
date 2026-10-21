@@ -455,11 +455,11 @@ class WebApp:
         if not self._local_host(headers.get("host", "")):
             return Response(403, "this UI only answers to 127.0.0.1 or localhost")
         if url.path == "/login":
-            if hmac.compare_digest(query.get("key", ""), self.key):
-                cookie = f"{COOKIE}={self.key}; HttpOnly; SameSite=Strict; Path=/"
+            if _same(query.get("key", ""), self.key):
+                cookie = f"{self.cookie}={self.key}; HttpOnly; SameSite=Strict; Path=/"
                 return Response(303, "", (("Location", "/"), ("Set-Cookie", cookie)))
             return Response(401, _page("Locked", _LOCKED))
-        if not hmac.compare_digest(_cookie(headers.get("cookie", "")), self.key):
+        if not _same(_cookie(headers.get("cookie", ""), self.cookie), self.key):
             return Response(401, _page("Locked", _LOCKED))
         if method == "GET":
             # which theme button shows as chosen (the cookie, never the address)
@@ -482,6 +482,12 @@ class WebApp:
             note = parse_qs(urlsplit(location).query).get("msg", [""])[-1]
             return Response(200, json.dumps({"msg": note}), (), "application/json")
         return resp
+
+    @property
+    def cookie(self) -> str:
+        """The login cookie's name. Browsers keep cookies per host, not per port, so a second
+        UI on another port has its own: one login never replaces, or sees, the other's key."""
+        return f"{COOKIE}_{self.port}" if self.port else COOKIE
 
     def _local_host(self, host: str) -> bool:
         name, _, port = host.rpartition(":") if ":" in host else (host, "", "")
@@ -763,7 +769,7 @@ class WebApp:
             except ValueError as exc:
                 preview = Preview(error=str(exc))
             else:
-                preview = self.trading.preview(intent, risk)
+                preview = self.trading.preview(intent, risk, [o.order_id for o in cancels])
         draft = Draft(page, kind, preview, typed, title, datetime.now(UTC), cancels, replaced)
         token = _remember(self._drafts, draft)
         return _back(f"/symbol?s={page}&review={token}", "")
@@ -941,15 +947,15 @@ class WebApp:
 
     def _confirm_risk(self, form: dict[str, str]) -> Response:
         token = form.get("review", "")[:40]
-        plan = self._risk_reviews.get(token)
+        plan = self._risk_reviews.pop(token, None)  # one save per review, even on a double click
         if plan is None:
             return _back("/settings/risk", "That change is gone. Make it again.")
         if form.get("confirm") != "1":
+            self._risk_reviews[token] = plan  # still under review: tick the box and save again
             return _back(
                 f"/settings/risk?review={token}",
                 "Nothing saved: tick the box to loosen these limits.",
             )
-        del self._risk_reviews[token]
         return self._write_risk(plan)
 
     def _write_risk(self, plan: riskfile.RiskPlan) -> Response:
@@ -1563,8 +1569,7 @@ class WebApp:
         # dates become id bounds (events are recorded in time order), so every page is a
         # walk down the primary key, or the symbol index, however long the journal is
         low, high = f.bounds(self.journal)
-        newer = query.get("newer", "")
-        older = query.get("older", "")
+        newer, older = (_event_id(query.get(k, "")) for k in ("newer", "older"))
         args: dict[str, Any] = {
             "kind": f.kind,
             "symbol": f.symbol,
@@ -2785,9 +2790,26 @@ _SCRIPT = r"""(() => {
     stop.textContent = stopping ? "Stopping" : "Stop";
   }
 
+  // a form on the page the user changed and hasn't sent (a ticked Real money box, a typed
+  // price): a refresh would put it back as it was
+  function edited(root) {
+    for (const el of root.querySelectorAll("input, textarea, select")) {
+      if (el.type === "checkbox" || el.type === "radio") {
+        if (el.checked !== el.defaultChecked) return true;
+      } else if (el.tagName === "SELECT") {
+        // with no option marked selected, the first one shows
+        const opts = [...el.options], marked = opts.some((o) => o.defaultSelected);
+        if (opts.some((o, i) => o.selected !== (marked ? o.defaultSelected : i === 0))) {
+          return true;
+        }
+      } else if (el.type !== "hidden" && el.value !== el.defaultValue) return true;
+    }
+    return false;
+  }
+
   async function refreshCenter() {
     refreshed = Date.now();
-    if (!center || center.contains(document.activeElement)) return;
+    if (!center || center.contains(document.activeElement) || edited(center)) return;
     try {
       const r = await fetch(location.pathname + location.search, {headers});
       if (!r.ok) return;
@@ -4492,6 +4514,12 @@ def _key_tone(where: str) -> str:
     return "bad" if where.startswith(("not set", "not installed")) else "good"
 
 
+def _event_id(text: str) -> str:
+    """A journal id from the address, or "": ASCII digits, few enough for SQLite (isdigit()
+    also takes "²", and int() then fails or overflows the query)."""
+    return text if re.fullmatch(r"[0-9]{1,18}", text) else ""
+
+
 def _remember(store: dict[str, Any], value: Any, keep: int = 20) -> str:
     """Keep `value` under a new token, and only the newest `keep` of them."""
     token = secrets.token_urlsafe(9)
@@ -4714,6 +4742,11 @@ def _price(text: str | None) -> Decimal | None:
     if value <= 0 or value > 1_000_000:
         raise ValueError(f"{text} is not a usable price")
     return value
+
+
+def _same(given: str, key: str) -> bool:
+    """`given` is the key, compared in constant time; any text, non-ASCII included."""
+    return hmac.compare_digest(given.encode("utf-8", "surrogatepass"), key.encode())
 
 
 def _cookie(header: str, wanted: str = COOKIE) -> str:

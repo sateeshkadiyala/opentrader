@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -283,11 +284,15 @@ class ChatStore:
     def save(self, data: dict[str, Any]) -> None:
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.folder / f"{data['id']}.json"
-        tmp = path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, default=str)
-        os.replace(tmp, path)
+        # a temporary file of its own (mode 0600): two saves at once can't write into one
+        fd, tmp = tempfile.mkstemp(dir=self.folder, prefix=f".{data['id']}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f, default=str)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def delete(self, chat_id: str) -> None:
         if CHAT_ID.match(chat_id):
@@ -644,12 +649,12 @@ class WebChat:
                 self._add(*line)
 
     def _ask(self, text: str, card: dict[str, str] | None = None) -> bool:
-        if self._stop:
-            return False
         ask_id = secrets.token_hex(8)
         event = threading.Event()
         answer: list[bool] = []
         with self._lock:
+            if self._stop:  # under the lock: a Stop between a check and the ask would miss it
+                return False
             self._asks[ask_id] = (event, answer)
             entry = self._add("ask", text, ask_id)
             entry.card = card

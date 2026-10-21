@@ -72,6 +72,7 @@ ORDER_TYPES = {"MKT": OrderType.MARKET, "LMT": OrderType.LIMIT, "STP": OrderType
 ORDER_TYPES.update({"STP LMT": OrderType.STOP_LIMIT})
 IB_TYPES = {v: k for k, v in ORDER_TYPES.items()}
 LEG_SUFFIXES = ("/stop", "/target")
+DONE_STATES = ("Filled", "Cancelled", "ApiCancelled", "Inactive")
 
 
 class IbkrError(RuntimeError):
@@ -201,6 +202,7 @@ class IbkrAdapter:
         self.mode = mode
         self._ib = self._loop.run(ib_factory)
         self._lock = threading.Lock()
+        self.account_id = ""
         self._connect()
         accounts = list(self._call(lambda: self._ib.managedAccounts()))
         live = [a for a in accounts if not a.startswith(PAPER_PREFIXES)]
@@ -220,6 +222,10 @@ class IbkrAdapter:
             self.close()
             raise IbkrError(f"account {account} isn't one this login manages ({accounts})")
         self.account_id = account or accounts[0]
+        if len(accounts) > 1:
+            # ib_async streams portfolio items only for a subscribed account, and subscribes
+            # by itself on connect only when the login manages a single account.
+            self._call(lambda: self._ib.reqAccountUpdatesAsync(self.account_id))
 
     # -- plumbing ------------------------------------------------------------------------
     def _connect(self) -> None:
@@ -230,7 +236,11 @@ class IbkrAdapter:
             try:
                 self._loop.run(
                     lambda cid=client_id: self._ib.connectAsync(
-                        self._host, self._port, clientId=cid, timeout=CONNECT_TIMEOUT
+                        self._host,
+                        self._port,
+                        clientId=cid,
+                        timeout=CONNECT_TIMEOUT,
+                        account=self.account_id,  # "" on the first connect
                     ),
                     CONNECT_TIMEOUT + 5,
                 )
@@ -300,8 +310,26 @@ class IbkrAdapter:
             out.append(Position(self.account_ref, inst, qty, avg, _dec(item.marketValue)))
         return out
 
+    def _trades(self) -> list[Any]:
+        """This connection's orders plus the open orders of every other client on the login
+        (TWS itself, the web UI's or signal loop's connection): ib_async keeps only its own
+        client's orders in sync. Another client's order that is no longer open is left out,
+        since its last status here is stale."""
+
+        async def fetch() -> list[Any]:
+            fresh = {id(t) for t in await self._ib.reqAllOpenOrdersAsync()}
+            return [
+                t
+                for t in self._ib.trades()
+                if t.order.clientId == self._client_id
+                or id(t) in fresh
+                or t.orderStatus.status in DONE_STATES
+            ]
+
+        return self._call(fetch)
+
     def orders(self, status: OrderStatus | None = None) -> list[Order]:
-        trades = self._call(lambda: list(self._ib.trades()))
+        trades = self._trades()
         by_ib_id = {(t.order.clientId, t.order.orderId): t for t in trades}
         out = []
         for trade in trades:
@@ -407,12 +435,15 @@ class IbkrAdapter:
         return trade
 
     def cancel(self, order_id: str) -> Order:
-        trades = self._call(lambda: list(self._ib.trades()))
+        """Cancel an order. One another client placed can be canceled only from client id 0
+        (TWS's own orders) or the master client id set in TWS's API settings; IBKR refuses it
+        otherwise and the order stays open."""
+        trades = self._trades()
         by_ib_id = {(t.order.clientId, t.order.orderId): t for t in trades}
         trade = next((t for t in trades if _order_id(t) == order_id), None)
         if trade is None:
             raise LookupError(f"no IBKR order {order_id!r}")
-        if trade.orderStatus.status not in ("Filled", "Cancelled", "ApiCancelled", "Inactive"):
+        if trade.orderStatus.status not in DONE_STATES:
 
             async def cancel() -> None:
                 self._ib.cancelOrder(trade.order)

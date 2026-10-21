@@ -53,12 +53,12 @@ def app(tmp_path, snapshot=None, place=None):
 
 
 def get(web, path, cookie=True, **headers):
-    h = {**HOST, **({"cookie": "opentrader_ui=k3y"} if cookie else {}), **headers}
+    h = {**HOST, **({"cookie": "opentrader_ui_8700=k3y"} if cookie else {}), **headers}
     return web.handle("GET", path, h)
 
 
 def post(web, path, body, **headers):
-    h = {**HOST, "cookie": "opentrader_ui=k3y", **headers}
+    h = {**HOST, "cookie": "opentrader_ui_8700=k3y", **headers}
     return web.handle("POST", path, h, body.encode())
 
 
@@ -90,15 +90,29 @@ def test_only_the_login_link_opens_it(tmp_path):
     cookie = dict(resp.headers)["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
     assert get(web, "/").status == 200
-    assert web.handle("GET", "/", {**HOST, "cookie": "opentrader_ui=nope"}).status == 401
+    assert web.handle("GET", "/", {**HOST, "cookie": "opentrader_ui_8700=nope"}).status == 401
+
+
+def test_the_login_cookie_is_for_this_port_and_any_key_text_is_a_401(tmp_path):
+    web, _, _ = app(tmp_path)
+    cookie = dict(get(web, "/login?key=k3y", cookie=False).headers)["Set-Cookie"]
+    assert cookie.startswith("opentrader_ui_8700=k3y;")
+    # another UI's cookie (another port) is not this one's
+    assert web.handle("GET", "/", {**HOST, "cookie": "opentrader_ui_8701=k3y"}).status == 401
+    assert get(web, "/login?key=%C3%A9", cookie=False).status == 401
+    assert web.handle("GET", "/", {**HOST, "cookie": "opentrader_ui_8700=\u00e9"}).status == 401
 
 
 def test_other_hosts_are_refused(tmp_path):
     web, _, _ = app(tmp_path)
     for host in ("evil.example:8700", "127.0.0.1:9999", "192.168.1.5:8700", ""):
-        assert web.handle("GET", "/", {"host": host, "cookie": "opentrader_ui=k3y"}).status == 403
+        assert (
+            web.handle("GET", "/", {"host": host, "cookie": "opentrader_ui_8700=k3y"}).status == 403
+        )
     assert (
-        web.handle("GET", "/", {"host": "localhost:8700", "cookie": "opentrader_ui=k3y"}).status
+        web.handle(
+            "GET", "/", {"host": "localhost:8700", "cookie": "opentrader_ui_8700=k3y"}
+        ).status
         == 200
     )
     resp = post(web, "/halt", "", origin="https://evil.example")
@@ -438,6 +452,19 @@ def test_agent_markdown_is_formatted_and_safe():
     assert render("snake_case and 2*3*4") == "<p>snake_case and 2*3*4</p>"
 
 
+def test_a_code_span_in_a_link_cannot_add_attributes():
+    from opentrader.surfaces.markdown import inline
+
+    html = inline('[x](https://a/`" style="position:fixed;inset:0" x=`)')
+    # not a link: the address is shown as text, its code span as code
+    assert html == '[x](https://a/<code>" style="position:fixed;inset:0" x=</code>)'
+    link = inline("[**b** `c`](https://a/_x_y)")
+    assert (
+        link.startswith('<a href="https://a/_x_y" ') and "<strong>b</strong> <code>c</code>" in link
+    )
+    assert inline("a \x005\x00 b") == "a 5 b"  # a stray placeholder is dropped, not an error
+
+
 def test_ticket_card_parts():
     from opentrader.core import Instrument, OrderIntent, OrderType, Side
     from opentrader.governance import RiskReport, Ticket
@@ -724,6 +751,26 @@ def test_close_and_cancel_on_the_paper_broker(monkeypatch, tmp_path):
     assert approvals[-1]["approved_by"] == "web:local"
     assert web.close("ABC") == "You don't hold ABC."
     assert web.cancel("nope").startswith("Not cancelled")
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_a_blocked_close_keeps_the_positions_stop(monkeypatch, tmp_path):
+    from opentrader.models import AssistantTurn, ToolCall
+
+    args = {"symbol": "ABC", "side": "buy", "quantity": 4, "rationale": "t", "stop_loss": 9}
+    turns = [AssistantTurn(None, (ToolCall("c1", "propose_order", args, ""),)), AssistantTurn("")]
+    web, journal = ui(monkeypatch, tmp_path, turns, str(tmp_path / "paper.json"))
+    web.chat.send("buy 4 abc with a stop at 9")
+    assert wait_for(lambda: asks(web))
+    web.chat.answer(asks(web)[0].ask_id, True)
+    web.chat.join(5)
+    cli.halt_path().parent.mkdir(parents=True, exist_ok=True)
+    cli.halt_path().touch()
+    message = web.close("ABC")
+    assert "kill_switch" in message and "no stop" not in message
+    latest = {e.order_id: e.payload["order"] for e in journal.events(kind="order")}
+    [stop] = [o for o in latest.values() if o["intent"]["order_type"] == "stop"]
+    assert stop["status"] == "open"
 
 
 # -- the signal loop ----------------------------------------------------------------------
@@ -1051,13 +1098,94 @@ def test_a_bad_content_length_gets_a_400(tmp_path, length):
     try:
         head = (
             f"POST /halt HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n"
-            f"Cookie: opentrader_ui=k3y\r\nContent-Length: {length}\r\n\r\n"
+            f"Cookie: opentrader_ui_8700=k3y\r\nContent-Length: {length}\r\n\r\n"
         )
         reply = raw_request(server, head.encode())
         assert reply.startswith(b"HTTP/1.0 400") or reply.startswith(b"HTTP/1.1 400")
         assert not (tmp_path / "HALT").exists()
     finally:
         server.stop()
+
+
+def test_a_chat_save_uses_its_own_temporary_file(tmp_path):
+    from opentrader.surfaces.chat import ChatStore
+
+    store = ChatStore(tmp_path / "chats")
+    (tmp_path / "chats").mkdir()
+    (tmp_path / "chats" / "abcdef012345.tmp").mkdir()  # another save's fixed name, say
+    store.save({"id": "abcdef012345", "title": "t"})
+    assert store.load("abcdef012345")["title"] == "t"
+    assert sorted(p.name for p in (tmp_path / "chats").iterdir()) == [
+        "abcdef012345.json",
+        "abcdef012345.tmp",
+    ]
+
+
+def test_a_stop_just_before_an_ask_declines_it_at_once(tmp_path):
+    import threading
+    import time
+
+    from opentrader.surfaces.chat import ChatStore, WebChat
+
+    chat = WebChat(lambda c: None, str, store=ChatStore(tmp_path / "chats"), wait=5)
+    real = chat._lock
+
+    class StopLands:
+        """Stop takes the lock right before the ask does."""
+
+        def __enter__(self):
+            real.acquire()
+            chat._stop = True
+            return self
+
+        def __exit__(self, *exc):
+            real.release()
+
+    chat._lock = StopLands()
+    start = time.monotonic()
+    assert (
+        chat.ask_tool(type("S", (), {"name": "x"})(), type("C", (), {"arguments": {}})()) is False
+    )
+    assert time.monotonic() - start < 1 and isinstance(real, type(threading.Lock()))
+
+
+def test_the_page_refresh_keeps_a_form_being_filled_in():
+    from opentrader.surfaces.web import _SCRIPT
+
+    check = _SCRIPT.split("async function refreshCenter()")[1].split("\n")[2]
+    assert "edited(center)" in check and "return" in check
+    assert "el.checked !== el.defaultChecked" in _SCRIPT  # the Real money box
+    assert "el.value !== el.defaultValue" in _SCRIPT
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_the_price_poll_reads_the_previous_close_again_on_a_new_day(monkeypatch, tmp_path):
+    from datetime import timedelta, timezone
+
+    from opentrader.core import Bar
+
+    def ny(day, hour, minute=0):
+        return datetime(2026, 10, day, hour, minute, tzinfo=timezone(timedelta(hours=-4)))
+
+    class Feed:
+        now = ny(20, 9)  # Tuesday before the open: the last trade was Monday's close
+
+        def quote(self, inst):
+            ts = ny(19, 16) if self.now < ny(20, 9, 30) else self.now
+            return Quote(inst, D(105), D(105), D(105), ts)
+
+        def bars(self, inst, tf, start, end):
+            closes = [(15, 95), (16, 100), (19, 105)] + (
+                [(20, 110)] if self.now >= ny(20, 9, 30) else []
+            )
+            return [Bar(inst, tf, ny(d, 0), D(c), D(c), D(c), D(c), D(1)) for d, c in closes]
+
+    web, _ = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    feed = Feed()
+    monkeypatch.setattr(cli.UiConnectors, "get", lambda self: (feed, None))
+    assert web.live_quote("ABC").prev_close == D(100)
+    feed.now = ny(20, 9, 45)  # the open: Monday's 105 is the previous close now
+    assert web.live_quote("ABC").prev_close == D(105)
 
 
 def test_the_empty_chat_list_lines_up(tmp_path):
@@ -1657,6 +1785,36 @@ def test_loosening_a_risk_limit_shows_the_change_and_wants_the_box(tmp_path):
     assert "is gone" in location(post(web, "/settings/risk/confirm", f"review={token}&confirm=1"))
 
 
+def test_two_confirms_of_one_risk_review_save_once(tmp_path):
+    web, journal, _ = risk_app(tmp_path)
+    token = location(post(web, "/settings/risk/save", "max_position_pct=40")).split("review=")[1]
+    replies = []
+
+    class Racing(dict):
+        """The second click arrives while the first has just read the review."""
+
+        def _race(self):
+            if not replies:
+                replies.append("racing")
+                replies[0] = location(post(web, "/settings/risk/confirm", body))
+
+        def get(self, *args):
+            value = super().get(*args)
+            self._race()
+            return value
+
+        def pop(self, *args):
+            value = super().pop(*args)
+            self._race()
+            return value
+
+    body = f"review={token}&confirm=1"
+    web._risk_reviews = Racing(web._risk_reviews)
+    first = location(post(web, "/settings/risk/confirm", body))
+    assert sorted("Saved to" in r for r in (first, *replies)) == [False, True]
+    assert len(journal.events(kind="risk_changed")) == 1
+
+
 def test_risk_edits_keep_the_hard_caps_and_live_stays_cli_only(tmp_path):
     from opentrader.governance import RiskLimits
 
@@ -2033,6 +2191,27 @@ def test_add_and_change_a_stop_on_the_paper_broker(monkeypatch, tmp_path):
 
 
 @pytest.mark.usefixtures("old_quotes_ok")
+def test_stops_and_closes_of_a_position_over_the_per_order_cap(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    for _ in range(2):  # 1,904 shares at 10.50, about $20,000, over the $10,000 an order
+        post(web, "/trade/confirm", f"review={review_token(ticket(web, quantity='952'))}")
+    form = "kind=exit&page=ABC&what=stop&order=&price=9"
+    text = flash(
+        post(web, "/trade/confirm", f"review={review_token(post(web, '/trade/preview', form))}")
+    )
+    assert "Order to sell 1904 ABC (stop 9) is open." in text, text
+    _, orders = paper_orders(tmp_path)
+    [old] = [o for o in orders if o.status.value == "open"]
+    form = f"kind=exit&page=ABC&what=stop&order={old.order_id}&price=9.75"
+    text = flash(
+        post(web, "/trade/confirm", f"review={review_token(post(web, '/trade/preview', form))}")
+    )
+    assert "(stop 9.75) is open. It replaces" in text, text
+    message = web.close("ABC")
+    assert message.startswith("Closing ABC: order") and "Cancelled its 1 exit order" in message
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
 def test_a_new_stop_for_a_bracket_cancels_both_legs_and_says_so(monkeypatch, tmp_path):
     web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
     fields = {"quantity": "4", "stop_loss": "9", "take_profit": "12"}
@@ -2233,7 +2412,7 @@ def test_trade_posts_keep_the_site_checks(tmp_path):
     web, journal, _, _ = option_desk(tmp_path)
     body = b"kind=order&page=AAPL&side=buy&quantity=1"
     assert web.handle("POST", "/trade/preview", {**HOST}, body).status == 401
-    headers = {**HOST, "cookie": "opentrader_ui=k3y", "origin": "https://evil.example"}
+    headers = {**HOST, "cookie": "opentrader_ui_8700=k3y", "origin": "https://evil.example"}
     assert web.handle("POST", "/trade/preview", headers, body).status == 403
     assert web.handle("POST", "/trade/confirm", {**headers, "host": "evil:8700"}, b"").status == 403
     assert not web._drafts
@@ -2312,6 +2491,8 @@ def test_journal_filters_by_kind_symbol_and_day(tmp_path):
     # nonsense is ignored, not an error
     for q in ("kind=<x>", "symbol=<x>", "from=yesterday", "older=abc", "newer=-1"):
         assert get(web, f"/journal?{q}").status == 200, q
+    for q in ("older=%C2%B2", "newer=%D9%A3", f"older={10**30}", f"newer={10**30}"):
+        assert get(web, f"/journal?{q}").status == 200, q
     assert "&lt;x&gt;" not in get(web, "/journal?kind=<x>").body
 
 
@@ -2379,14 +2560,16 @@ def test_theme_cookie_sets_the_page_theme(tmp_path):
     cookie = dict(resp.headers)["Set-Cookie"]
     assert cookie.startswith("opentrader_theme=dark;") and "SameSite=Strict" in cookie
     dark = web.handle(
-        "GET", "/journal", {**HOST, "cookie": "opentrader_ui=k3y; opentrader_theme=dark"}
+        "GET", "/journal", {**HOST, "cookie": "opentrader_ui_8700=k3y; opentrader_theme=dark"}
     )
     assert dark.body.startswith('<!doctype html><html lang="en" data-theme="dark">')
     assert 'value="dark" aria-pressed="true"' in dark.body
     # the locked page is drawn in it too; nonsense is ignored
     locked = web.handle("GET", "/", {**HOST, "cookie": "opentrader_theme=light"})
     assert locked.status == 401 and 'data-theme="light"' in locked.body
-    odd = web.handle("GET", "/", {**HOST, "cookie": 'opentrader_ui=k3y; opentrader_theme="><x'})
+    odd = web.handle(
+        "GET", "/", {**HOST, "cookie": 'opentrader_ui_8700=k3y; opentrader_theme="><x'}
+    )
     assert odd.body.startswith('<!doctype html><html lang="en"><head>')
     assert "Max-Age=0" in dict(post(web, "/theme", "theme=auto").headers)["Set-Cookie"]
     assert "Set-Cookie" not in dict(post(web, "/theme", "theme=pink").headers)

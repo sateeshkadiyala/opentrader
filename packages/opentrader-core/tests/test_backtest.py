@@ -361,7 +361,7 @@ def test_the_cli(tmp_path, monkeypatch, capsys):
 
 # -- the web page ----------------------------------------------------------------------------
 
-HOST = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui=k3y"}
+HOST = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
 
 
 def web_app(tmp_path, backtest):
@@ -426,3 +426,38 @@ def test_signals_backtest_from_the_page_reads_the_journal(tmp_path):
     SignalQueue(web.journal).submit(manual_signal("1", "AAA", Side.BUY, day(1), source="discord:x"))
     web.handle("POST", "/backtest/run", HOST, b"strategy=signals&source=discord")
     assert [s.signal_id for s in asked[0].signals] == ["1"]
+
+
+def test_signal_replay_skips_crypto_and_option_calls_and_reads_lowercase_symbols():
+    data = Data({"AAA": make_bars("AAA", flat(20))})
+    signals = [
+        manual_signal("1", "AAA", Side.BUY, day(3), stop=D(90)),
+        manual_signal("2", "BTC/USD", Side.BUY, day(3)),
+        manual_signal("3", "AAPL261120C00190000", Side.BUY, day(3)),
+    ]
+    kw = dict(start=DAY0, end=day(19).date(), limits=LOOSE, signals=signals, equity=D(10000))
+    result = run_backtest(data, "signals", [], **kw)
+    assert [t.symbol for t in result.trades] == ["AAA"]
+    assert any("BTC/USD" in n and "AAPL261120C00190000" in n for n in result.notes)
+    result = run_backtest(data, "signals", ["aaa"], **kw)
+    assert [t.symbol for t in result.trades] == ["AAA"]
+
+
+def test_a_limit_filled_below_the_open_takes_the_target_only_if_the_close_reaches_it():
+    # the high came before the price fell to the limit, so the target wasn't reached after it
+    rows = [(100, 101, 99, 100), (100, 106, 96, 98), (98, 99, 97, 98)]
+    plan = Plan(entries={0: Setup(D(90), D(105), "t", limit=D(97), valid=2)})
+    (trade,) = run(rows, plan).trades
+    assert trade.entry_price == D(97) and trade.exit == "end"
+    rows[1] = (100, 106, 96, 105.5)  # closing above the target, it was reached after the fill
+    (trade,) = run(rows, plan).trades
+    assert (trade.exit_price, trade.exit) == (D(105), "target")
+
+
+def test_trade_pnl_counts_the_fees():
+    rows = [(100, 101, 99, 100), (100, 101, 99, 100), (110, 111, 109, 110)]
+    costs = Costs(slippage_bps=D(0), fee=D(5))
+    result = run(rows, Plan(entries={0: Setup(None, None, "t")}, exits={1}), costs=costs)
+    (trade,) = result.trades
+    assert trade.pnl == (D(110) - D(100)) * trade.quantity - D(10)
+    assert result.summary.pnl == result.final_equity - result.starting_equity

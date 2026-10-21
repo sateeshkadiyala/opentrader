@@ -69,6 +69,14 @@ class Automation:
         outcomes = self.read_feeds()
         for signal in self.signals.unhandled():
             origin = f"signal:{signal.signal_id}"
+            queued = self._queued(origin)
+            if queued:
+                # A run stopped (killed, rebooted) after queuing a ticket but before the signal
+                # was marked handled: running it again would queue the same trade twice.
+                error = "interrupted after queuing a ticket"
+                self.signals.mark_handled(signal, error, queued)
+                outcomes.append(RunOutcome(origin, tuple(queued), "", error))
+                continue
             outcome = self._run(
                 self.config.signal_playbook, self.config.signal_model, origin, signal_prompt(signal)
             )

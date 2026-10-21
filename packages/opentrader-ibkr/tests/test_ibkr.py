@@ -336,3 +336,31 @@ def test_live_orders_wait_for_live_enable():
     LiveAccounts(journal).enable("ibkr:live", "U7654321")
     assert gate.propose(intent).outcome == "submitted"
     assert fake.positions["AAPL"][0] == D(2)
+
+
+def test_positions_are_read_for_the_chosen_account_on_a_multi_account_login():
+    fake = FakeIB(accounts=("DU1", "DU2"), AAPL=100)
+    a, _ = adapter(fake, account="DU2")
+    submit(a, buy(3))
+    (position,) = a.positions()
+    assert position.quantity == D(3) and fake.subscribed == "DU2"
+    fake.disconnect()  # TWS restarts overnight: the subscription must come back
+    assert [p.quantity for p in a.positions()] == [D(3)]
+
+
+def test_orders_from_other_clients_are_listed_and_cancelable():
+    a, fake = adapter()
+    fake.positions["AAPL"] = (D(5), D(90))
+    fake.contracts["AAPL"] = Stock("AAPL", "SMART", "USD")
+
+    def place_elsewhere():  # the web UI's connection, on another client id
+        fake.place_from_client(
+            a._client_id + 1,
+            Stock("AAPL", "SMART", "USD"),
+            IbOrder(action="SELL", totalQuantity=1, orderType="LMT", lmtPrice=150, tif="GTC"),
+        )
+
+    a._loop.run(place_elsewhere)
+    (order,) = a.orders()
+    assert order.status is OrderStatus.OPEN and order.intent.limit_price == D(150)
+    assert a.cancel(order.order_id).status is OrderStatus.CANCELED

@@ -41,13 +41,14 @@ class Trade:
     risk: Decimal | None = None  # dollars between the entry and the stop-loss, if one was set
     multiplier: int = 1  # shares per unit: 100 for an option contract
     short: bool = False  # sold first (a written option), bought back later
+    fees: Decimal = ZERO  # commissions paid on both fills (backtests; the journal has none)
 
     @property
     def pnl(self) -> Decimal:
         move = (
             self.entry_price - self.exit_price if self.short else self.exit_price - self.entry_price
         )
-        return move * self.quantity * self.multiplier
+        return move * self.quantity * self.multiplier - self.fees
 
     @property
     def r_multiple(self) -> Decimal | None:

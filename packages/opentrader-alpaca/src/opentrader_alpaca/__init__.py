@@ -17,6 +17,7 @@ back as BTC/USD. Quotes and bars come from the crypto data API, which needs no p
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import uuid
@@ -57,6 +58,7 @@ LIVE_URL = "https://api.alpaca.markets"
 OPTION_FEEDS = {"iex": "indicative", "sip": "opra"}  # the options feed each stock plan gets
 DATA_URL = "https://data.alpaca.markets"
 CRYPTO_DATA = "/v1beta3/crypto/us"
+ORDER_PAGE = 500  # the most orders Alpaca lists per request
 
 TIMEFRAMES = {
     Timeframe.M1: "1Min",
@@ -172,6 +174,14 @@ class AlpacaAdapter:
         )
         self.account_ref = f"alpaca:{account_label}"
         self.feed = feed
+        self.adjustment = "raw"  # live prices as traded; backtests ask for split_adjusted()
+
+    def split_adjusted(self) -> AlpacaAdapter:
+        """This connection with stock bars adjusted for splits, for backtests: raw history
+        reads a split as a crash."""
+        adjusted = copy.copy(self)
+        adjusted.adjustment = "split"
+        return adjusted
 
     # -- HTTP --------------------------------------------------------------------------
     def _request(self, client: httpx.Client, method: str, path: str, **kw: Any) -> Any:
@@ -228,8 +238,15 @@ class AlpacaAdapter:
     def orders(self, status: OrderStatus | None = None) -> list[Order]:
         # Always "all": a bracket's legs stay open after the buy itself has filled, and with
         # Alpaca's "open" filter they would go missing along with their filled parent.
-        params = {"status": "all", "limit": 500, "direction": "desc", "nested": "true"}
+        params = {"status": "all", "limit": ORDER_PAGE, "direction": "desc", "nested": "true"}
         rows = self._request(self._trading, "GET", "/v2/orders", params=params)
+        if len(rows) >= ORDER_PAGE:
+            # A full page: older orders that are still working (a GTC limit, say) may be past
+            # it, so fetch the open ones too and add those not listed yet.
+            seen = {row.get("id") for row in rows}
+            params["status"] = "open"
+            opened = self._request(self._trading, "GET", "/v2/orders", params=params)
+            rows = rows + [row for row in opened if row.get("id") not in seen]
         orders = []
         for row in rows:
             items = [(row, None)] + [(leg, row.get("id")) for leg in row.get("legs") or []]
@@ -349,7 +366,7 @@ class AlpacaAdapter:
         if crypto:
             params["symbols"] = instrument.symbol
         else:
-            params.update(adjustment="raw", feed=self.feed)
+            params.update(adjustment=self.adjustment, feed=self.feed)
         bars: list[Bar] = []
         while True:
             try:

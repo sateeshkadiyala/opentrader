@@ -64,7 +64,7 @@ from .connectors.mcp import (
     shared_bridge,
 )
 from .connectors.tools import broker_tools, market_data_tools
-from .core.models import Instrument, OrderIntent, Side
+from .core.models import Instrument, OrderIntent, OrderStatus, Side
 from .core.options import OptionsDataPort, describe_contract, resolve_instrument
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .governance import (
@@ -1300,6 +1300,8 @@ def _enable_live(accounts: LiveAccounts, args: argparse.Namespace) -> int:
     try:
         max_order = Decimal(str(args.max_order))
         per_day = int(args.max_orders_per_day)
+        if not max_order.is_finite():  # nan or inf, which compare as an error, not a number
+            raise ValueError(args.max_order)
     except (InvalidOperation, ValueError):
         print("error: --max-order and --max-orders-per-day must be numbers", file=sys.stderr)
         return 2
@@ -1603,8 +1605,9 @@ def show_report(
         for t in results.trades[-limit:]:
             qty = f"{t.quantity.normalize():f}"
             r = f"  {t.r_multiple:+.2f}R" if t.r_multiple is not None else ""
+            closed = t.closed_at.astimezone(MARKET_TZ).date()  # the market's day, not the machine's
             print(
-                f"  {t.closed_at.astimezone().date()}  {t.symbol:<6} {qty} @ {t.entry_price}"
+                f"  {closed}  {t.symbol:<6} {qty} @ {t.entry_price}"
                 f" -> {t.exit_price}  {_signed(t.pnl)}{r}  {t.exit}"
                 + (f"  {t.playbook}" if t.playbook else "")
             )
@@ -1612,9 +1615,8 @@ def show_report(
         print("still open")
         for lot in results.open_lots:
             qty = f"{lot.quantity.normalize():f}"
-            print(
-                f"  {lot.symbol:<6} {qty} @ {lot.price} since {lot.opened_at.astimezone().date()}"
-            )
+            opened = lot.opened_at.astimezone(MARKET_TZ).date()
+            print(f"  {lot.symbol:<6} {qty} @ {lot.price} since {opened}")
     if results.unmatched_sells:
         print(
             f"  ({results.unmatched_sells} sells had no buy in the journal to match, such as "
@@ -1969,12 +1971,13 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     lost: list[str] = []
+    refused: list[str] = []  # not `lost`: a ticket refused here is released for the next try
     if args.yes:
 
         def approve(ticket: Ticket) -> bool:
             print("\n" + format_ticket(ticket))
             if ticket.mode == "live":
-                lost.append("a live order is never approved by --yes; run it without --yes")
+                refused.append("a live order is never approved by --yes; run it without --yes")
                 return False
             return True
     else:
@@ -1988,8 +1991,8 @@ def approve_inbox(args: argparse.Namespace, journal_path: str | None) -> int:
         status = result.order.status.value if result.order else "sent"
         print(f"placed: order {result.order.order_id if result.order else ''} is {status}")
         return 0
-    if lost:
-        print(f"not placed: {lost[0]}")
+    if lost or refused:
+        print(f"not placed: {(lost or refused)[0]}")
         return 1
     if result.outcome == "blocked":
         print(f"still in the inbox: {result.message}")
@@ -2168,7 +2171,32 @@ def run_lock(journal_path: str) -> Any:
     return f
 
 
+def exit_on_sigterm() -> Callable[[], None]:
+    """Make SIGTERM (`kill`, or the UI ending: see watch_parent) raise SystemExit, so the
+    loop's `finally` cleanup runs instead of the process just vanishing. Returns a function
+    that puts the previous handler back. Only the main thread can set one; elsewhere it's a
+    no-op."""
+    import signal
+
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+
+    def terminated(signum: int, frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminated)
+    return lambda: signal.signal(signal.SIGTERM, previous)
+
+
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
+    restore = exit_on_sigterm()
+    try:
+        return _run_automation(args, journal_path)
+    finally:
+        restore()
+
+
+def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     from .surfaces.runner import watch_parent
 
     watch_parent()  # started by `opentrader ui`: stop when it does, even if it was killed
@@ -2778,12 +2806,27 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             # the position's own exits (its stop and target) would sell the same shares again;
             # orders to buy more are a separate decision and stay
             exit_side = Side.SELL if position.quantity > 0 else Side.BUY
-            cancelled = []
-            for order in gate.broker.orders():
-                still_open = order.status.value in ("pending", "open", "partially_filled")
-                mine = order.intent.instrument.symbol == symbol and order.intent.side == exit_side
-                if still_open and mine:
-                    cancelled.append(gate.cancel(order.order_id).order_id)
+            exits = [
+                order.order_id
+                for order in gate.broker.orders()
+                if order.status.value in ("pending", "open", "partially_filled")
+                and order.intent.instrument.symbol == symbol
+                and order.intent.side == exit_side
+            ]
+            cancelled: list[str] = []
+            refused: list[str] = []
+
+            def approve(ticket: Ticket) -> bool:
+                # only once the close passed every check, so a blocked close keeps its stop
+                for order_id in exits:
+                    old = gate.cancel(order_id)
+                    if old.status is not OrderStatus.CANCELED:
+                        refused.append(f"its exit order {order_id} is {old.status.value} now")
+                        return False
+                    cancelled.append(old.order_id)
+                return True
+
+            gate.approver = approve
             intent = OrderIntent(
                 position.account_ref,
                 position.instrument,
@@ -2792,9 +2835,10 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
                 rationale="closed from the web UI",
                 source="user",
             )
-            result = gate.propose(intent)
+            result = gate.propose(intent, replacing=exits)
         except Exception as exc:
-            return f"Not closed: {type(exc).__name__}: {exc}"
+            bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
+            return f"Not closed: {type(exc).__name__}: {exc}.{bare}"
         note = (
             f" Cancelled its {len(cancelled)} exit order{'s' * (len(cancelled) != 1)} first."
             if cancelled
@@ -2804,7 +2848,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             order = result.order
             return f"Closing {symbol}: order {order.order_id} is {order.status.value}.{note}"
         bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
-        return f"Not closed: {result.message}.{bare}"
+        return f"Not closed: {refused[0] if refused else result.message}.{bare}"
 
     def symbol_data(symbol: str, span: str = "6M") -> SymbolData:
         data, _ = charts.get()
@@ -2813,8 +2857,9 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         with charts.use:
             return read_symbol(data, symbol, span)
 
-    # the symbol page's price poll: a quote each time, the previous close once an hour
-    closes: dict[str, tuple[float, Any]] = {}
+    # the symbol page's price poll: a quote each time, the previous close once an hour and
+    # again when the quote is from a new day (the open: yesterday's close is the previous one)
+    closes: dict[str, tuple[float, date, Any]] = {}
 
     def live_quote(symbol: str) -> SymbolData:
         data, _ = charts.get()
@@ -2826,11 +2871,13 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
                 quote = data.quote(instrument)
             except Exception:
                 return SymbolData(error="no quote")
+            ts = quote.ts if quote.ts.tzinfo else quote.ts.replace(tzinfo=UTC)
+            day = ts.astimezone(MARKET_TZ).date()
             seen = closes.get(symbol)
-            if seen is None or clock.monotonic() - seen[0] > 3600:
+            if seen is None or seen[1] != day or clock.monotonic() - seen[0] > 3600:
                 prev = read_symbol(data, symbol, "1M").prev_close
-                closes[symbol] = seen = (clock.monotonic(), prev)
-        return SymbolData(quote, (), prev_close=seen[1])
+                closes[symbol] = seen = (clock.monotonic(), day, prev)
+        return SymbolData(quote, (), prev_close=seen[2])
 
     store = ChatStore(home() / "chats")
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]

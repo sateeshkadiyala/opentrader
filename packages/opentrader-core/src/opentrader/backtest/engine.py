@@ -8,7 +8,9 @@ Day by day, across every symbol at once:
   `max_order_notional`, `max_open_positions` and the cash on hand.
 - A held position sells at its stop or target when the day's range reaches it, at the open
   when the price gaps through, and at the stop when one day touches both (the cautious
-  reading, since daily bars don't say which came first).
+  reading, since daily bars don't say which came first). On the day a limit entry fills below
+  the open, the target counts only if the close reached it, since the high may have come first.
+- Each trade's P&L is net of the fee paid on its buy and its sell.
 - A strategy's sell signal fills at the next open; open positions are sold at the last close.
 
 What it can't know from daily bars: intraday order, partial fills, the daily loss and order
@@ -203,6 +205,7 @@ def simulate(
             playbook=playbook,
             exit=how,
             risk=risk,
+            fees=costs.fee * 2,  # the buy's and this sell's
         )
         trades.append(trade)
         reasons[(pos.symbol, pos.opened)] = pos.reason
@@ -253,9 +256,13 @@ def simulate(
         )
         return True
 
-    def manage(pos: _Position, bar: Bar, entry_bar: bool) -> None:
-        """Stop, target and time exits for one bar; on the entry bar only after the fill."""
+    def manage(pos: _Position, bar: Bar, entry_bar: bool, fell_to: bool = False) -> None:
+        """Stop, target and time exits for one bar; on the entry bar only after the fill.
+        `fell_to` is a limit entry filled below the open: the day's high may have come before
+        the fill, so the target counts only if the close reached it too."""
         stop, target = pos.stop, pos.target
+        if fell_to and target is not None and bar.close < target:
+            target = None
         if not entry_bar and stop is not None and bar.open <= stop:
             close(pos, bar.open, bar.ts, "stop")
         elif not entry_bar and target is not None and bar.open >= target:
@@ -307,7 +314,8 @@ def simulate(
             if fill is not None:
                 del pending[symbol]
                 if enter(symbol, wait.setup, fill, bar):
-                    manage(positions[symbol], bar, entry_bar=True)
+                    fell_to = limit is not None and limit < bar.open
+                    manage(positions[symbol], bar, entry_bar=True, fell_to=fell_to)
             elif wait.left <= 0:
                 del pending[symbol]
                 skipped.append(Skip(day, symbol, "entry price never reached"))

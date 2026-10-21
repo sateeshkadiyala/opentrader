@@ -119,6 +119,18 @@ def test_masker_hides_every_secret_value():
     assert mask("abcd12345678 and abcd1234 and x") == "*** and *** and x"
 
 
+def test_a_secret_cut_in_half_by_the_length_limit_is_still_hidden():
+    from types import SimpleNamespace as NS
+
+    from opentrader.connectors.mcp import MAX_RESULT_CHARS, result_text
+
+    secret = "sk_live_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    text = "x" * (MAX_RESULT_CHARS - 20) + secret + "y" * 100
+    result = NS(content=[NS(type="text", text=text)], structuredContent=None)
+    out = result_text(result, masker({"API_KEY": secret}))
+    assert secret[:12] not in out and "more characters cut" in out
+
+
 def test_tool_names_are_prefixed_and_checked():
     assert tool_name("news", "search") == "news__search"
     assert tool_name("news", "bad.name") is None

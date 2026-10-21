@@ -42,6 +42,7 @@ class FakeSchwab:
         self.codes = {"good@"}
         self.posted: list[dict[str, Any]] = []  # order specs as sent
         self.token_calls: list[dict[str, str]] = []
+        self.fail_order_reads = 0  # the next n reads of a single order answer 503
         self._ids = itertools.count(1001)
         self.transport = httpx.MockTransport(self._handle)
 
@@ -85,6 +86,9 @@ class FakeSchwab:
                 return httpx.Response(400, json={"message": "Order cannot be canceled"})
             self._cancel(found)
             return httpx.Response(200)
+        if self.fail_order_reads:
+            self.fail_order_reads -= 1
+            return httpx.Response(503, json={"message": "Service Unavailable"})
         self._work()
         return httpx.Response(200, json=self._view(found))
 

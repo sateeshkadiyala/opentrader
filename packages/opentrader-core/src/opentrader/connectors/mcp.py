@@ -381,6 +381,12 @@ class _TokenStorage:
             return None
 
     async def set_tokens(self, tokens: Any) -> None:
+        if tokens.refresh_token is None:
+            # A refresh that doesn't rotate the refresh token leaves it out (RFC 6749 6): keep
+            # the old one, on the object too, since the SDK goes on using that in memory.
+            previous = (self._read().get("tokens") or {}).get("refresh_token")
+            if previous:
+                tokens.refresh_token = previous
         expires_at = time.time() + tokens.expires_in if tokens.expires_in else None
         self.expires_at = expires_at
         self._write(tokens=tokens.model_dump(mode="json"), expires_at=expires_at)
@@ -528,8 +534,9 @@ def _oauth_provider(
 # --- results ---------------------------------------------------------------------------
 
 
-def result_text(result: Any) -> str:
-    """One string for the model from an MCP CallToolResult."""
+def result_text(result: Any, mask: Callable[[str], str] = lambda text: text) -> str:
+    """One string for the model from an MCP CallToolResult, with secrets masked before it is
+    cut to length (cutting first could leave part of one showing)."""
     structured = getattr(result, "structuredContent", None)
     parts: list[str] = []
     for item in getattr(result, "content", None) or ():
@@ -545,7 +552,7 @@ def result_text(result: Any) -> str:
             parts.append(f"[{kind or 'unknown'} content omitted]")
     if structured is not None and not parts:
         parts.append(json.dumps(structured, default=str))
-    text = "\n".join(parts)
+    text = mask("\n".join(parts))
     if len(text) > MAX_RESULT_CHARS:
         cut = len(text) - MAX_RESULT_CHARS
         text = text[:MAX_RESULT_CHARS] + f"\n[... {cut} more characters cut]"
@@ -883,7 +890,7 @@ class McpBridge:
             raise McpToolError(f"{server} {tool} gave no answer within {timeout:.0f}s") from None
         except Exception as exc:
             raise McpToolError(state.mask(f"{server} {tool}: {_describe(exc)}")) from None
-        text = state.mask(result_text(result))
+        text = result_text(result, state.mask)
         if getattr(result, "isError", False):
             raise McpToolError(text or f"{server} {tool} failed")
         return text

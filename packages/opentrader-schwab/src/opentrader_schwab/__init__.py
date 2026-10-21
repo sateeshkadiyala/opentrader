@@ -606,7 +606,19 @@ class SchwabAdapter:
                 submitted_at=self._clock(),
                 broker_payload={"reason": "Schwab gave no order number"},
             )
-        row = self._json("GET", f"{path}/{order_id}")
+        try:
+            row = self._json("GET", f"{path}/{order_id}")
+        except (SchwabError, SchwabLoginRequired, httpx.HTTPError) as exc:
+            # The order is placed: raising now would invite a second one. Report it pending
+            # under its number; the next orders() read shows its status.
+            why = str(exc) if isinstance(exc, SchwabError) else type(exc).__name__
+            return Order(
+                order_id,
+                intent,
+                OrderStatus.PENDING,
+                submitted_at=self._clock(),
+                broker_payload={"reason": f"placed; status not read yet ({why})"},
+            )
         return self._order(row, intent)
 
     def cancel(self, order_id: str) -> Order:

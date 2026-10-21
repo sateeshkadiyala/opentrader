@@ -95,6 +95,7 @@ def run_backtest(
         raise BacktestError("starting equity must be positive")
     replay: SignalReplay | None = None
     rules: Strategy | None = None
+    notes: list[str] = []
     try:
         if strategy == "signals":
             values = dict(params or {})
@@ -108,7 +109,15 @@ def run_backtest(
                 entry_days=int(float(values.get("entry_days", entry_days))),
                 max_days=int(float(values.get("max_days", 0))),
             )
-            symbols = [s for s in (symbols or replay.symbols) if s in replay.symbols]
+            if symbols:
+                symbols = [s for s in symbols_from(symbols) if s in replay.symbols]
+            else:
+                symbols = [s for s in replay.symbols if SYMBOL.match(s)]
+                others = [s for s in replay.symbols if not SYMBOL.match(s)]
+                if others:
+                    notes.append(
+                        f"calls on {', '.join(others)} skipped: backtests cover stocks and ETFs"
+                    )
             if not replay.signals:
                 raise BacktestError("no buy or sell calls in that date range")
         else:
@@ -121,7 +130,7 @@ def run_backtest(
     warmup = rules.warmup if rules else 0
     fetch_from = start - timedelta(days=int(warmup * 1.5) + 10)
     bars: dict[str, list[Bar]] = {}
-    notes: list[str] = []
+    data = _split_adjusted(data)
     for sym in symbols:
         try:
             series = data.bars(
@@ -162,6 +171,14 @@ def run_backtest(
         playbook=playbook,
         notes=notes,
     )
+
+
+def _split_adjusted(data: MarketDataPort) -> MarketDataPort:
+    """History with splits adjusted out: a feed whose bars are raw by default (as live trading
+    wants them) offers a `split_adjusted()` copy, since a 4-for-1 split would otherwise read
+    as a 75% crash."""
+    adjusted = getattr(data, "split_adjusted", None)
+    return adjusted() if callable(adjusted) else data
 
 
 def journal_signals(
