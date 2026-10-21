@@ -36,6 +36,7 @@ from ..backtest import STRATEGIES, BacktestError, BacktestStore, journal_signals
 from ..core.models import Account, Bar, Order, OrderType, Position, Quote, Side, Signal
 from ..core.options import describe_contract, multiplier, resolve_instrument, underlying_of
 from ..governance.calendar import MARKET_TZ, MarketCalendar
+from ..governance.live import is_live_ref
 from ..journal import Journal, JournalEvent, trade_results
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
@@ -110,7 +111,7 @@ class WebApp:
         chat: WebChat | None = None,
         symbol_data: Callable[[str], SymbolData] | None = None,
         cancel: Callable[[str], str] | None = None,
-        close: Callable[[str], str] | None = None,
+        close: Callable[..., str] | None = None,  # close(symbol, live_ok=False)
         models: Sequence[str] = (),
         playbooks: Sequence[str] = (),
         runner: SignalRunner | None = None,
@@ -253,7 +254,9 @@ class WebApp:
                 done = self.inbox.decline(ticket, "web:local")
                 text = "Declined." if done else "Nothing done: it is being placed elsewhere."
             else:
-                text = self.place(item, "web:local")
+                live = is_live_ref(item.intent.account_ref)
+                extra = {"live_ok": form.get("real_money") == "1"} if live else {}
+                text = self.place(item, "web:local", **extra)
             return _back("/inbox", f"{ticket}: {text}")
         if path == "/halt":
             self.halt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -277,13 +280,21 @@ class WebApp:
             symbol = form.get("symbol", "").strip().upper()
             if not SYMBOL.match(symbol):
                 return _back(back, "That isn't a symbol.")
-            return _back(f"/symbol?s={symbol}", self.close(symbol))
+            extra = {"live_ok": True} if form.get("real_money") == "1" else {}
+            return _back(f"/symbol?s={symbol}", self.close(symbol, **extra))
         if path.startswith("/chat/") and self.chat is not None:
             chat = self.chat
             if path == "/chat/send":
                 return _back(back, chat.send(form.get("text", "")) or "")
             if path == "/chat/answer":
-                return _back(back, chat.answer(form.get("ask", ""), form.get("yes") == "1"))
+                return _back(
+                    back,
+                    chat.answer(
+                        form.get("ask", ""),
+                        form.get("yes") == "1",
+                        real_money=form.get("real_money") == "1",
+                    ),
+                )
             if path == "/chat/stop":
                 return _back(back, chat.stop())
             if path == "/chat/new":
@@ -528,6 +539,7 @@ class WebApp:
                     "position stays open.</p>"
                     '<form method="post" action="/positions/close" class="inline">'
                     f'<input type="hidden" name="symbol" value="{symbol}">'
+                    f"{_REAL_MONEY if is_live_ref(position.account_ref) else ''}"
                     f'<button class="danger">Yes, close {symbol}</button></form> '
                     f'<a href="/symbol?s={symbol}">Keep it</a></div>'
                 )
@@ -1079,6 +1091,8 @@ code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; background: var(--
 .typing span:nth-child(2) { animation-delay: .15s; }
 .typing span:nth-child(3) { animation-delay: .3s; }
 @keyframes blink { 0%, 80%, 100% { opacity: .25; } 40% { opacity: 1; } }
+.live { color: var(--bad); font-weight: 600; font-size: 13px; margin: 4px 0; display: block; }
+label.live input { margin-right: 6px; }
 .tk { background: var(--bg); border: 1px solid var(--line); border-radius: 12px;
   padding: 12px 14px; }
 .tk .head { display: flex; justify-content: space-between; gap: 8px; color: var(--muted);
@@ -1408,14 +1422,21 @@ def _chat_entry(e: Entry) -> str:
             action = f'<div class="done {cls}">{escape(e.answer)}</div>'
         else:
             ask = escape(e.ask_id or "")
+            live = _REAL_MONEY if (e.card or {}).get("live") else ""
             action = (
                 '<form method="post" action="/chat/answer" class="answer">'
-                f'<input type="hidden" name="ask" value="{ask}">'
+                f'<input type="hidden" name="ask" value="{ask}">{live}'
                 '<button class="primary" name="yes" value="1">Approve</button>'
                 '<button name="yes" value="0">Decline</button></form>'
             )
         return f'<div class="tk">{_ticket_body(e)}{action}</div>'
     return f'<div class="note">{text}</div>'
+
+
+_REAL_MONEY = (
+    '<label class="live"><input type="checkbox" name="real_money" value="1"> '
+    "Real money: this is a live order</label>"
+)
 
 
 def _ticket_body(e: Entry) -> str:
@@ -1706,15 +1727,18 @@ def _ticket_card(item: InboxItem, now: datetime) -> str:
     est = f", about {_money(item.est_notional)}" if item.est_notional is not None else ""
     why = f"<p>Why: {escape(i.rationale)}</p>" if i.rationale else ""
     ticket = escape(item.ticket_id)
+    live = is_live_ref(i.account_ref)
     return f"""
 <div class="card">
+  {'<div class="live">LIVE: real money in ' + escape(i.account_ref) + "</div>" if live else ""}
   <div class="order">{escape(_order_text(item))}{est}</div>
   <div class="muted">{escape(stops)}{" · " if stops else ""}from {escape(item.origin)}
     {f" · {escape(item.playbook)} playbook" if item.playbook else ""} · {ticket}
     · expires in {expires}</div>
   {why}
   <form method="post" action="/inbox/approve" class="inline">
-    <input type="hidden" name="ticket" value="{ticket}"><button class="primary">Approve</button>
+    <input type="hidden" name="ticket" value="{ticket}">{_REAL_MONEY if live else ""}
+    <button class="primary">Approve</button>
   </form>
   <form method="post" action="/inbox/decline" class="inline">
     <input type="hidden" name="ticket" value="{ticket}"><button>Decline</button>

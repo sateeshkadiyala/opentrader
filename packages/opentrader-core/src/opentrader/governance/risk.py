@@ -54,7 +54,7 @@ HARD_LIMITS: dict[str, Decimal] = {
 @dataclass(frozen=True)
 class RiskLimits:
     kill_switch: bool = False
-    allow_live: bool = False
+    allow_live: bool = True  # live orders still need `opentrader live enable` per account
     asset_classes: frozenset[AssetClass] = frozenset({AssetClass.EQUITY})
     symbols: frozenset[str] = frozenset()  # allowlist; empty allows any symbol
     blocked_symbols: frozenset[str] = frozenset()
@@ -201,6 +201,7 @@ class RiskContext:
     start_of_day_equity: Decimal | None
     now: datetime
     halted: bool = False  # the kill switch file is present
+    live: Any = None  # the account's LiveAccount when live trading is on for it
 
     @property
     def reference_price(self) -> Decimal | None:
@@ -293,9 +294,27 @@ def check_kill_switch(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_account_mode(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
-    if ctx.mode == "paper" or limits.allow_live:
+    if ctx.mode == "paper":
         return CheckResult("account_mode", True, ctx.mode)
-    return CheckResult("account_mode", False, "live trading is not enabled for this account")
+    ref = ctx.intent.account_ref
+    if not limits.allow_live:
+        return CheckResult("account_mode", False, "live trading is off (allow_live = false)")
+    live = ctx.live
+    if live is None:
+        return CheckResult(
+            "account_mode",
+            False,
+            f"live trading is not on for {ref}; run `opentrader live enable {ref}`",
+        )
+    number = ctx.account.account_number
+    if live.account_number and number != live.account_number:
+        return CheckResult(
+            "account_mode",
+            False,
+            f"live trading was turned on for account {live.account_number}, but {ref} is "
+            f"signed in to {number or 'an account with no number'}",
+        )
+    return CheckResult("account_mode", True, f"live, {live.describe()}")
 
 
 def check_instrument(ctx: RiskContext, limits: RiskLimits) -> CheckResult:

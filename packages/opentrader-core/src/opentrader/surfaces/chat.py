@@ -132,6 +132,8 @@ def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]
         "account": f"{ticket.mode} account {i.account_ref}",
         "checks": f"All {len(ticket.report.checks)} risk checks passed",
     }
+    if ticket.mode == "live":
+        card["live"] = "1"
     if ticket.est_notional is not None:
         card["est"] = f"${ticket.est_notional:,.2f}"
     if ticket.est_price is not None:
@@ -230,8 +232,13 @@ class WebChat:
         self._thread.start()
         return None
 
-    def answer(self, ask_id: str, yes: bool) -> str:
+    def answer(self, ask_id: str, yes: bool, real_money: bool = False) -> str:
+        """Answer a waiting ticket or tool call. Approving a live ticket also needs
+        `real_money`, the ticked "Real money" box."""
         with self._lock:
+            entry = next((e for e in self._entries if e.ask_id == ask_id), None)
+            if yes and entry is not None and (entry.card or {}).get("live") and not real_money:
+                return "This is a live order: tick Real money to approve it."
             waiting = self._asks.pop(ask_id, None)
         if waiting is None:
             return "That was already answered."

@@ -24,7 +24,15 @@ from ..core.models import AssetClass, Order, OrderIntent, OrderStatus
 from ..core.ports import BrokerPort, MarketDataPort
 from ..journal import Journal
 from .calendar import MARKET_TZ
-from .risk import RiskContext, RiskEngine, RiskLimits, RiskReport, RiskRule, max_buy_shares
+from .live import LiveAccounts
+from .risk import (
+    RiskContext,
+    RiskEngine,
+    RiskLimits,
+    RiskReport,
+    RiskRule,
+    max_buy_shares,
+)
 from .standing import StandingRule, StandingRules
 
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
@@ -81,6 +89,7 @@ class OrderGate:
         self.data = market_data
         self.journal = journal
         self.risk = RiskEngine(limits or RiskLimits(), extra_rules)
+        self._extra_rules = tuple(extra_rules)
         self.approver = approver
         self.standing = standing
         self.on_auto_approve = on_auto_approve
@@ -103,7 +112,7 @@ class OrderGate:
         )
 
         ctx = self._context(intent)
-        report = self.risk.check(ctx)
+        report = self._engine(ctx).check(ctx)
         self.journal.record(
             "risk_check",
             {"passed": report.passed, "checks": report.checks},
@@ -142,6 +151,7 @@ class OrderGate:
             )
         rule = None
         # Signals are untrusted, so a standing rule never approves an order that came from one.
+        # (Standing rules cover paper accounts only, so a live ticket always asks.)
         # Standing rules are written for shares; an option or crypto ticket always asks.
         if (
             self.standing is not None
@@ -235,7 +245,22 @@ class OrderGate:
     # -- helpers ---------------------------------------------------------------------
     def size_buy(self, intent: OrderIntent) -> dict:
         """The largest buy of `intent`'s symbol the sizing checks would pass right now."""
-        return max_buy_shares(self._context(intent), self.risk.limits)
+        ctx = self._context(intent)
+        return max_buy_shares(ctx, self._engine(ctx).limits)
+
+    def limits_for(self, account_ref: str) -> RiskLimits:
+        """The limits an order on this account is checked against."""
+        if self.broker.mode != "paper":
+            live = LiveAccounts(self.journal).get(account_ref)
+            if live is not None:
+                return live.limits(self.risk.limits)
+        return self.risk.limits
+
+    def _engine(self, ctx: RiskContext) -> RiskEngine:
+        """The risk engine for this order: a live account's caps tighten risk.toml."""
+        if ctx.live is None:
+            return self.risk
+        return RiskEngine(ctx.live.limits(self.risk.limits), self._extra_rules)
 
     def _context(self, intent: OrderIntent) -> RiskContext:
         now = self._clock()
@@ -245,9 +270,11 @@ class OrderGate:
             quote = None  # the price check reports it
         account = self.broker.account()
         day_start = self._market_day_start(now)
+        mode = self.broker.mode
+        live = LiveAccounts(self.journal).get(intent.account_ref) if mode != "paper" else None
         return RiskContext(
             intent=intent,
-            mode=self.broker.mode,
+            mode=mode,
             account=account,
             positions=self.broker.positions(),
             open_orders=[o for o in self.broker.orders() if o.status not in TERMINAL],
@@ -260,6 +287,7 @@ class OrderGate:
             ),
             now=now,
             halted=bool(self.halt_path and self.halt_path.exists()),
+            live=live,
         )
 
     def _start_of_day_equity(self, account_ref: str, equity: Decimal, since: datetime) -> Decimal:

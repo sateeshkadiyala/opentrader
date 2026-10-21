@@ -28,7 +28,8 @@ MAX_DRIFT = Decimal("0.02")  # a tap places the order only within 2% of the tick
 SEND_TRIES = 3
 
 # (ticket, who approved) -> what happened, in a sentence the user reads in the chat
-PlaceTicket = Callable[[InboxItem, str], str]
+# place(item, by, live_ok=False): live_ok says the user confirmed a live (real-money) order
+PlaceTicket = Callable[..., str]
 
 
 def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
