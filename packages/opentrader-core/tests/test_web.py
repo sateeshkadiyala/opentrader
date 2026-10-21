@@ -1467,7 +1467,11 @@ def test_results_of_clicks_are_in_words(monkeypatch, tmp_path):
     resp = post(web, "/positions/close", "symbol=ABC")
     location = urllib.parse.unquote(dict(resp.headers)["Location"])
     assert "Sold 4 ABC at 10.50. Cancelled its 1 exit order first." in location, location
-    assert "paper-" not in location
+    msg = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["msg"][0]
+    assert "paper-" not in msg
+    # and where it shows now: sold, so only the journal
+    page = get(web, dict(resp.headers)["Location"]).body
+    assert "Sold 4 ABC at 10.50. Cancelled its 1 exit order first. It's in the" in page
     script = get(web, "/app.js").body
     assert 'searchParams.delete("msg")' in script and "history.replaceState" in script
 
@@ -2113,6 +2117,137 @@ def test_the_order_ticket_reviews_then_places_through_the_gate(monkeypatch, tmp_
     _, orders = paper_orders(tmp_path)
     legs = sorted((o.intent.order_type.value, o.status.value) for o in orders if o.parent_id)
     assert legs == [("limit", "open"), ("stop", "open")]
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_the_inbox_lists_the_order_tickets_open_reviews(monkeypatch, tmp_path):
+    import json
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    assert "Nothing waiting" in get(web, "/inbox").body
+    token = review_token(ticket(web, quantity="4", stop_loss="9", take_profit="12"))
+    blocked = review_token(ticket(web, quantity="2000"))
+    review_token(ticket(web, quantity="1.5"))  # makes no sense: nothing to approve
+    page = get(web, "/inbox").body
+    assert "<h2>From the order ticket</h2>" in page and "Nothing waiting" not in page
+    assert page.count("Order ticket · ABC.") == 2 and "expires in 15 min" in page
+    assert f'href="/symbol?s=ABC&amp;review={token}#review">Open it on the ABC page' in page
+    assert page.count('action="/trade/confirm"') == 1 and 'name="real_money"' not in page
+    assert f'name="review" value="{blocked}"' in page and "Change it on its page." in page
+    keep = f'name="review" value="{token}"><input type="hidden" name="back" value="/inbox">'
+    assert page.count(keep) == 2 and 'id="review"' not in page  # Approve and Discard
+    # counted in the sidebar, the title and the poll, but never notified: they're the user's
+    assert "<title>(2) Inbox" in page and '<span class="badge" aria-label="2 tickets' in page
+    assert "<title>(2) Signals" in get(web, "/signals").body
+    poll = json.loads(get(web, "/inbox/poll").body)
+    assert poll == {"n": 2, "tickets": []}
+    # approved from the inbox: placed once, back on the inbox, saying where it is now
+    resp = post(web, "/trade/confirm", f"review={token}&back=%2Finbox")
+    location = dict(resp.headers)["Location"]
+    assert location.startswith("/inbox?placed=paper-") and "Bought 4 ABC at 10.50." in flash(resp)
+    page = get(web, location).body
+    [order] = journal.events(kind="order", limit=1)
+    assert (
+        "Bought 4 ABC at 10.50. It&#x27;s on the" not in page
+        and 'Bought 4 ABC at 10.50. It\'s on the <a href="/">Desk</a> under Positions (its '
+        f'exits under Open orders) and in the <a href="/journal?ticket={order.ticket_id}">'
+        "Journal</a>."
+        in page
+    ), page
+    assert page.count("Order ticket · ABC.") == 1 and "<title>(1) Inbox" in page
+    # the same review from its symbol page: gone
+    resp = post(web, "/trade/confirm", f"review={token}&back=%2Fsymbol%3Fs%3DABC")
+    assert flash(resp).startswith("/symbol?s=ABC&msg=Nothing placed: that review is gone")
+    assert len(journal.events(kind="approval")) == 1
+    # discarded from the inbox, back on the inbox
+    resp = post(web, "/trade/discard", f"review={blocked}&back=%2Finbox")
+    assert flash(resp) == "/inbox?msg=Discarded. Nothing was sent or recorded."
+    assert "Nothing waiting" in get(web, "/inbox").body
+    # a stop's review counts too; an old one doesn't
+    form = "kind=exit&page=ABC&what=stop&order=&price=8"
+    stop = review_token(post(web, "/trade/preview", form))
+    assert "Add a stop · ABC." in get(web, "/inbox").body
+    old = datetime.now(UTC) - timedelta(minutes=16)
+    web._drafts[stop] = replace(web._drafts[stop], created=old)
+    assert json.loads(get(web, "/inbox/poll").body)["n"] == 0
+    assert "Nothing waiting" in get(web, "/inbox").body
+
+
+@pytest.mark.usefixtures("old_quotes_ok")
+def test_approve_and_discard_say_where_the_order_is(monkeypatch, tmp_path):
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    # from the symbol page, back to it
+    resp = post(
+        web,
+        "/trade/confirm",
+        f"review={review_token(ticket(web, quantity='4'))}&back=/symbol?s=ABC",
+    )
+    location = dict(resp.headers)["Location"]
+    assert location.startswith("/symbol?s=ABC&placed=paper-"), location
+    [order] = journal.events(kind="order", limit=1)
+    assert (
+        'Bought 4 ABC at 10.50. It\'s on the <a href="/">Desk</a> under Positions and in the '
+        f'<a href="/journal?ticket={order.ticket_id}">Journal</a>.'
+    ) in get(web, location).body
+    # a resting order: under Open orders
+    token = review_token(ticket(web, quantity="2", order_type="limit", limit_price="9"))
+    location = dict(post(web, "/trade/confirm", f"review={token}").headers)["Location"]
+    page = get(web, location).body
+    assert 'is open. It\'s on the <a href="/">Desk</a> under Open orders and in the' in page
+    # nothing known, nothing added; a back to another site goes home
+    assert "It's on the" not in get(web, "/inbox?msg=hi&placed=nope").body
+    token = review_token(ticket(web, quantity="1"))
+    resp = post(web, "/trade/discard", f"review={token}&back=https://evil.example/")
+    assert flash(resp) == "/?msg=Discarded. Nothing was sent or recorded."
+    assert flash(post(web, "/trade/discard", f"review={token}")).endswith(
+        "Nothing discarded: that review was already gone."
+    )
+
+
+def test_signals_and_activity_say_what_goes_there(tmp_path):
+    import sys
+
+    from opentrader.surfaces.runner import SignalRunner
+
+    web, _, _ = app(tmp_path)
+    page = get(web, "/signals").body
+    assert "Signals are trade calls from your sources" in page
+    assert 'order ticket aren\'t signals: they wait in the <a href="/inbox">Inbox</a>' in page
+    elsewhere = "Orders from a symbol's order ticket don't go through the loop"
+    assert elsewhere in get(web, "/activity").body  # the loop is off here
+    web.runner = SignalRunner([sys.executable, "-c", "pass"])
+    page = get(web, "/activity").body
+    assert "This is the signal loop's log" in page and elsewhere in page
+    assert 'class="console"' not in page
+
+
+def test_the_journal_names_the_order_ticket():
+    from opentrader.journal import JournalEvent
+
+    def say(kind, payload):
+        return cli.summarize(JournalEvent(1, NOW, "s", kind, None, None, None, payload))
+
+    intent = {
+        "side": "buy",
+        "quantity": "4",
+        "instrument": {"symbol": "ABC"},
+        "order_type": "market",
+        "rationale": "Entered on the order ticket.",
+        "source": "user",
+    }
+    assert say("proposal", {"intent": intent}) == (
+        "buy 4 ABC market from the order ticket (Entered on the order ticket.)"
+    )
+    closed = {**intent, "side": "sell", "rationale": "closed from the web UI"}
+    assert "sell 4 ABC market from Close in the web UI" in say("proposal", {"intent": closed})
+    agent = {**intent, "source": "agent", "rationale": "t"}
+    assert say("proposal", {"intent": agent}) == "buy 4 ABC market (t)"
+    assert say("approval", {"approval": {"approved_by": "web:local"}}) == (
+        "approved by web:local (your click in the web UI)"
+    )
+    assert say("approval", {"approval": {"approved_by": "cli:me"}}) == "approved by cli:me"
 
 
 @pytest.mark.usefixtures("old_quotes_ok")
