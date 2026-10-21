@@ -71,12 +71,12 @@ from ..governance.live import LiveAccounts, is_live_ref
 from ..governance.risk import HARD_LIMITS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
-from ..journal import Journal, JournalEvent, trade_results
+from ..journal import Journal, JournalEvent, Results, trade_results
 from ..triggers.config import AutomationConfig
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
-from .charts import responsive_chart, sparkline
+from .charts import pnl_calendar, responsive_chart, sparkline
 from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
 from .markdown import render as markdown
 from .runner import RunnerState, SignalRunner
@@ -1460,6 +1460,28 @@ class WebApp:
                 [[str(s.trades), str(s.wins), rate, _signed(s.pnl), pf, avg_r]],
             )
         )
+        parts.append(self._result_charts(results, since))
+        parts.append("<h2>Daily P&amp;L</h2>")
+        parts.append(_calendars(results, since))
+        symbols = results.by_symbol()
+        parts.append("<h2>By symbol</h2>")
+        parts.append(
+            _table(
+                ["Symbol", "Trades", "Won", "Win rate", "P&L", "Average R"],
+                [
+                    [
+                        _symbol_link(name),
+                        str(g.trades),
+                        str(g.wins),
+                        f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
+                        _signed(g.pnl),
+                        f"{g.average_r:+.2f}R" if g.average_r is not None else "-",
+                    ]
+                    for name, g in sorted(symbols.items(), key=lambda kv: (-kv[1].pnl, kv[0]))
+                ],
+                num=(1, 2, 3, 4, 5),
+            )
+        )
         groups = results.by_playbook()
         if groups:
             parts.append("<h2>By playbook</h2>")
@@ -1498,6 +1520,59 @@ class WebApp:
                 )
             )
         return "Results", "\n".join(parts)
+
+    def _result_charts(self, results: Results, since: datetime | None) -> str:
+        """Equity from the journal's daily snapshots, per account, and the realized P&L
+        of the closed trades added up, both over the window."""
+        cards = []
+        snaps = self.journal.events(kind="equity_snapshot", since=since)
+        accounts: dict[str, list[JournalEvent]] = {}
+        for e in snaps:
+            accounts.setdefault(e.account_ref or "", []).append(e)
+        for ref, events in sorted(accounts.items(), key=lambda kv: -len(kv[1]))[:2]:
+            dates = [e.ts for e in events]
+            values = [Decimal(str(e.payload["equity"])) for e in events]
+            chart = responsive_chart(
+                dates,
+                values,
+                unit="$",
+                name=f"equity of {ref}",
+                labels=[_day_label(d) for d in dates],
+                empty="Not enough equity snapshots yet for a curve.",
+            )
+            cards.append(
+                f'<div class="card chartbox"><div class="charthead">Equity · {escape(ref)}'
+                f'<span class="muted">one snapshot a day the account traded</span></div>'
+                f"{chart}</div>"
+            )
+        trades = sorted(results.trades, key=lambda t: t.closed_at)
+        if trades:
+            start = since or min(t.opened_at for t in trades)
+            dates = [min(start, trades[0].closed_at)] + [t.closed_at for t in trades]
+            running, values = Decimal(0), [Decimal(0)]
+            for t in trades:
+                running += t.pnl
+                values.append(running)
+            chart = responsive_chart(
+                dates,
+                values,
+                [("break-even", Decimal(0))],
+                unit="$",
+                name="realized P&L, added up",
+                labels=["start"] + [f"{_day_label(t.closed_at)} · {t.symbol}" for t in trades],
+                empty="",
+            )
+            cards.append(
+                '<div class="card chartbox"><div class="charthead">Realized P&amp;L'
+                '<span class="muted">closed trades, added up</span></div>'
+                f"{chart}</div>"
+            )
+        if not accounts:
+            cards.append(
+                '<p class="muted">No equity snapshots in this window yet: the order gate '
+                "records the account's equity the first time it checks an order each day.</p>"
+            )
+        return '<div class="charts">' + "".join(cards) + "</div>"
 
     def _backtest(self, query: dict[str, str]) -> tuple[str, str]:
         if self.backtest is None or self.backtests is None:
@@ -2201,6 +2276,27 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
   stroke: var(--card); stroke-width: 4px; stroke-linejoin: round; }
 .chart .dot { fill: currentColor; }
 .chartbox { padding: 10px 12px 4px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px;
+  margin: 12px 0; }
+.charts .chartbox, .cals .card { margin: 0; min-width: 0; }
+.charthead { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-weight: 600; font-size: 13.5px; }
+.charthead .muted { font-weight: 400; font-size: 12px; }
+.cals { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.cals .card { padding: 10px; }
+table.cal { table-layout: fixed; }
+table.cal caption { text-align: left; font-weight: 600; font-size: 13.5px; padding: 0 2px 6px; }
+table.cal caption span { font-weight: 500; margin-left: 6px; }
+table.cal th { text-align: center; padding: 2px; font-size: 11px; }
+table.cal td { padding: 3px; height: 42px; vertical-align: top; border: 1px solid var(--line);
+  font-size: 11px; }
+table.cal td.pad { border: none; }
+table.cal td .n { display: block; color: var(--muted); }
+table.cal td .pnl { display: block; font-weight: 600; font-size: 10.5px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+table.cal td.good { background: var(--good-soft); color: var(--good); }
+table.cal td.bad { background: var(--bad-soft); color: var(--bad); }
+table.cal td.today .n { color: var(--accent); font-weight: 700; }
 .quote { display: flex; align-items: baseline; gap: 12px; margin: -6px 0 12px; }
 .quote .big { font-size: 30px; font-weight: 600; letter-spacing: -.02em;
   font-variant-numeric: tabular-nums; }
@@ -3774,6 +3870,32 @@ def _backtest_result(d: dict[str, Any]) -> str:
     else:
         parts.append(_empty("No trades: the strategy never bought in this period."))
     return "\n".join(parts)
+
+
+def _day_label(ts: datetime) -> str:
+    return ts.astimezone(MARKET_TZ).strftime("%b %d, %Y")
+
+
+def _calendars(results: Results, since: datetime | None, most: int = 6) -> str:
+    """A month grid of realized P&L for each month of the window (newest first), or for
+    all time the newest months with a trade closed, and this month."""
+    daily = results.by_day(MARKET_TZ)
+    today = datetime.now(MARKET_TZ).date()
+    if since is not None:
+        first = since.astimezone(MARKET_TZ).date()
+        months = []
+        y, m = today.year, today.month
+        while (y, m) >= (first.year, first.month) and len(months) < most:
+            months.append((y, m))
+            y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    else:
+        months = sorted({(d.year, d.month) for d in daily} | {(today.year, today.month)})
+        months = months[::-1][:most]
+    return (
+        '<div class="cals">'
+        + "".join(f'<div class="card">{pnl_calendar(y, m, daily, today)}</div>' for y, m in months)
+        + "</div>"
+    )
 
 
 def _today_tile(a: Account, snaps: Sequence[JournalEvent], now: datetime) -> str:

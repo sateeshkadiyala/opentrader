@@ -2453,3 +2453,95 @@ def test_ui_uses_the_saved_key(monkeypatch, tmp_path, isolated_home, capsys):
     assert (isolated_home / "ui.key").read_text().strip() == started[2]
     out = capsys.readouterr().out
     assert "made a new login key" in out
+
+
+# -- results: curves, the calendar and symbols ------------------------------------------------
+
+
+def _traded_journal(journal, snapshots=True):
+    """Two AAPL trades (a win and a loss) and an MSFT win, closed on two days, with equity
+    snapshots: the way the gate records them."""
+    from datetime import timedelta
+
+    from opentrader.core import Order, OrderStatus
+    from opentrader.journal import trade_results
+
+    clock = {"now": NOW - timedelta(days=3)}
+    journal._clock = lambda: clock["now"]
+    n = 0
+
+    def fill(symbol, side, qty, price):
+        nonlocal n
+        n += 1
+        intent = OrderIntent("paper:main", Instrument(symbol), side, D(qty))
+        order = Order(f"o-{n}", intent, OrderStatus.FILLED, D(qty), D(price))
+        journal.record("order", {"order": order}, order_id=f"o-{n}", account_ref="paper:main")
+        journal.record(
+            "fill",
+            {"quantity": str(qty), "price": str(price)},
+            order_id=f"o-{n}",
+            account_ref="paper:main",
+        )
+
+    def snap(equity):
+        if snapshots:
+            journal.record("equity_snapshot", {"equity": equity}, account_ref="paper:main")
+
+    snap("10000")
+    fill("AAPL", Side.BUY, 10, 100)
+    fill("AAPL", Side.SELL, 10, 110)  # +100
+    fill("MSFT", Side.BUY, 5, 200)
+    clock["now"] = NOW - timedelta(days=1)
+    snap("10100")
+    fill("MSFT", Side.SELL, 5, 210)  # +50
+    fill("AAPL", Side.BUY, 10, 100)
+    fill("AAPL", Side.SELL, 10, 97)  # -30
+    clock["now"] = NOW
+    snap("10120")
+    return trade_results(journal)
+
+
+def test_results_show_curves_a_calendar_and_symbols(tmp_path):
+    import re
+
+    web, journal, _ = app(tmp_path)
+    results = _traded_journal(journal)
+    assert {k: (g.trades, g.pnl) for k, g in results.by_symbol().items()} == {
+        "AAPL": (2, D(70)),
+        "MSFT": (1, D(50)),
+    }
+    body = get(web, "/report").body
+    assert 'aria-label="equity of paper:main"' in body and "$10,100.00" in body
+    assert 'aria-label="realized P&amp;L, added up"' in body and "break-even" in body
+    assert body.count(' wide" viewBox') == 2 and body.count(' narrow" viewBox') == 2
+    assert "data-points=" in body  # hover values for the script
+    # the calendar: this month, with the two days' P&L
+    month = datetime.now(MARKET_TZ).strftime("%B %Y")
+    assert f"<caption>{month}" in body
+    days = results.by_day(MARKET_TZ)
+    assert sorted(days.values()) == [D(20), D(100)]
+    assert 'class="day good' in body and "$100.00" in body
+    # by symbol: trades, won, win rate and P&L, best first
+    table = body.split("<h2>By symbol</h2>")[1].split("</table>")[0]
+    rows = re.findall(r"<tr>(.*?)</tr>", table)
+    assert "AAPL" in rows[1] and "50%" in rows[1] and "+$70.00" in rows[1]
+    assert "MSFT" in rows[2] and "100%" in rows[2]
+
+
+def test_results_window_and_the_month_grid(tmp_path):
+    from opentrader.surfaces.charts import pnl_calendar
+
+    web, journal, _ = app(tmp_path)
+    _traded_journal(journal)
+    web.journal = journal
+    body = get(web, "/report?days=7").body
+    assert "Equity · paper:main" in body
+    cal = pnl_calendar(2026, 2, {})
+    assert "<caption>February 2026" in cal and cal.count("<tr>") == 6  # head and 5 weeks
+    web, journal, _ = app(tmp_path)
+    _traded_journal(journal, snapshots=False)
+    body = get(web, "/report").body
+    assert "No equity snapshots in this window" in body and "Realized P&amp;L" in body
+    from datetime import date
+
+    assert "-$5.00" in pnl_calendar(2026, 2, {date(2026, 2, 3): D(-5)})

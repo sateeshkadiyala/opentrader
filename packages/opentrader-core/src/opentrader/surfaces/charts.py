@@ -1,11 +1,18 @@
-"""Small inline SVG charts for the web UI, drawn on the server: no chart library, no script."""
+"""Small inline SVG charts for the web UI, drawn on the server: no chart library, and no
+script needed. A chart given `labels` also carries each point's position, label and value
+(`data-points`), which the UI's own script uses to show the value under the pointer; without
+the script it is the same chart, minus that.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime
+import calendar
+import json
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
 from decimal import Decimal
 from html import escape
+from typing import Any
 
 
 def _scale(values: Sequence[float], lo: float, hi: float, top: float, bottom: float) -> list[float]:
@@ -30,6 +37,10 @@ def sparkline(values: Sequence[Decimal | float], width: int = 220, height: int =
     )
 
 
+def _amount(value: float, unit: str) -> str:
+    return f"-{unit}{-value:,.2f}" if value < 0 else f"{unit}{value:,.2f}"
+
+
 def price_chart(
     dates: Sequence[datetime],
     closes: Sequence[Decimal],
@@ -38,12 +49,20 @@ def price_chart(
     height: int = 260,
     grid: int = 4,
     size: str = "",
+    *,
+    stamp: str | None = None,
+    labels: Sequence[str] | None = None,
+    unit: str = "",
+    name: str = "price chart",
+    empty: str = "Not enough price history for a chart.",
 ) -> str:
-    """Daily closes as a line with a soft fill, a few price gridlines, the first and last
-    dates, and dashed lines for `levels` such as the average cost or a stop. `size` is an
-    extra class for the svg (see `responsive_chart`)."""
+    """Closes as a line with a soft fill, a few price gridlines, the first and last dates,
+    and dashed lines for `levels` such as the average cost or a stop. `size` is an extra
+    class for the svg (see `responsive_chart`); `stamp` the strftime for the two dates
+    (chosen from the span when None); `labels` one hover label per point; `unit` goes before
+    each amount ("$")."""
     if len(closes) < 2:
-        return '<p class="muted">Not enough price history for a chart.</p>'
+        return f'<p class="muted">{escape(empty)}</p>'
     left, right, top, bottom = 8, width - 64, 10, height - 26
     vals = [float(c) for c in closes]
     marks = [float(v) for _, v in levels]
@@ -57,16 +76,23 @@ def price_chart(
     area = f"{left},{bottom} {line} {right},{bottom}"
     tone = "good" if vals[-1] >= vals[0] else "bad"
     extra = f" {size}" if size else ""
+    hover = ""
+    if labels is not None and len(labels) == len(vals):
+        points = [
+            [round(x, 1), round(y, 1), label, _amount(v, unit)]
+            for x, y, label, v in zip(xs, ys, labels, vals, strict=True)
+        ]
+        hover = f' data-points="{escape(json.dumps(points, separators=(",", ":")))}"'
     parts = [
         f'<svg class="chart {tone}{extra}" viewBox="0 0 {width} {height}" width="100%" role="img" '
-        f'aria-label="price chart">'
+        f'aria-label="{escape(name)}"{hover}>'
     ]
     for k in range(grid):
         price = lo + (hi - lo) * (k + 0.5) / grid
         (y,) = _scale([price], lo, hi, top, bottom)
         parts.append(
             f'<line class="grid" x1="{left}" x2="{right}" y1="{y:.1f}" y2="{y:.1f}"/>'
-            f'<text class="axis" x="{right + 6}" y="{y + 4:.1f}">{price:,.2f}</text>'
+            f'<text class="axis" x="{right + 6}" y="{y + 4:.1f}">{_amount(price, unit)}</text>'
         )
     parts.append(f'<polygon class="area" points="{area}"/>')
     parts.append(f'<polyline class="line" points="{line}"/>')
@@ -85,7 +111,14 @@ def price_chart(
             f'<text class="level-label" x="{left + 4}" y="{label_y:.1f}">{escape(label)}</text>'
         )
     parts.append(f'<circle class="dot" cx="{xs[-1]:.1f}" cy="{ys[-1]:.1f}" r="3.5"/>')
-    stamp = "%b %d, %Y" if (dates[-1] - dates[0]).days > 300 else "%b %d"
+    if hover:  # moved and filled in by the script, under the pointer
+        parts.append(
+            f'<g class="hover" visibility="hidden"><line class="cross" y1="{top}" '
+            f'y2="{bottom}"/><circle class="spot" r="4"/><text class="tip" y="{top + 12}">'
+            "</text></g>"
+        )
+    if stamp is None:
+        stamp = "%b %d, %Y" if (dates[-1] - dates[0]).days > 300 else "%b %d"
     for x, anchor, when in ((left, "start", dates[0]), (right, "end", dates[-1])):
         parts.append(
             f'<text class="axis" x="{x}" y="{height - 6}" text-anchor="{anchor}">'
@@ -99,12 +132,52 @@ def responsive_chart(
     dates: Sequence[datetime],
     closes: Sequence[Decimal],
     levels: Sequence[tuple[str, Decimal]] = (),
+    **options: Any,
 ) -> str:
     """The price chart twice: wide for a desktop, and drawn about a phone's width for a
     phone, so its labels stay readable there instead of shrinking with a scaled-down wide
-    chart. The page's CSS shows one of them (`.chart.wide` and `.chart.narrow`)."""
+    chart. The page's CSS shows one of them (`.chart.wide` and `.chart.narrow`). `options`
+    go to `price_chart` (stamp, labels, unit, name, empty)."""
     if len(closes) < 2:
-        return price_chart(dates, closes, levels)
-    return price_chart(dates, closes, levels, size="wide") + price_chart(
-        dates, closes, levels, width=380, height=230, grid=3, size="narrow"
+        return price_chart(dates, closes, levels, **options)
+    return price_chart(dates, closes, levels, size="wide", **options) + price_chart(
+        dates, closes, levels, width=380, height=230, grid=3, size="narrow", **options
+    )
+
+
+def pnl_calendar(
+    year: int, month: int, daily: Mapping[date, Decimal], today: date | None = None
+) -> str:
+    """One month of realized P&L as a grid of days, Monday first: each day with trades
+    closed shows its P&L, green or red. A table, so it reads without the colours too."""
+    weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(year, month)
+    total = sum((v for d, v in daily.items() if (d.year, d.month) == (year, month)), Decimal(0))
+    head = "".join(
+        f'<th scope="col">{d}</th>' for d in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    )
+    rows = []
+    for week in weeks:
+        cells = []
+        for n in week:
+            if not n:
+                cells.append('<td class="pad"></td>')
+                continue
+            day = date(year, month, n)
+            pnl = daily.get(day)
+            cls = ["day"]
+            if day == today:
+                cls.append("today")
+            if pnl is None:
+                body = ""
+            else:
+                cls.append("good" if pnl > 0 else "bad" if pnl < 0 else "flat")
+                body = f'<span class="pnl">{_amount(float(pnl), "$")}</span>'
+            cells.append(f'<td class="{" ".join(cls)}"><span class="n">{n}</span>{body}</td>')
+        rows.append("<tr>" + "".join(cells) + "</tr>")
+    name = date(year, month, 1).strftime("%B %Y")
+    tone = "good" if total > 0 else "bad" if total < 0 else "muted"
+    return (
+        f'<table class="cal"><caption>{name} <span class="{tone}">'
+        f"{_amount(float(total), '$')}</span></caption><thead><tr>{head}</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
     )
