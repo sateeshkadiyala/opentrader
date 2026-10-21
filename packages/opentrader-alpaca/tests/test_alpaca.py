@@ -374,6 +374,7 @@ def test_a_trailing_stop_from_the_app_does_not_break_trading():
     assert first.intent.order_type is OrderType.STOP and first.intent.stop_price == D(95)
     assert first.broker_payload["alpaca_type"] == "trailing_stop"
     assert second.intent.order_type is OrderType.MARKET  # no stop level to show
+    fake.now = datetime.now(UTC)  # the gate runs on the real clock, so the quote must be fresh
     gate = OrderGate(a, a, Journal(), approver=lambda ticket: True)
     res = gate.propose(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1)))
     assert res.outcome == "submitted"
