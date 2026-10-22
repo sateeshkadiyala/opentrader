@@ -231,7 +231,7 @@ class AutomationConfig:
             token_budget=int(budget),
             jobs=jobs,
             sources=sources,
-            notifiers=_notifiers(data.get("notify")),
+            notifiers=_echo_free(_notifiers(data.get("notify")), sources),
         )
 
 
@@ -321,6 +321,20 @@ def _notifiers(raw: Any) -> tuple[Notify, ...]:
     if len(seen) != len(set(seen)):
         raise ValueError("each [[notify]] destination must be listed once")
     return found
+
+
+def _echo_free(notifiers: tuple[Notify, ...], sources: tuple[Source, ...]) -> tuple[Notify, ...]:
+    """Refuse a Discord channel that gets alerts and is read as a source by the same bot:
+    its "Sold 10 AAPL" would come back as a trade call."""
+    read = {(s.ref, chat) for s in sources for chat in s.chats}
+    for n in notifiers:
+        if n.connector == "discord" and n.channel and (n.ref, n.channel) in read:
+            raise ValueError(
+                f"[[notify]] {n.ref} sends alerts to channel {n.channel}, which [[sources]] "
+                f"{n.ref} reads trade calls from; its alerts would come back as calls. Send "
+                "them to another channel, or to you (dm = your user id)"
+            )
+    return notifiers
 
 
 def _notify(raw: Any, name: str, legacy: bool = False) -> Notify:

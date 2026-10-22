@@ -11,6 +11,8 @@ morning brief to one channel (`channel = "<id>"`, where it needs Send Messages) 
 direct message (`dm = "<your user id>"`). It sends nowhere else. The text is escaped for
 Discord's markdown and sent with no mentions allowed, so a trade call that says @everyone
 pings nobody. There are no buttons: tickets are approved in the web UI or the terminal.
+The bot's own messages are never read as trade calls, so an alert ("Sold 10 AAPL") posted
+where it also reads can't come back as a signal; the config refuses that channel anyway.
 
 Only bots: reading Discord with your own account's token breaks Discord's terms and can get
 the account banned, so this connector does not offer it.
@@ -62,6 +64,7 @@ class DiscordFeed:
         )
         self._last: dict[str, str] = {}
         self._titles: dict[str, str] = {}
+        self._me: str | None = None  # the bot's own user id, once asked
         self.last_errors: list[str] = []  # channels the last poll could not read
 
     def poll(self) -> list[ChatMessage]:
@@ -94,10 +97,11 @@ class DiscordFeed:
         )
         out = []
         last = self._last[channel]
+        me = self._my_id() if batch else ""
         for msg in sorted(batch, key=lambda m: int(m["id"])):  # Discord sends newest first
             last = msg["id"]
             text = _text(msg)
-            if text:
+            if text and str((msg.get("author") or {}).get("id") or "") != me:
                 out.append(
                     ChatMessage(
                         self.source,
@@ -112,6 +116,12 @@ class DiscordFeed:
                 )
         self._last[channel] = last  # only once the whole batch is read
         return out
+
+    def _my_id(self) -> str:
+        """The bot's user id: its own messages (the alerts it posts) aren't trade calls."""
+        if self._me is None:
+            self._me = str(self._get("/users/@me").get("id") or "")
+        return self._me
 
     def chats(self) -> list[tuple[str, str]]:
         """Text channels in the servers the bot is in, to find the ids for the config."""

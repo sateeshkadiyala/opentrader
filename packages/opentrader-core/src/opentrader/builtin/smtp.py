@@ -28,7 +28,7 @@ from ..connectors.descriptor import AuthField, ConnectorDescriptor, Mode, Valida
 from ..core.escape import for_html, one_line, plain
 from ..core.ports import Notification, Port, SendResult
 
-TIMEOUT = 20.0
+TIMEOUT = 10.0  # seconds to connect, and for each command after: a server down costs this
 STARTTLS_PORT = 587
 TLS_PORT = 465
 _ADDRESS = re.compile(r"[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[A-Za-z]{2,}")

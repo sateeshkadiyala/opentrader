@@ -19,7 +19,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -124,6 +124,34 @@ class Journal:
                 raise
             self._db.commit()
             return event_id
+
+    def record_order_if(
+        self,
+        order_id: str,
+        records: Sequence[tuple[str, dict[str, Any]]],
+        *,
+        account_ref: str | None,
+        ticket_id: str | None,
+        allow: Callable[[JournalEvent | None], bool],
+    ) -> bool:
+        """Record each (kind, payload) for an order only if `allow` passes on its latest
+        "order" event (None when there's none yet), in one write-locked transaction like
+        `record_if`: two processes syncing the same fill record it once. True when recorded.
+        """
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                last = self.events(kind="order", order_id=order_id, limit=1, newest_first=True)
+                if not allow(last[0] if last else None):
+                    self._db.rollback()
+                    return False
+                for kind, payload in records:
+                    self._insert(kind, payload, account_ref, ticket_id, order_id)
+            except BaseException:
+                self._db.rollback()
+                raise
+            self._db.commit()
+            return True
 
     def _insert(
         self,

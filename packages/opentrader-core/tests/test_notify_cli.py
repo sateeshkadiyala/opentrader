@@ -300,3 +300,35 @@ def test_run_sends_alerts_to_each_destination(monkeypatch, capsys, tmp_path):
     assert [n.title for n in chat.sent] == [f"Ticket {item.ticket_id}"]  # the one with buttons
     assert cli.main(run) == 0
     assert len(slack.sent) == 1  # once
+
+
+def test_the_fill_check_tries_the_broker_again_after_a_failed_open(monkeypatch):
+    """A broker that can't be opened once (a keychain locked at boot) isn't given up on."""
+    import argparse
+
+    from opentrader.triggers import AutomationConfig
+
+    config = AutomationConfig.from_mapping({"notify": [{"ref": "slack:desk"}]})
+    opened, synced = [], []
+
+    class Gate:
+        def __init__(self, *args):
+            pass
+
+        def sync(self):
+            synced.append(1)
+
+    def open_connectors(*args, **kw):
+        opened.append(1)
+        return (None, None) if len(opened) == 1 else ("data", "broker")
+
+    now = [1000.0]
+    monkeypatch.setattr(cli, "open_connectors", open_connectors)
+    monkeypatch.setattr(cli, "OrderGate", Gate)
+    monkeypatch.setattr(cli.clock, "monotonic", lambda: now[0])
+    args = argparse.Namespace(data=None, data_dir=None, paper_state=None, broker="alpaca:paper")
+    sync = cli.order_sync(args, Journal(), config)
+    for _ in range(3):
+        sync()
+        now[0] += cli.SYNC_EVERY + 1
+    assert len(opened) == 2 and len(synced) == 2

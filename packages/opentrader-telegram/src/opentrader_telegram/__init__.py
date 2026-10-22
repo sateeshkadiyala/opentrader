@@ -31,6 +31,7 @@ import httpx
 
 from opentrader.connectors import AuthField, ConnectorDescriptor, Mode, ValidationResult
 from opentrader.core import ChatMessage, Notification, Port, Reply, SendResult
+from opentrader.core.escape import plain
 from opentrader.core.paths import home
 
 API = "https://api.telegram.org"
@@ -88,15 +89,17 @@ class TelegramBotFeed:
     def send(self, notification: Notification) -> SendResult:
         if not self.notify_chat:
             return SendResult(False, error="no chat to send to; set chat under [notify]")
-        text = (
-            f"{notification.title}\n\n{notification.body}"
-            if notification.body
-            else notification.title
-        )
+        # plain text (no parse_mode), so a call's or a model's text can't add markup, and
+        # defanged, so only our own link is one to tap; no previews of it either
+        title, body = plain(notification.title), plain(notification.body)
+        text = f"{title}\n\n{body}" if body else title
         if notification.link:
             text += f"\n\n{notification.link}"
-        # plain text (no parse_mode), so a call's or a model's text can't add markup
-        params: dict[str, Any] = {"chat_id": self.notify_chat, "text": text}
+        params: dict[str, Any] = {
+            "chat_id": self.notify_chat,
+            "text": text,
+            "link_preview_options": {"is_disabled": True},
+        }
         if notification.actions:
             params["reply_markup"] = {
                 "inline_keyboard": [

@@ -715,11 +715,15 @@ with the Real money box ticked.
 
 What comes from a signal or a model, a trade call's text or a rationale, is escaped for each
 app so it can't ping `@everyone` or `<!channel>`, add a link or change the markup; links in
-it are shown defanged (`https[:]//...`). Messages never hold keys, account numbers or the
+it are shown defanged (`https[:]//evil[.]example`, `mailto[:]`). Messages never hold keys, account numbers or the
 web UI's login key. Each destination gets at most six messages a minute; past that, what's
 waiting goes out as one message listing it all, so a burst of fills is one ping. A send that
-fails is tried again up to three times, journaled as `notify_failed`, and never holds up the
-run or an order; each one sent is journaled as `notify_sent`, with its kind and title only.
+fails is tried again after 1 and then 5 minutes, three tries in all, journaled as
+`notify_failed`, and never holds up the run or an order (a destination that fails gets
+nothing more that pass); each one sent is journaled as `notify_sent`, with its kind and title
+only. Alerts still waiting when `opentrader run` stops go out when it starts again, if they
+are less than a day old. The Discord bot never reads its own messages, and a channel it reads
+trade calls from can't be a `[[notify]]` channel.
 
 To see fills and exits while nobody is at the terminal, `opentrader run` asks the broker for
 order updates about once a minute when a destination wants them.

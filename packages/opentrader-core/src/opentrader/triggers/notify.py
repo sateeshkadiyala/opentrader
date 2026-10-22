@@ -37,6 +37,10 @@ LIVE_NOTE = (
     "Real money: this is a live order. Approve it in the terminal "
     "(`opentrader inbox approve {ticket}`) or in the web UI with the Real money box ticked."
 )
+BRIEF_LIVE_NOTE = (
+    "Real money: a live ticket is approved only in the terminal (`opentrader inbox approve "
+    "<ticket>`) or in the web UI with the Real money box ticked."
+)
 
 
 def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
@@ -289,10 +293,13 @@ def morning_brief(
         lines.append(f"\nWaiting for you ({len(waiting)}):")
         for item in waiting:
             i = item.intent
+            live = " (live, real money)" if is_live_ref(i.account_ref) else ""
             lines.append(
                 f"  {item.ticket_id} {i.side.value.upper()} {i.quantity.normalize():f} "
-                f"{i.instrument.symbol} from {item.origin}"
+                f"{i.instrument.symbol} from {item.origin}{live}"
             )
+        if any(is_live_ref(item.intent.account_ref) for item in waiting):
+            lines.append(BRIEF_LIVE_NOTE)
     else:
         lines.append("\nNothing waiting in the inbox.")
 

@@ -119,7 +119,7 @@ from .triggers import (
     morning_brief,
     parse_call,
 )
-from .triggers.alerts import Outbox, describe_alerts, safe_error, send_safely
+from .triggers.alerts import Outbox, describe_alerts, destination_id, safe_error, send_safely
 from .triggers.config import ALERT_KINDS, LATE_START, Notify
 from .triggers.notify import PlaceTicket, drifted
 from .triggers.tradingview import WEBHOOK_PATH
@@ -2877,6 +2877,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     finally:
         if server is not None:
             server.stop()
+        if hasattr(lock, "close"):
+            lock.close()  # the next loop may start now, even in this process
 
 
 UI_PORT_ENV = "OPENTRADER_UI_PORT"  # set by `opentrader ui` for the loop it starts
@@ -2902,7 +2904,7 @@ def order_sync(
     minute. None when no destination wants them."""
     if not any(n.alerts & {"fills", "exits"} for n in config.notifiers):
         return None
-    gate: list[OrderGate | None] = []
+    gate: list[OrderGate] = []
     last = [0.0]
 
     def sync() -> None:
@@ -2913,9 +2915,10 @@ def order_sync(
             data, broker = open_connectors(
                 args.data, args.data_dir, _path(args.paper_state), args.broker
             )
-            gate.append(OrderGate(broker, data, journal) if broker and data else None)
-        if gate[0] is not None:
-            gate[0].sync()
+            if not (broker and data):
+                return  # tried again in SYNC_EVERY: a keychain locked at boot, a blip
+            gate.append(OrderGate(broker, data, journal))
+        gate[0].sync()
 
     return sync
 
@@ -3206,7 +3209,8 @@ def show_brief(args: argparse.Namespace, journal_path: str | None) -> int:
             status = 1
             continue
         error = send_safely(notifier, brief)
-        journal.record("brief_failed" if error else "brief_sent", {"ref": n.ref, "error": error})
+        payload = {"ref": n.ref, "dest": destination_id(n), "error": error}
+        journal.record("brief_failed" if error else "brief_sent", payload)
         if error:
             print(f"error: couldn't send it to {n.ref}: {error}", file=sys.stderr)
             status = 1

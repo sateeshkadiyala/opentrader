@@ -118,6 +118,50 @@ def test_resting_limit_order_fill_is_synced_to_the_journal():
     assert gate.sync() == []
 
 
+def test_two_processes_syncing_one_fill_journal_it_once(tmp_path):
+    """The web UI's sync and the run loop's, on one journal file, at the same moment."""
+    import threading
+
+    from opentrader.core import Account, Order
+
+    path = tmp_path / "journal.db"
+    intent = OrderIntent(
+        "paper:main", Instrument("AAPL"), Side.BUY, D(10), OrderType.LIMIT, limit_price=D(100)
+    )
+    Journal(path).record(
+        "order",
+        {"order": Order("o-1", intent, OrderStatus.OPEN)},
+        account_ref="paper:main",
+        ticket_id="t-1",
+        order_id="o-1",
+    )
+
+    class Broker:
+        def account(self):
+            return Account("paper:main", "USD", D(9000), D(10000), D(10000))
+
+        def orders(self, status=None):
+            return [Order("o-1", intent, OrderStatus.FILLED, D(10), D(100))]
+
+    ui, run = Journal(path, check_same_thread=False), Journal(path, check_same_thread=False)
+    ui_gate, run_gate = OrderGate(Broker(), None, ui), OrderGate(Broker(), None, run)
+    read = ui.events
+    other = threading.Thread(target=run_gate.sync)
+
+    def events(*args, **kw):
+        found = read(*args, **kw)
+        if kw.get("order_id") == "o-1" and kw.get("limit") == 1 and not other.is_alive():
+            other.start()  # the run loop's sync, right after the UI's read
+            other.join(0.5)
+        return found
+
+    ui.events = events
+    ui_gate.sync()
+    other.join(10)
+    fills = Journal(path).events(kind="fill", order_id="o-1")
+    assert len(fills) == 1
+
+
 def test_cancel_is_journaled_under_the_ticket():
     gate, _, journal, _ = setup()
     res = gate.propose(buy(limit=98))
