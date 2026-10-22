@@ -386,7 +386,7 @@ def test_run_says_when_the_model_passes_without_a_reason(monkeypatch, capsys, tm
     desk = ["--data", "csv", "--data-dir", str(tmp_path), "--paper-state", ""]
     config = str(tmp_path / "none.toml")
     assert cli.main(["run", "--once", "--config", config, "--journal", journal, *desk]) == 0
-    assert "no order, and the model gave no reason" in capsys.readouterr().out
+    assert "no order. The model gave an empty reply, twice" in capsys.readouterr().out
 
 
 def test_kill_stops_run_through_its_cleanup(monkeypatch, tmp_path):

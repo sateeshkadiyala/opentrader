@@ -36,6 +36,12 @@ buy or sell."""
 
 
 EMPTY_ANSWER = "(no answer)"
+# Small local models sometimes end a turn with an empty reply, often right after tool results.
+# They are asked once more before the user is told.
+EMPTY_NUDGE = (
+    "Your last reply was empty. Answer the user now in plain text, using the tool results "
+    "above. Call another tool only if you must."
+)
 DEFAULT_MAX_HISTORY_CHARS = 200_000  # roughly 50,000 tokens of conversation
 DEFAULT_TOKEN_BUDGET = 2_000_000
 
@@ -146,6 +152,7 @@ class Engine:
             return self._budget_stop(session, [], 0)
         session.messages.append({"role": "user", "content": user_text})
         runs: list[ToolRun] = []
+        nudged = False
         for step in range(1, self.max_steps + 1):
             if self.over_budget(session):
                 result = self._budget_stop(session, runs, step - 1)
@@ -161,7 +168,14 @@ class Engine:
                 session.tokens_used += turn.usage.input_tokens + turn.usage.output_tokens
             self._emit("model_turn", turn)
             if not turn.tool_calls:
-                text = turn.text or ""
+                text = (turn.text or "").strip()
+                if not text and not nudged and step < self.max_steps:
+                    nudged = True
+                    self._emit("empty_reply", step)
+                    session.messages.append({"role": "user", "content": EMPTY_NUDGE})
+                    continue
+                if not text:
+                    text = empty_reply(session.model, bool(runs))
                 # Providers such as Anthropic reject an empty assistant message later in the
                 # history, which would break every following turn of the session.
                 session.messages.append({"role": "assistant", "content": text or EMPTY_ANSWER})
@@ -266,3 +280,15 @@ def _to_content(run: ToolRun) -> str:
         return json.dumps(payload, default=str, allow_nan=False)
     except ValueError:  # NaN or infinity: not valid JSON for the provider
         return json.dumps({"ok": False, "result": "the tool returned a non-finite number"})
+
+
+def empty_reply(model: str, used_tools: bool) -> str:
+    """What the user sees when the model answered nothing, even when asked again."""
+    after = " after reading the tool results" if used_tools else ""
+    text = f"The model gave an empty reply{after}, twice. Ask again, or try a larger model."
+    if model.startswith("ollama:"):
+        text += (
+            " Ollama's default context window (often 4,096 tokens) can cut off the tool "
+            "results; restart Ollama with OLLAMA_CONTEXT_LENGTH=32768 or more."
+        )
+    return text

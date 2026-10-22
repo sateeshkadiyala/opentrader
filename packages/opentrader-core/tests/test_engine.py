@@ -5,6 +5,7 @@ import pytest
 
 from opentrader.models import AssistantTurn, ToolCall, parse_openai_response
 from opentrader.runtime import Engine, Session, TierPolicy
+from opentrader.runtime.engine import EMPTY_NUDGE
 from opentrader.tools import BUILTIN_TOOLS, Tier, ToolRegistry, tool
 
 
@@ -158,11 +159,36 @@ def test_parse_openai_response_flags_bad_arguments():
     assert turn.tool_calls[0].parse_error
 
 
-def test_empty_answer_is_stored_as_a_placeholder():
+def test_an_empty_reply_is_asked_once_more():
+    args = dict(account_equity=10000, risk_percent=1, entry=100, stop=95)
+    gw = ScriptedGateway(
+        [
+            AssistantTurn(text=None, tool_calls=(call("position_size", **args),)),
+            AssistantTurn(text="  "),
+            AssistantTurn(text="Buy 20 shares."),
+        ]
+    )
     session = Session(model="m")
-    result = Engine(ScriptedGateway([AssistantTurn(text=None)]), registry()).run(session, "hi")
-    assert result.text == ""
-    assert session.messages[-1] == {"role": "assistant", "content": "(no answer)"}
+    result = Engine(gw, registry()).run(session, "plan PANW")
+    assert (result.text, result.steps, result.stop_reason) == ("Buy 20 shares.", 3, "answered")
+    assert gw.calls[2]["messages"][-1] == {"role": "user", "content": EMPTY_NUDGE}
+    assert session.messages[-1] == {"role": "assistant", "content": "Buy 20 shares."}
+
+
+def test_an_empty_reply_twice_says_what_to_try():
+    gw = ScriptedGateway([AssistantTurn(text=None), AssistantTurn(text="")])
+    session = Session(model="ollama:qwen3.5")
+    result = Engine(gw, registry()).run(session, "hi")
+    assert "empty reply, twice" in result.text and "OLLAMA_CONTEXT_LENGTH" in result.text
+    assert session.messages[-1] == {"role": "assistant", "content": result.text}
+    hosted = Engine(ScriptedGateway([AssistantTurn(text=None)] * 2), registry())
+    assert "OLLAMA" not in hosted.run(Session(model="anthropic:x"), "hi").text
+
+
+def test_an_empty_reply_on_the_last_step_is_not_retried():
+    gw = ScriptedGateway([AssistantTurn(text=None)])
+    result = Engine(gw, registry(), max_steps=1).run(Session(model="m"), "hi")
+    assert "empty reply" in result.text and len(gw.calls) == 1
 
 
 def test_interrupt_during_a_tool_still_answers_every_tool_call():
