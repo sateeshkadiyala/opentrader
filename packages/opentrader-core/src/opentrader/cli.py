@@ -90,8 +90,9 @@ from .governance.calendar import MARKET_TZ
 from .governance.live import DEFAULT_MAX_ORDER as DEFAULT_LIVE_MAX_ORDER
 from .governance.live import DEFAULT_MAX_ORDERS_PER_DAY as DEFAULT_LIVE_ORDERS_PER_DAY
 from .governance.live import HARD_MAX_ORDER as HARD_LIVE_MAX_ORDER
-from .journal import Journal, JournalEvent, results_tools, trade_results
+from .journal import Journal, JournalEvent, results_tools, tax_year, trade_results
 from .journal.results import Summary, review_summary
+from .journal.tax import NOTE as TAX_NOTE
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
 from .runtime.engine import (
@@ -2108,6 +2109,61 @@ def show_report(
             f"  ({results.unmatched_sells} sells had no buy in the journal to match, such as "
             "shares bought before opentrader; they are left out)"
         )
+    return 0
+
+
+def show_tax(
+    journal_path: str,
+    year: int,
+    account: str | None,
+    paper: bool,
+    csv_path: str | None,
+    limit: int = 20,
+) -> int:
+    if not journal_path:
+        print("the journal is off (in-memory only); set --journal or OPENTRADER_JOURNAL")
+        return 0
+    if not Path(journal_path).is_file():
+        print(f"no journal yet at {journal_path}")
+        return 0
+    journal = Journal(journal_path)
+    results = trade_results(journal, account_ref=account)
+    tax = tax_year(results, year, MARKET_TZ, keep=lambda ref: paper or is_live_ref(ref))
+    which = "every account" if paper else "real-money accounts"
+    print(f"tax worksheet for {year} ({account or which}), first in, first out")
+    if paper:
+        print("  includes paper accounts: practice only, nothing here is taxable")
+    if not tax.sales:
+        hint = "" if paper else "; --paper shows paper accounts too"
+        print(f"  no sales in {year}{hint}")
+        return 0
+    for label, long_term in (("short term", False), ("long term", True)):
+        t = tax.totals(long_term)
+        if t.sales:
+            noun = "sale" if t.sales == 1 else "sales"
+            wash = f", wash sales disallowed ${t.wash:,.2f}" if t.wash else ""
+            print(
+                f"  {label}: {t.sales} {noun}, proceeds ${t.proceeds:,.2f}, cost ${t.cost:,.2f}"
+                f"{wash}, gain or loss {_signed(t.gain)}"
+            )
+    print(f"  total gain or loss {_signed(tax.totals().gain)}")
+    if tax.carried:
+        print(
+            f"  ${tax.carried:,.2f} of disallowed losses is in the cost of shares you still "
+            "hold; it counts when you sell them"
+        )
+    print("sales")
+    for s in tax.sales[-limit:]:
+        term = "long" if s.long_term else "short"
+        wash = f"  W {s.wash:,.2f}" if s.wash else ""
+        print(
+            f"  {s.sold}  {s.description:<14} bought {s.acquired}  {_signed(s.gain)}  {term}{wash}"
+        )
+    if csv_path:
+        out = Path(csv_path).expanduser()
+        out.write_text(tax.to_csv(), encoding="utf-8")
+        print(f"wrote {len(tax.sales)} rows in Form 8949 columns to {out}")
+    print(TAX_NOTE)
     return 0
 
 
@@ -4148,6 +4204,13 @@ def main(argv: list[str] | None = None) -> int:
     report_cmd.add_argument("--account", help="only this account, such as alpaca:paper")
     report_cmd.add_argument("--playbook", help="only trades opened under this playbook")
     report_cmd.add_argument("-n", "--limit", type=int, default=20, help="recent trades to list")
+    tax_cmd = sub.add_parser("tax", help="a year's sales in Form 8949 columns, with wash sales")
+    tax_cmd.add_argument("--journal", default=journal_default)
+    tax_cmd.add_argument("--year", type=int, help="the tax year (default: this year)")
+    tax_cmd.add_argument("--account", help="only this account, such as alpaca:live")
+    tax_cmd.add_argument("--paper", action="store_true", help="include paper accounts (practice)")
+    tax_cmd.add_argument("--csv", metavar="FILE", help="also write the rows to a CSV file")
+    tax_cmd.add_argument("-n", "--limit", type=int, default=20, help="recent sales to list")
     journal_cmd = sub.add_parser("journal", help="show recent proposals, checks and orders")
     journal_cmd.add_argument("--journal", default=journal_default)
     journal_cmd.add_argument("-n", "--limit", type=int, default=30)
@@ -4451,6 +4514,13 @@ def main(argv: list[str] | None = None) -> int:
             print("error: --days must be zero or more", file=sys.stderr)
             return 2
         return show_report(path, args.days, args.account, args.playbook, args.limit)
+    if args.command == "tax":
+        path = str(Path(args.journal).expanduser()) if args.journal else ""
+        year = args.year or datetime.now(MARKET_TZ).year
+        if not 1900 < year < 10000:
+            print("error: --year must be a year, such as 2026", file=sys.stderr)
+            return 2
+        return show_tax(path, year, args.account, args.paper, args.csv, args.limit)
     if args.command == "journal":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         return show_journal(path, args.limit, args.ticket, args.all)

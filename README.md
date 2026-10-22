@@ -961,6 +961,26 @@ localhost, so firewall port 11434), or at an `ollama` service you uncomment in t
 user on 127.0.0.1 behind a Caddy on the same machine, with its files in
 `/var/lib/opentrader`; its comments list the setup commands.
 
+## Tax worksheet
+
+`opentrader tax --year 2026` lists the year's sales from your real-money accounts the way Form
+8949 lays them out: what was sold, when it was bought and sold, proceeds, cost basis and the
+gain or loss, split into short term and long term (held more than a year). `--csv FILE` writes
+the rows to a spreadsheet, and the web UI has the same worksheet under Results → Tax worksheet
+with a Download CSV button. Paper accounts are left out because nothing in them is taxable;
+`--paper` adds them, to see how a practice year would have looked.
+
+Lots close first in, first out, like most brokers' default. A loss on shares bought back
+within 30 days before or after the sale, in any of your accounts, is a wash sale: the row gets
+code W, the disallowed loss is added to the cost of the shares bought back, and their holding
+period takes over the days the sold shares were held. Losses carried into shares you still
+hold are shown separately, since they count when you sell.
+
+It is a worksheet to check against your broker's Form 1099-B, not tax advice. The journal has
+no commissions or fees, corporate actions or trades made outside opentrader, and the broker's
+figures are the ones reported to the IRS. Only sales of long positions are checked for wash
+sales, and an option counts as its own symbol, not as the stock.
+
 ## Backtesting
 
 Test a strategy on daily history before trusting it with an order. A backtest sizes every
@@ -1092,6 +1112,7 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader desks` | Lists installed desks with their roles, models and tools |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
+| `opentrader tax` | A year's sales in Form 8949 columns with wash sales; `--year`, `--csv FILE`, `--paper` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
 | `opentrader journal --ticket <id>` | Everything recorded for one ticket |
 | `opentrader journal --all` | Also shows each model turn and tool run |
