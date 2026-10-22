@@ -1532,9 +1532,18 @@ def doctor(
             team = desk_library().get(desk_name)
         except DeskError as exc:
             check.fail(str(exc))
+    playbook: Playbook | None = None
+    if team is not None and team.playbook:
+        # the desk's playbook sets the model and tightens the reviewer, as in `chat --desk`
+        playbook = load_library(home()).playbooks.get(team.playbook)  # _doctor_desk: missing
+        try:
+            limits = limits.tightened(playbook.risk) if playbook is not None else limits
+        except ValueError as exc:
+            check.fail(f"desk {team.name}'s playbook {team.playbook}: {exc}")
     model = (
         model
         or (team.model if team is not None else None)
+        or (playbook.model if playbook is not None else None)
         or os.environ.get("OPENTRADER_MODEL")
         or DEFAULT_MODEL
     )
@@ -2538,6 +2547,15 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
                     "it's a live order (real money); approve it in the web UI with Real money "
                     "ticked, or with `opentrader inbox approve`"
                 )
+                return False
+            review = ticket.review
+            seen = item.review.at if item.review is not None else None
+            if review is not None and review.needs_human and review.at != seen:
+                # asked again (the ticket's verdict was stale), and the user hasn't seen this one
+                why = f"the reviewer was asked again and now {review.headline()}"
+                if review.reasons:
+                    why += ": " + "; ".join(r.rstrip(".") for r in review.reasons)
+                moved.append(f"{why}. Look at it again with `opentrader inbox approve`")
                 return False
             # market prices, not order prices: a limit ticket's limit never moves
             why = drifted(item.ref_price or item.est_price, ticket.ref_price or ticket.est_price)

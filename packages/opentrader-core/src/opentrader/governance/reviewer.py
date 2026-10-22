@@ -288,26 +288,39 @@ class Reviewer:
         worker.start()
         worker.join(timeout)
         if not result:
-            raise TimeoutError(timeout)
+            raise ReviewTimeout(timeout)
         answer = result[0]
         if isinstance(answer, BaseException):
             raise answer
         return answer.text or ""
 
 
+class ReviewTimeout(Exception):
+    """The reviewer gave no answer within `seconds`: ours, not a timeout the model's own
+    client raised (that one is explained like any other error)."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
 def parse_verdict(text: str) -> tuple[Verdict, tuple[str, ...]]:
-    """The verdict and reasons in a reply, read defensively: the first JSON object in it
-    (code fences and words around it are fine). Anything else is unavailable."""
+    """The verdict and reasons in a reply, read defensively: the JSON objects in it that carry
+    a verdict (code fences and words around them are fine), with any <think> block left out.
+    When there are several (a draft, or a quoted signal, before the answer) the strictest wins,
+    so an earlier ok never beats a later reject. Anything else is unavailable."""
     unavailable: tuple[Verdict, tuple[str, ...]] = (
         "unavailable",
         ("its answer wasn't a verdict it could read",),
     )
-    data = _first_object(text or "")
-    if data is None:
+    found = [
+        (verdict, data)
+        for data in _objects(_THINK.sub(" ", text or ""))
+        if (verdict := str(data.get("verdict", "")).strip().lower()) in VERDICTS
+    ]
+    if not found:
         return unavailable
-    verdict = str(data.get("verdict", "")).strip().lower()
-    if verdict not in VERDICTS:
-        return unavailable
+    verdict, data = max(found, key=lambda f: VERDICTS.index(f[0]))
     raw = data.get("reasons")
     if isinstance(raw, str):
         raw = [raw]
@@ -319,16 +332,21 @@ def parse_verdict(text: str) -> tuple[Verdict, tuple[str, ...]]:
     return verdict, reasons[:MAX_REASONS]  # type: ignore[return-value]
 
 
-def _first_object(text: str) -> dict[str, Any] | None:
+# a reasoning model's thinking: closed, or (cut off) running to the end of the reply
+_THINK = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
+
+
+def _objects(text: str) -> list[dict[str, Any]]:
     decoder = json.JSONDecoder()
+    out = []
     for m in re.finditer(r"\{", text):
         try:
             value, _ = decoder.raw_decode(text, m.start())
         except ValueError:
             continue
         if isinstance(value, dict):
-            return value
-    return None
+            out.append(value)
+    return out
 
 
 def _clean(reason: str) -> str:
@@ -344,10 +362,9 @@ def _explain(exc: BaseException, model: str) -> str:
     """Why the reviewer couldn't answer, in words the user can act on, with keys hidden."""
     from ..surfaces.chat import explain_error  # the chat's wording; imported late (no cycle)
 
-    if isinstance(exc, TimeoutError):
-        seconds = exc.args[0] if exc.args and isinstance(exc.args[0], float) else REVIEW_TIMEOUT
+    if isinstance(exc, ReviewTimeout):
         return (
-            f"it didn't answer within {seconds:g} seconds; raise [reviewer] timeout_seconds "
+            f"it didn't answer within {exc.seconds:g} seconds; raise [reviewer] timeout_seconds "
             "in risk.toml or use a faster model"
         )
     return explain_error(exc, model, instead="change [reviewer] model in risk.toml")

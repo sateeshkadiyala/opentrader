@@ -10,7 +10,8 @@ changes or cancels an order: the lead alone proposes, and every order still goes
 Limits, so a desk can't run away:
 - at most `max_per_turn` consults per lead turn (one user message, or one signal);
 - at most `max_steps` model steps per consult;
-- a timeout per consult, checked before each model call and bounding each call;
+- a timeout per consult, checked before each model call and each tool run, and bounding
+  each model call;
 - the specialist's tokens count against the session's own token budget.
 
 A specialist that fails (a model error, a timeout, no answer) comes back to the lead as a
@@ -142,7 +143,7 @@ class Consults:
         self._skills = skills
         self._registries = {r.name: role_registry(tools, r) for r in desk.roles}
         self._lock = threading.Lock()
-        self._late = 0  # tokens of model calls that answered after their consult timed out
+        self._late = 0  # tokens of calls that answered late, before `session` was set
         self._turn: int | None = None
         self._count = 0
 
@@ -190,21 +191,28 @@ class Consults:
             raise ConsultError("the session's token budget is used up; answer without the desk")
         model = self.model_for(role)
         registry = self._registries[role.name]
+        base = lead.tokens_used  # a late call can add to the lead's count meanwhile
         sub = Session(
             model=model,
             system_prompt=specialist_prompt(self.desk, role, registry.names(), self._skills),
-            tokens_used=lead.tokens_used,  # the session's budget is shared
+            tokens_used=base,  # the session's budget is shared
         )
         used: list[str] = []
+        limit = self.timeout_for(model)
+        deadline = time.monotonic() + limit
 
         def step(kind: str, data: Any) -> None:
-            if kind == "tool_end" and isinstance(data, ToolRun):
+            if kind == "tool_start" and time.monotonic() >= deadline:
+                # slow tools used the time up: stop before the next one, not after them all
+                raise TimeoutError(limit)
+            # only the role's own tools: a made-up name is the specialist's text, and would
+            # reach the lead outside the answer's fence
+            if kind == "tool_end" and isinstance(data, ToolRun) and registry.get(data.call.name):
                 used.append(data.call.name)
             self._emit("consult_step", (role.name, kind, data))
 
-        limit = self.timeout_for(model)
         engine = Engine(
-            _Deadline(self.gateway, time.monotonic() + limit, limit, self._add_late),
+            _Deadline(self.gateway, deadline, limit, self._add_late),
             registry,
             TierPolicy(),  # no approver: a trade tool, were one ever here, is refused
             max_steps=self.max_steps,
@@ -226,7 +234,7 @@ class Consults:
         except Exception as exc:  # a model error or a timeout: the lead hears why, briefly
             error = explain(exc, model, limit)
         finally:
-            spent = max(sub.tokens_used - lead.tokens_used, 0)
+            spent = max(sub.tokens_used - base, 0)
             lead.tokens_used += spent
         record = Consult(
             self.desk.name,
@@ -265,7 +273,10 @@ class Consults:
 
     def _add_late(self, tokens: int) -> None:
         with self._lock:
-            self._late += tokens
+            if self.session is not None:  # counted now: there may be no next consult
+                self.session.tokens_used += tokens
+            else:
+                self._late += tokens
 
 
 def role_registry(tools: ToolRegistry, role: Role) -> ToolRegistry:
@@ -302,7 +313,7 @@ def explain(exc: BaseException, model: str, timeout: float) -> str:
 class _Deadline:
     """The gateway with a deadline: each call waits at most until it, on a daemon thread left
     to finish on its own (a provider call can't be cancelled). A call that answers late still
-    has its tokens counted, on the session's next consult."""
+    has its tokens counted, against the lead's session as soon as it answers."""
 
     def __init__(
         self,
