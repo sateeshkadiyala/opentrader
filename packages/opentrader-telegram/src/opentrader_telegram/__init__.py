@@ -31,6 +31,7 @@ import httpx
 
 from opentrader.connectors import AuthField, ConnectorDescriptor, Mode, ValidationResult
 from opentrader.core import ChatMessage, Notification, Port, Reply, SendResult
+from opentrader.core.paths import home
 
 API = "https://api.telegram.org"
 TIMEOUT = 15.0
@@ -322,8 +323,7 @@ class TelegramBotConnector:
 
 
 def session_path(account: str) -> Path:
-    base = Path(os.environ.get("OPENTRADER_HOME") or "~/.opentrader").expanduser()
-    return base / "telegram" / f"{account}.session"
+    return home() / "telegram" / f"{account}.session"
 
 
 def _client(credentials: Mapping[str, str], account: str) -> Any:

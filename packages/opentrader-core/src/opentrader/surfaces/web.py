@@ -12,13 +12,16 @@ terminal), and the chat is `opentrader chat`, with its order prompts as buttons.
 the user enters on a symbol's page (the order ticket, Add or Change stop and target, an
 option's Close) are reviewed and then placed through the order gate (see `trading.py`).
 
-It listens on 127.0.0.1 only, and every request needs the key from the link that
+By default it listens on 127.0.0.1 only, and every request needs the key from the link that
 `opentrader ui` prints (kept in ~/.opentrader/ui.key, so it survives a restart; see
 `login_key`), held in a strict same-site cookie. Requests whose Host header isn't
 this machine are refused, so a web page can't reach the UI by rebinding a domain name to
-127.0.0.1. The pages are plain HTML from the standard library, and work without scripts; one
-small script of our own (no others may load) keeps the chat live, counts waiting tickets in
-the tab's title and, if asked, shows a browser notification for each new one.
+127.0.0.1. On your own server (remote mode, see `remote.py`) the key link is off: you sign in
+with a password and a two-factor code, over TLS only, every form carries a CSRF token, and a
+live approval or a looser limit also wants a fresh code. The pages are plain HTML from the
+standard library, and work without scripts; one small script of our own (no others may load)
+keeps the chat live, counts waiting tickets in the tab's title and, if asked, shows a browser
+notification for each new one.
 """
 
 from __future__ import annotations
@@ -28,6 +31,8 @@ import json
 import os
 import re
 import secrets
+import socket
+import ssl
 import stat
 import tempfile
 import threading
@@ -66,6 +71,7 @@ from ..core.options import (
     resolve_instrument,
     underlying_of,
 )
+from ..core.paths import home
 from ..core.serialize import order_from_json
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
@@ -83,6 +89,7 @@ from .charts import pnl_calendar, responsive_chart, sparkline
 from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
 from .markdown import render as markdown
 from .mcp_ui import McpPanel, ServerView
+from .remote import RemoteAuth, Session
 from .runner import RunnerState, SignalRunner
 from .trading import OptionsView, Preview, UiTrader
 
@@ -398,8 +405,13 @@ class WebApp:
         mcp: McpPanel | None = None,
         key: str | None = None,
         port: int = 0,
+        remote: RemoteAuth | None = None,
     ) -> None:
         self.journal = journal
+        # remote mode: sign-in, sessions and codes (None: the loopback key link)
+        self.remote = remote
+        if remote is not None and remote.record is None:
+            remote.record = journal.record
         self.chat = chat
         self.symbol_data = symbol_data
         self.live_quote = live_quote
@@ -444,9 +456,16 @@ class WebApp:
 
     # -- requests ------------------------------------------------------------------------
     def handle(
-        self, method: str, target: str, headers: dict[str, str], body: bytes = b""
+        self, method: str, target: str, headers: dict[str, str], body: bytes = b"", peer: str = ""
     ) -> Response:
-        resp = self._handle(method, target, headers, body)
+        """One request. `peer` is the address it came from (a proxy's, behind one)."""
+        if self.remote is not None:
+            resp = self._handle_remote(method, target, headers, body, peer)
+            if self.remote.plan.https:  # the browser only ever comes back over https
+                hsts = ("Strict-Transport-Security", "max-age=31536000")
+                resp = replace(resp, headers=(*resp.headers, hsts))
+        else:
+            resp = self._handle(method, target, headers, body)
         if resp.content_type.startswith("text/html") and resp.body.startswith(_HTML_OPEN):
             # the theme the user picked, in the page itself: the right colours from the start
             theme = _cookie(headers.get("cookie", ""), THEME_COOKIE)
@@ -481,21 +500,164 @@ class WebApp:
         if len(body) > MAX_FORM:
             return Response(413, "form too large")
         form = {k: v[-1] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
-        if url.path == "/backtest/run":
-            return self._run_backtest(form)
-        resp = self._post(url.path, form)
-        if headers.get("x-opentrader") == "fetch" and resp.status == 303:
-            # the chat script posts in the background: no page to load, just the note
-            location = dict(resp.headers).get("Location", "")
-            note = parse_qs(urlsplit(location).query).get("msg", [""])[-1]
-            return Response(200, json.dumps({"msg": note}), (), "application/json")
+        return self._dispatch(url.path, form, headers)
+
+    def _dispatch(self, path: str, form: dict[str, str], headers: dict[str, str]) -> Response:
+        resp = self._run_backtest(form) if path == "/backtest/run" else self._post(path, form)
+        return _for_fetch(resp, headers)
+
+    # -- remote mode -----------------------------------------------------------------------
+    def _handle_remote(
+        self, method: str, target: str, headers: dict[str, str], body: bytes, peer: str
+    ) -> Response:
+        """Remote mode's requests: through the proxy (if any), to an allowed name, signed in
+        with a live session, and a form with that session's CSRF token. Then as on 127.0.0.1,
+        except that a live approval or a looser setting also wants a fresh code."""
+        remote = self.remote
+        assert remote is not None
+        url = urlsplit(target)
+        query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        ip, why = remote.client(peer, headers)
+        if ip is None:
+            return Response(403, why)
+        if not remote.host_allowed(headers.get("host", "")):
+            return Response(403, f"this UI only answers at {remote.plan.url(self.port)}")
+        sid = _cookie(headers.get("cookie", ""), self.cookie)
+        if url.path == "/login":
+            if method == "POST":
+                return self._sign_in(headers, body, sid, ip)
+            if method != "GET":
+                return Response(405, "method not allowed")
+            if remote.session(sid) is not None:
+                return Response(303, "", (("Location", "/"),))
+            return Response(200, _page("Sign in", _sign_in_form(remote.login() is not None)))
+        session = remote.session(sid)
+        if session is None:
+            if method == "GET" and headers.get("x-opentrader") != "fetch":
+                return Response(303, "", (("Location", "/login"),))
+            return Response(401, _page("Signed out", _SIGNED_OUT))
+        if method == "GET":
+            query["_theme"] = _cookie(headers.get("cookie", ""), THEME_COOKIE)
+            return self._remote_page(self._get(url.path, query), session)
+        if method != "POST":
+            return Response(405, "method not allowed")
+        refused = self._cross_site(headers)
+        if refused is not None:
+            return refused
+        if len(body) > MAX_FORM:
+            return Response(413, "form too large")
+        form = {k: v[-1] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
+        if not hmac.compare_digest(form.get("_csrf", "").encode(), session.csrf.encode()):
+            return Response(403, _page("Refused", _STALE_FORM))
+        if url.path in ("/logout", "/logout/all"):
+            if url.path == "/logout":
+                remote.sign_out(sid)
+            else:
+                remote.sign_out_everywhere(ip)
+            gone = f"{self.cookie}=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            return Response(303, "", (("Location", "/login"), ("Set-Cookie", gone)))
+        refused = self._second_factor(url.path, form, ip)
+        if refused is not None:
+            return _for_fetch(refused, headers)
+        return self._remote_page(self._dispatch(url.path, form, headers), session)
+
+    def _cross_site(self, headers: dict[str, str]) -> Response | None:
+        assert self.remote is not None
+        origin = headers.get("origin")
+        if origin and not self.remote.origin_allowed(origin):
+            return Response(403, "cross-site form refused")
+        if headers.get("sec-fetch-site", "") == "cross-site":
+            return Response(403, "cross-site form refused")
+        return None
+
+    def _sign_in(self, headers: dict[str, str], body: bytes, sid: str, ip: str) -> Response:
+        assert self.remote is not None
+        refused = self._cross_site(headers)
+        if refused is not None:
+            return refused
+        if len(body) > MAX_FORM:
+            return Response(413, "form too large")
+        form = {k: v[-1] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
+        name = form.get("username", "").strip()[:64]
+        result = self.remote.sign_in(
+            name, form.get("password", "")[:1024], form.get("code", "")[:20], ip
+        )
+        if result.sid is None or result.session is None:
+            page = _sign_in_form(self.remote.login() is not None, result.message, name)
+            return Response(401, _page("Sign in", page))
+        if sid:
+            self.remote.sign_out(sid)  # a new id at every sign-in; the old one is void
+        age = self.remote.cookie_age(result.session)
+        cookie = (
+            f"{self.cookie}={result.sid}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}"
+        )
+        return Response(303, "", (("Location", "/"), ("Set-Cookie", cookie)))
+
+    def _remote_page(self, resp: Response, session: Session) -> Response:
+        """The session's CSRF token in every form that posts (and a meta tag the script
+        sends from), and a code box beside each Real money box and loosening confirm."""
+        if resp.content_type.startswith("text/html"):
+            return replace(resp, body=_remote_html(resp.body, session.csrf))
+        if resp.content_type == "application/json" and '"html"' in resp.body:
+            data = json.loads(resp.body)  # the chat log, with its Approve forms
+            if isinstance(data.get("html"), str):
+                data["html"] = _remote_html(data["html"], session.csrf)
+                return replace(resp, body=json.dumps(data))
         return resp
+
+    def _second_factor(self, path: str, form: dict[str, str], ip: str) -> Response | None:
+        """In remote mode, a fresh code for: a live approval (any form with Real money
+        ticked: the inbox, the order ticket, Close, the chat), a tool call the chat asks
+        about (an MCP tool, which may trade outside the order gate), and a looser risk limit
+        or MCP tier. None when none is needed or the code is good."""
+        assert self.remote is not None
+        if form.get("real_money") == "1":
+            what = "live approval"
+        elif form.get("confirm") == "1" and path in _LOOSENING:
+            what = "looser setting"
+        elif path == "/chat/answer" and form.get("yes") == "1" and self._tool_ask(form):
+            what = "tool approval"
+        else:
+            return None
+        why = self.remote.check_code(form.get("code", "")[:20], ip, what)
+        if why is None:
+            return None
+        nothing = "Nothing saved" if path.startswith("/settings/") else "Nothing placed"
+        text = f"{nothing}: {why[:1].lower()}{why[1:]}"
+        token = form.get("review", "")[:40]
+        if path == "/settings/risk/confirm":
+            return _back(f"/settings/risk?review={token}", text)
+        if path == "/settings/mcp/tier":
+            return _back("/settings/mcp", text)
+        if path == "/inbox/approve":
+            return _back("/inbox", text)
+        if path == "/positions/close":
+            symbol = form.get("symbol", "").strip().upper()
+            return _back(f"/symbol?s={symbol}" if SYMBOL.match(symbol) else "/", text)
+        if path == "/trade/confirm":
+            with self._drafts_lock:
+                draft = self._drafts.get(token)  # still under review: type the code again
+            back = self._safe_back(form["back"]) if form.get("back") else ""
+            back = back or (f"/symbol?s={draft.symbol}" if draft else "/symbol")
+            again = f"{back}&review={token}" if back.startswith("/symbol?") and draft else back
+            return _back(again, text)
+        return _back(self._safe_back(form.get("back", "/")), text)
+
+    def _tool_ask(self, form: dict[str, str]) -> bool:
+        """Whether the chat's question is about a tool call (not an order ticket)."""
+        if self.chat is None:
+            return False
+        ask = form.get("ask", "")
+        entry = next((e for e in self.chat.state().entries if e.ask_id == ask), None)
+        return entry is not None and entry.role == "ask" and not entry.card
 
     @property
     def cookie(self) -> str:
         """The login cookie's name. Browsers keep cookies per host, not per port, so a second
-        UI on another port has its own: one login never replaces, or sees, the other's key."""
-        return f"{COOKIE}_{self.port}" if self.port else COOKIE
+        UI on another port has its own: one login never replaces, or sees, the other's key.
+        In remote mode it is a `__Host-` cookie: only ever set over https, for this host."""
+        name = f"{COOKIE}_{self.port}" if self.port else COOKIE
+        return f"__Host-{name}" if self.remote is not None else name
 
     def _local_host(self, host: str) -> bool:
         name, _, port = host.rpartition(":") if ":" in host else (host, "", "")
@@ -1488,7 +1650,7 @@ class WebApp:
             )
         hint = ""
         if state.no_sources:
-            where = escape(self.automation_path or "~/.opentrader/automation.toml")
+            where = escape(self.automation_path or str(home() / "automation.toml"))
             hint = (
                 '<div class="card hint"><p><strong>No signal sources or jobs yet.</strong> The '
                 'loop still handles ideas queued on <a href="/signals">Signals</a>, from '
@@ -1989,7 +2151,23 @@ sell after this many days.</li></ul></details>"""
             "your computer's light or dark setting. The choice is kept in this browser.</div>"
             f"{_theme_switch(query.get('_theme', ''), '/settings')}</div>"
         )
-        return "Settings", cards + appearance + _NOTIFY_CARD
+        return "Settings", self._signed_in_card() + cards + appearance + _NOTIFY_CARD
+
+    def _signed_in_card(self) -> str:
+        """Remote mode: who is signed in, Sign out, and Sign out everywhere."""
+        if self.remote is None:
+            return ""
+        login = self.remote.login()
+        who = escape(login.username) if login is not None else "nobody"
+        return (
+            f'<div class="card"><strong>Signed in as {who}</strong><div class="muted">On '
+            f"your own server. A session ends after 12 hours unused, or 7 days. Sign out "
+            "everywhere ends every session, on every device, this one too.</div>"
+            '<div class="acts"><form method="post" action="/logout" class="inline">'
+            '<button>Sign out</button></form> <form method="post" action="/logout/all" '
+            'class="inline"><button class="danger">Sign out everywhere</button></form>'
+            "</div></div>"
+        )
 
     def _doctor_page(self, query: dict[str, str]) -> tuple[str, str]:
         parts = [_settings_tabs("/settings/doctor")]
@@ -2118,7 +2296,7 @@ stays on record in the journal.</p>"""
         return "Standing rules", "\n".join(parts)
 
     def _automation_page(self, query: dict[str, str]) -> tuple[str, str]:
-        where = self.automation_path or "~/.opentrader/automation.toml"
+        where = self.automation_path or str(home() / "automation.toml")
         path = Path(where).expanduser()
         parts = [_settings_tabs("/settings/automation")]
         how = (
@@ -2213,7 +2391,7 @@ stays on record in the journal.</p>"""
         return "Signal sources and jobs", "\n".join(parts)
 
     def _notify_page(self, query: dict[str, str]) -> tuple[str, str]:
-        where = self.automation_path or "~/.opentrader/automation.toml"
+        where = self.automation_path or str(home() / "automation.toml")
         parts = [_settings_tabs("/settings/notify")]
         parts.append(
             f'<div class="card hint"><p>Read from the <code>[[notify]]</code> entries in '
@@ -2490,12 +2668,58 @@ def _read_key(path: Path) -> tuple[str | None, str]:
 # -- the server ---------------------------------------------------------------------------
 
 
+def tls_context(cert: str, key: str) -> ssl.SSLContext:
+    """A server context for `--tls-cert`/`--tls-key`: TLS 1.2 or newer, the stdlib's
+    default ciphers. Raises OSError or ssl.SSLError when the files can't be used."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    return context
+
+
+class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer, on IPv6 when the address is one, with the TLS handshake made on
+    the request's own thread (so a slow or silent client holds up only itself)."""
+
+    daemon_threads = True
+    tls: ssl.SSLContext | None = None
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        if self.tls is None:
+            return super().finish_request(request, client_address)
+        request.settimeout(30)
+        try:
+            wrapped = self.tls.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError):
+            return  # not TLS, or it gave up; the socket is closed for us
+        try:
+            super().finish_request(wrapped, client_address)
+        finally:
+            wrapped.close()
+
+
+class _Server6(_Server):
+    address_family = socket.AF_INET6
+
+
 class WebServer:
-    def __init__(self, app: WebApp, port: int = 8700) -> None:
+    def __init__(
+        self,
+        app: WebApp,
+        port: int = 8700,
+        host: str = "127.0.0.1",
+        tls: ssl.SSLContext | None = None,
+    ) -> None:
+        """Serve `app` on host:port: 127.0.0.1 unless remote mode allowed another address
+        (see `remote.server_plan`), over TLS when `tls` is given."""
         self.app = app
+        self.tls = tls
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 30
+
+            def version_string(self) -> str:  # no Python version in the Server header
+                return "opentrader"
 
             def _serve(self, method: str) -> None:
                 raw = (self.headers.get("Content-Length") or "0").strip()
@@ -2508,7 +2732,7 @@ class WebServer:
                 body = self.rfile.read(min(length, MAX_FORM + 1)) if length else b""
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 try:
-                    resp = app.handle(method, self.path, headers, body)
+                    resp = app.handle(method, self.path, headers, body, self.client_address[0])
                 except Exception as exc:  # show it, don't drop the connection
                     resp = Response(
                         500,
@@ -2544,8 +2768,9 @@ class WebServer:
             def log_message(self, format: str, *args: Any) -> None:
                 pass  # the URL carries the login key; keep it out of the terminal
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        self.httpd.daemon_threads = True
+        server = _Server6 if ":" in host else _Server
+        self.httpd = server((host.strip("[]"), port), Handler)
+        self.httpd.tls = tls
         app.port = self.port
 
     @property
@@ -2554,6 +2779,9 @@ class WebServer:
 
     @property
     def login_url(self) -> str:
+        """The link to open: with the key on 127.0.0.1; the sign-in page in remote mode."""
+        if self.app.remote is not None:
+            return self.app.remote.plan.url(self.port) + "/login"
         return f"http://127.0.0.1:{self.port}/login?key={quote(self.app.key)}"
 
     def start(self) -> None:
@@ -2754,6 +2982,13 @@ form.tierform label.check { font-size: 12px; }
 label.check { flex-direction: row; align-items: center; gap: 8px; font-size: 13.5px;
   color: var(--fg); }
 label.check.live { color: var(--bad); font-weight: 600; margin: 10px 0; }
+label.code { display: flex; flex-direction: column; gap: 3px; margin: 8px 0; font-size: 12.5px;
+  color: var(--fg); font-weight: 600; }
+label.code input { width: 8em; font-size: 17px; letter-spacing: .15em; font-weight: 400; }
+.signin { max-width: 24em; }
+.signin label { display: flex; flex-direction: column; gap: 3px; margin: 0 0 12px;
+  font-size: 13px; }
+.signin input { width: 100%; box-sizing: border-box; }
 .riskform .grid { align-items: start; }
 .riskform label .muted { font-size: 11.5px; }
 .doctor { list-style: none; padding: 12px 16px; font-size: 13.5px; }
@@ -2986,6 +3221,9 @@ _SCRIPT = r"""(() => {
   const form = document.getElementById("compose");
   const center = document.querySelector(".center");
   const headers = {"X-Opentrader": "fetch"};
+  // on your own server, every post carries the session's CSRF token
+  const csrfTag = document.querySelector('meta[name="csrf"]');
+  const csrf = csrfTag ? csrfTag.content : "";
   let version = log ? log.dataset.v : null;
   let busy = log ? log.dataset.busy === "1" : false;
   let timer = null;
@@ -3066,7 +3304,8 @@ _SCRIPT = r"""(() => {
     } else if (!on && banner) banner.remove();
   }
 
-  // the UI answered 401: the key changed (opentrader ui --new-key). Say how to get back in.
+  // the UI answered 401: the key changed (opentrader ui --new-key), or on a server the
+  // session ended. Say how to get back in.
   let isLocked = false;
   function locked() {
     isLocked = true;
@@ -3075,8 +3314,10 @@ _SCRIPT = r"""(() => {
     const div = document.createElement("div");
     div.className = "halted locked";
     div.setAttribute("role", "alert");
-    div.innerHTML = "<strong>This tab is locked.</strong> The UI's key changed. Run " +
-      "<code>opentrader ui</code> in a terminal on this machine to get the new link.";
+    div.innerHTML = csrf
+      ? '<strong>You were signed out.</strong> <a href="/login">Sign in again</a>.'
+      : "<strong>This tab is locked.</strong> The UI's key changed. Run " +
+        "<code>opentrader ui</code> in a terminal on this machine to get the new link.";
     inner.insertBefore(div, inner.firstChild);
   }
 
@@ -3124,7 +3365,9 @@ _SCRIPT = r"""(() => {
   async function post(action, data) {
     let msg = "";
     try {
-      const r = await fetch(action, {method: "POST", headers, body: new URLSearchParams(data)});
+      const body = new URLSearchParams(data);
+      if (csrf) body.set("_csrf", csrf);
+      const r = await fetch(action, {method: "POST", headers, body});
       const json = (r.headers.get("Content-Type") || "").startsWith("application/json");
       if (json) msg = (await r.json()).msg || "";
       else if (!r.ok) msg = `The UI refused that (${r.status}). Reload the page.`;
@@ -3751,6 +3994,8 @@ def _chat_entry(e: Entry) -> str:
         else:
             ask = escape(e.ask_id or "")
             live = _REAL_MONEY if (e.card or {}).get("live") else ""
+            if not e.card:
+                live = _TOOL_ASK  # a tool call: a code in remote mode, as for real money
             action = (
                 f'<form method="post" action="/chat/answer{_SHEET}" class="answer">'
                 f'<input type="hidden" name="ask" value="{ask}">{live}'
@@ -3764,6 +4009,66 @@ def _chat_entry(e: Entry) -> str:
 _REAL_MONEY = (
     '<label class="live"><input type="checkbox" name="real_money" value="1"> '
     "Real money: this is a live order</label>"
+)
+# the other boxes that, in remote mode, get a code box beside them (see `_remote_html`)
+_LOOSEN_BOX = (
+    '<label class="check live"><input type="checkbox" name="confirm" value="1" required> '
+    "Yes, loosen these limits</label>"
+)
+_TRUST_BOX = (
+    '<label class="check"><input type="checkbox" name="confirm" value="1"> '
+    "Let it run without asking</label>"
+)
+_TOOL_ASK = '<input type="hidden" name="tool" value="1">'
+_CODE_BOX = (
+    '<label class="code">Code from your authenticator app <input name="code" '
+    'inputmode="numeric" autocomplete="one-time-code" maxlength="6" size="7" '
+    'placeholder="123456"></label>'
+)
+_LOOSENING = ("/settings/risk/confirm", "/settings/mcp/tier")  # a ticked confirm loosens
+_POST_FORM = re.compile(r'(<form method="post"[^>]*>)')
+
+
+def _remote_html(html: str, csrf: str) -> str:
+    """A page or the chat log as remote mode serves it: the CSRF token in every form that
+    posts and in a meta tag (for the script's own posts), and a code box after each Real
+    money box, tool approval and loosening confirm."""
+    token = escape(csrf)
+    html = html.replace("<head>", f'<head><meta name="csrf" content="{token}">', 1)
+    html = _POST_FORM.sub(rf'\1<input type="hidden" name="_csrf" value="{token}">', html)
+    for box in (_REAL_MONEY, _LOOSEN_BOX, _TRUST_BOX, _TOOL_ASK):
+        html = html.replace(box, box + _CODE_BOX)
+    return html
+
+
+def _sign_in_form(ready: bool, message: str = "", username: str = "") -> str:
+    if not ready:
+        return (
+            '<p class="bad">No login is set up for this UI.</p><p>On the server, run '
+            "<code>opentrader ui login setup</code>, then reload this page.</p>"
+        )
+    note = f'<p class="bad" role="alert">{escape(message)}</p>' if message else ""
+    return (
+        f'{note}<form method="post" action="/login" class="card signin">'
+        '<label>Username <input name="username" autocomplete="username" required '
+        f'autocapitalize="none" spellcheck="false" value="{escape(username)}"></label>'
+        '<label>Password <input name="password" type="password" '
+        'autocomplete="current-password" required></label>'
+        '<label>Code from your authenticator app <input name="code" inputmode="numeric" '
+        'autocomplete="one-time-code" maxlength="6" required placeholder="123456"></label>'
+        '<button class="primary">Sign in</button></form>'
+        '<p class="muted">This is your own opentrader server. Five wrong tries lock this '
+        "address out for 15 minutes.</p>"
+    )
+
+
+_SIGNED_OUT = (
+    "<p>You are signed out, or your session ended (after 12 hours unused, or 7 days).</p>"
+    '<p><a href="/login">Sign in again</a>.</p>'
+)
+_STALE_FORM = (
+    "<p>That form is from a session that ended, or from another site. Nothing was done.</p>"
+    '<p><a href="/">Reload the desk</a> and try again.</p>'
 )
 
 
@@ -4715,10 +5020,7 @@ def _mcp_tool_row(v: ServerView, t: Any, seen: str) -> list[str]:
         for x in (Tier.TRADE, Tier.NOTIFY, Tier.ANALYZE, Tier.READ)
     )
     confirm = (
-        '<label class="check"><input type="checkbox" name="confirm" value="1"> '
-        "Let it run without asking</label>"
-        if t.can_loosen
-        else '<span class="muted">can only be made stricter here</span>'
+        _TRUST_BOX if t.can_loosen else '<span class="muted">can only be made stricter here</span>'
     )
     form = (
         '<form method="post" action="/settings/mcp/tier" class="inline tierform">'
@@ -4862,8 +5164,7 @@ def _risk_review(token: str, plan: riskfile.RiskPlan) -> str:
         f"{_table(['Limit', 'Now', 'New', ''], rows)}"
         '<form method="post" action="/settings/risk/confirm">'
         f'<input type="hidden" name="review" value="{escape(token)}">'
-        '<label class="check live"><input type="checkbox" name="confirm" value="1" required> '
-        "Yes, loosen these limits</label>"
+        f"{_LOOSEN_BOX}"
         '<button class="danger">Save the looser limits</button> '
         '<a href="/settings/risk">Cancel</a></form></div>'
     )
@@ -5128,6 +5429,15 @@ def _cookie(header: str, wanted: str = COOKIE) -> str:
         if name == wanted:
             return value
     return ""
+
+
+def _for_fetch(resp: Response, headers: dict[str, str]) -> Response:
+    """The chat script posts in the background: no page to load, just the note."""
+    if headers.get("x-opentrader") == "fetch" and resp.status == 303:
+        location = dict(resp.headers).get("Location", "")
+        note = parse_qs(urlsplit(location).query).get("msg", [""])[-1]
+        return Response(200, json.dumps({"msg": note}), (), "application/json")
+    return resp
 
 
 def _back(path: str, message: str) -> Response:

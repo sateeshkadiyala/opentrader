@@ -1194,6 +1194,7 @@ version = "0.0.1"
 source = { editable = "packages/opentrader-core" }
 dependencies = [
     { name = "aisuite", extra = ["anthropic", "mcp", "openai"] },
+    { name = "cryptography" },
     { name = "keyring" },
     { name = "pyyaml" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
@@ -1207,6 +1208,7 @@ testing = [
 [package.metadata]
 requires-dist = [
     { name = "aisuite", extras = ["anthropic", "openai", "mcp"], specifier = ">=0.2.0" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "keyring", specifier = ">=24" },
     { name = "pytest", marker = "extra == 'testing'", specifier = ">=8" },
     { name = "pyyaml", specifier = ">=6" },
