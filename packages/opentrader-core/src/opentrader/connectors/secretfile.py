@@ -14,7 +14,8 @@ a key derived with scrypt from `OPENTRADER_SECRETS_KEY`, or from the file that
 the token. Keep the key out of the volume the file is on: with both, the secrets can be read.
 
 Nothing is ever written in the clear: without a key, saving fails and says how to set one. A
-wrong key is an error, not an empty file, and a secrets file others could read is refused.
+wrong key is an error, not an empty file, and a secrets file others could read is refused,
+as is a key file anyone on the machine could read (its group may: a secret's 0440).
 """
 
 from __future__ import annotations
@@ -60,10 +61,17 @@ def read_key(environ: Mapping[str, str] | None = None) -> tuple[str | None, str]
         key, where = env[KEY_ENV].strip(), KEY_ENV
     elif env.get(KEY_FILE_ENV):
         where = env[KEY_FILE_ENV]
+        path = Path(where).expanduser()
         try:
-            key = Path(where).expanduser().read_text().strip()
+            mode = stat.S_IMODE(path.stat().st_mode)
+            key = path.read_text().strip()
         except OSError as exc:
             return None, f"{KEY_FILE_ENV} names {where}, which can't be read ({exc.strerror})"
+        if mode & 0o007:  # its owner and group (a Docker or systemd secret's) may read it
+            return None, (
+                f"{KEY_FILE_ENV} names {where}, which anyone on this machine can read "
+                f"({mode:04o}); run `chmod 600 {where}` (or 640, or a secret's mode 0440)"
+            )
         where = f"{KEY_FILE_ENV} ({where})"
     else:
         return None, f"no key: set {KEY_ENV} or {KEY_FILE_ENV}"

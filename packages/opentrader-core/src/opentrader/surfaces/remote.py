@@ -20,10 +20,12 @@ restart keeps you signed in and a copy of the file signs nobody in), in a `__Hos
 in all, at Sign out, or at Sign out everywhere; a new id is made at every sign-in. Each has its
 own CSRF token, which every form that posts carries.
 
-Five failed sign-ins (or wrong codes) from one address in 15 minutes lock that address out
-until the oldest is 15 minutes old; past ten failures from everywhere, attempts from anyone
-are spaced out (1, 2, 4, 8, then 10 seconds). Sign-ins and lockouts go in the journal as
-`ui_login` and `ui_login_failed`, with the address, never the password or the code.
+Five failed sign-ins (or wrong codes) from one address (for IPv6, one /64) in 15 minutes
+lock that address out until the oldest is 15 minutes old; past ten failures from everywhere,
+attempts from anyone are spaced out (1, 2, 4, 8, then 10 seconds). A try being checked
+counts until it's done, so tries sent at once can't get past either limit. Sign-ins and
+lockouts go in the journal as `ui_login` and `ui_login_failed`, with the address, never the
+password or the code.
 """
 
 from __future__ import annotations
@@ -62,6 +64,7 @@ FAILS_PER_IP = 5
 GLOBAL_FAILS = 10  # failures from everywhere, in FAIL_WINDOW, before every attempt is spaced
 MAX_SPACING = 10.0
 MIN_PASSWORD = 12
+WIDEST_PROXIES = {4: 16, 6: 48}  # the widest --trusted-proxy network, by IP version
 USERNAME = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 CODE = re.compile(r"^[0-9]{6}$")
 # scrypt for the password: 2**15 rounds, 32 MiB, about a tenth of a second
@@ -393,7 +396,9 @@ def count_sessions(path: Path, generation: str, now: float) -> int:
 
 
 class Limiter:
-    """Failed sign-ins (and wrong codes), by address and in all (see the module's notes)."""
+    """Failed sign-ins (and wrong codes), by address and in all (see the module's notes).
+    An attempt holds its place from `begin` until `ended`, so attempts made at once count
+    before any is checked and can't get past the limits together."""
 
     MAX_ADDRESSES = 10_000
 
@@ -401,28 +406,31 @@ class Limiter:
         self._lock = threading.Lock()
         self._by_ip: dict[str, deque[float]] = {}
         self._all: deque[float] = deque()
+        self._pending: dict[str, int] = {}  # attempts begun and not yet ended, by address
         self._last_try = 0.0
 
-    def retry_after(self, ip: str, now: float) -> float:
-        """Seconds until `ip` may try again: 0 when it may now."""
+    def begin(self, ip: str, now: float) -> float:
+        """Seconds until `ip` may try again: 0 when it may now, and then this attempt holds
+        its place until `ended`."""
+        ip = address_key(ip)
         with self._lock:
             self._prune(now)
-            mine = self._by_ip.get(ip)
-            if mine is not None and len(mine) >= FAILS_PER_IP:
-                return max(mine[0] + FAIL_WINDOW - now, 1.0)
-            over = len(self._all) - GLOBAL_FAILS
+            held = self._pending.get(ip, 0)
+            mine = self._by_ip.get(ip, ())
+            if len(mine) + held >= FAILS_PER_IP:  # a try being checked counts as failing
+                return max(mine[0] + FAIL_WINDOW - now, 1.0) if mine else 1.0
+            over = len(self._all) + sum(self._pending.values()) - GLOBAL_FAILS
             if over >= 0:
                 wait = self._last_try + min(2.0**over, MAX_SPACING) - now
                 if wait > 0:
                     return wait
-            return 0.0
-
-    def attempt(self, now: float) -> None:
-        with self._lock:
+            self._pending[ip] = held + 1
             self._last_try = now
+            return 0.0
 
     def failed(self, ip: str, now: float) -> bool:
         """Count a failure; True when it locks `ip` out."""
+        ip = address_key(ip)
         with self._lock:
             self._prune(now)
             if ip not in self._by_ip and len(self._by_ip) >= self.MAX_ADDRESSES:
@@ -432,9 +440,16 @@ class Limiter:
             self._all.append(now)
             return len(mine) == FAILS_PER_IP
 
-    def succeeded(self, ip: str) -> None:
+    def ended(self, ip: str, succeeded: bool = False) -> None:
+        """A begun attempt is over (a failure counted first); a success clears the
+        address's failures."""
+        ip = address_key(ip)
         with self._lock:
-            self._by_ip.pop(ip, None)
+            held = self._pending.pop(ip, 0) - 1
+            if held > 0:
+                self._pending[ip] = held
+            if succeeded:
+                self._by_ip.pop(ip, None)
 
     def _prune(self, now: float) -> None:
         while self._all and now - self._all[0] > FAIL_WINDOW:
@@ -444,6 +459,20 @@ class Limiter:
         for q in self._by_ip.values():
             while q and now - q[0] > FAIL_WINDOW:
                 q.popleft()
+
+
+def address_key(ip: str) -> str:
+    """What the limits count by: an IPv4 address (an IPv4-mapped IPv6 one as IPv4), or an
+    IPv6 address's /64, since one home or server is given a whole /64 to pick from."""
+    try:
+        address = ipaddress.ip_address(ip.strip("[]"))
+    except ValueError:
+        return ip
+    if address.version == 6 and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    if address.version == 6:
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
 
 
 # -- the server's settings ------------------------------------------------------------------
@@ -573,9 +602,17 @@ def server_plan(
     proxies: list[str] = []
     for p in trusted_proxies or ("127.0.0.1",):
         try:
-            proxies.append(str(ipaddress.ip_network(p.strip(), strict=False)))
+            net = ipaddress.ip_network(p.strip(), strict=False)
         except ValueError:
             problems.append(f"--trusted-proxy takes an address or a network, not {p!r}")
+            continue
+        if net.prefixlen < WIDEST_PROXIES[net.version]:
+            # anyone in it could claim any address and https: as good as no proxy at all
+            problems.append(
+                f"--trusted-proxy {net} is too wide: give the proxy's own address, or a "
+                f"network of /{WIDEST_PROXIES[net.version]} or narrower"
+            )
+        proxies.append(str(net))
     if problems:
         return None, problems
     plan = ServerPlan(
@@ -696,10 +733,18 @@ class RemoteAuth:
 
     def sign_in(self, username: str, password: str, code: str, ip: str) -> Signin:
         now = self.clock()
-        wait = self.limiter.retry_after(ip, now)
+        wait = self.limiter.begin(ip, now)
         if wait:
             return Signin(None, f"Too many tries. Wait {_minutes(wait)} and try again.")
-        self.limiter.attempt(now)
+        ok = False
+        try:
+            result = self._sign_in(username, password, code, ip, now)
+            ok = result.sid is not None
+            return result
+        finally:
+            self.limiter.ended(ip, succeeded=ok)
+
+    def _sign_in(self, username: str, password: str, code: str, ip: str, now: float) -> Signin:
         login = self.login()
         if login is None:
             return Signin(None, "No login is set up. Run `opentrader ui login setup` there.")
@@ -716,7 +761,6 @@ class RemoteAuth:
                 "Wrong username, password or code. Each code works once: if you just used "
                 "it, wait for the next one.",
             )
-        self.limiter.succeeded(ip)
         sid, session = self.sessions.new(ip, login.generation, now)
         self._record("ui_login", {"user": login.username, "ip": ip})
         return Signin(sid, "", session)
@@ -725,21 +769,22 @@ class RemoteAuth:
         """A fresh code for a live approval or a looser setting: None when it's good, else
         what to tell the user. Wrong codes count against the address like sign-ins."""
         now = self.clock()
-        wait = self.limiter.retry_after(ip, now)
+        wait = self.limiter.begin(ip, now)
         if wait:
             return f"Too many wrong codes. Wait {_minutes(wait)} and try again."
-        self.limiter.attempt(now)
-        login = self.login()
-        if login is None:
-            return "No login is set up any more."
-        code = code.strip().replace(" ", "")
-        if not code:
-            return "Type the code from your authenticator app."
-        why = self._use_code(login, code, now)
-        if why is not None:
-            self._failed(ip, now, what)
+        try:
+            login = self.login()
+            if login is None:
+                return "No login is set up any more."
+            code = code.strip().replace(" ", "")
+            if not code:
+                return "Type the code from your authenticator app."
+            why = self._use_code(login, code, now)
+            if why is not None:
+                self._failed(ip, now, what)
             return why
-        return None
+        finally:
+            self.limiter.ended(ip)
 
     def _use_code(self, login: Login, code: str, now: float) -> str | None:
         with self._lock:

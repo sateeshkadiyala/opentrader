@@ -101,6 +101,7 @@ def test_the_key_can_come_from_a_file(monkeypatch, tmp_path, isolated_home):
     monkeypatch.delenv("OPENTRADER_SECRETS_KEY", raising=False)
     key = tmp_path / "secrets.key"
     key.write_text(KEY + "\n")
+    key.chmod(0o440)  # a Docker or systemd secret: its group may read it
     monkeypatch.setenv("OPENTRADER_SECRETS_KEY_FILE", str(key))
     store_credentials(DESC, "main", {"api_key": "AK-123"})
     assert "OPENTRADER_SECRETS_KEY_FILE" in _keyring().describe()
@@ -111,6 +112,33 @@ def test_the_key_can_come_from_a_file(monkeypatch, tmp_path, isolated_home):
     monkeypatch.setenv("OPENTRADER_SECRETS_KEY_FILE", str(tmp_path / "missing"))
     with pytest.raises(KeychainUnavailableError, match="can't be read"):
         require_keychain()
+
+
+def test_a_key_file_anyone_can_read_is_refused(monkeypatch, tmp_path, isolated_home):
+    monkeypatch.setenv("OPENTRADER_SECRETS", "file")
+    monkeypatch.delenv("OPENTRADER_SECRETS_KEY", raising=False)
+    key = tmp_path / "secrets.key"
+    key.write_text(KEY + "\n")
+    key.chmod(0o644)
+    monkeypatch.setenv("OPENTRADER_SECRETS_KEY_FILE", str(key))
+    with pytest.raises(KeychainUnavailableError, match="anyone on this machine can read"):
+        store_credentials(DESC, "main", {"api_key": "AK-123"})
+    assert not secrets_path().exists()
+    key.chmod(0o600)
+    store_credentials(DESC, "main", {"api_key": "AK-123"})
+
+
+def test_doctor_fails_a_key_file_beside_the_secrets(monkeypatch, tmp_path, isolated_home):
+    monkeypatch.setenv("OPENTRADER_SECRETS", "file")
+    monkeypatch.delenv("OPENTRADER_SECRETS_KEY", raising=False)
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    for key, ok in ((isolated_home / "secrets.key", False), (tmp_path / "secrets.key", True)):
+        key.write_text(KEY + "\n")
+        key.chmod(0o600)
+        monkeypatch.setenv("OPENTRADER_SECRETS_KEY_FILE", str(key))
+        check = cli.Checkup(echo=None)
+        assert cli._doctor_secrets(check, remote=True) is ok
+        assert any("inside" in t for level, t in check.lines if level == "fail") is not ok
 
 
 def test_a_secrets_file_others_can_read_is_refused(file_store, isolated_home):

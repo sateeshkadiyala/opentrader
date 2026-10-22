@@ -1335,7 +1335,7 @@ def _doctor_secrets(check: Checkup, remote: bool) -> bool:
     """Where saved keys go: the OS keychain, or the encrypted file (its key and its
     permissions). True when keys can be saved and read there."""
     from .connectors.credentials import _keyring
-    from .connectors.secretfile import SECRETS_ENV, FileSecrets, choice
+    from .connectors.secretfile import KEY_ENV, KEY_FILE_ENV, SECRETS_ENV, FileSecrets, choice
 
     picked = choice()
     if picked not in ("auto", "file", "keyring"):
@@ -1355,6 +1355,14 @@ def _doctor_secrets(check: Checkup, remote: bool) -> bool:
             return False
         if mode is not None and mode != "0600":
             check.fail(f"secrets file {backend.path} is {mode}; run `chmod 600 {backend.path}`")
+            return False
+        key_file = os.environ.get(KEY_FILE_ENV) if not os.environ.get(KEY_ENV) else None
+        if key_file and Path(key_file).expanduser().resolve().is_relative_to(home().resolve()):
+            # a backup or a copy of the volume would hold the secrets and their key together
+            check.fail(
+                f"secrets key file {key_file} is inside {home()}, beside the secrets it opens; "
+                "keep it elsewhere (a Docker or systemd secret)"
+            )
             return False
         held = f", {_plural(backend.count(), 'entry', 'entries')}" if mode else ", empty so far"
         check.ok(f"secrets in {backend.describe()}{held}")

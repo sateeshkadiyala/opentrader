@@ -257,6 +257,21 @@ def test_loopback_is_the_key_link_as_before():
             {"behind_proxy": True, "public_url": "https://t.x", "trusted_proxies": ["nope"]},
             "--trusted-proxy takes",
         ),
+        (
+            "0.0.0.0",
+            {"behind_proxy": True, "public_url": "https://t.x", "trusted_proxies": ["0.0.0.0/0"]},
+            "is too wide",
+        ),
+        (
+            "0.0.0.0",
+            {"behind_proxy": True, "public_url": "https://t.x", "trusted_proxies": ["::/0"]},
+            "is too wide",
+        ),
+        (
+            "0.0.0.0",
+            {"behind_proxy": True, "public_url": "https://t.x", "trusted_proxies": ["10.0.0.0/8"]},
+            "is too wide",
+        ),
     ],
 )
 def test_a_public_address_refuses_to_start_without_tls_or_a_proxy(host, kw, why):
@@ -459,6 +474,53 @@ def test_many_failures_from_everywhere_slow_every_attempt(tmp_path):
     assert resp.status == 401 and "Too many tries. Wait 1 second" in resp.body
     clock.t += 1.5
     assert sign_in(web, clock, peer="192.0.2.1").status == 303
+
+
+def test_tries_sent_at_once_count_before_any_is_checked():
+    limiter = remote.Limiter()
+    for _ in range(remote.FAILS_PER_IP):
+        assert limiter.begin("203.0.113.7", 1000.0) == 0
+    assert limiter.begin("203.0.113.7", 1000.0) > 0  # five being checked: no sixth
+    for _ in range(remote.FAILS_PER_IP):
+        limiter.ended("203.0.113.7", succeeded=True)
+    assert limiter.begin("203.0.113.7", 1000.0) == 0  # done, and none failed
+
+
+@pytest.mark.parametrize("at", ["sign_in", "code"])
+def test_concurrent_wrong_tries_stop_at_five(tmp_path, at):
+    import threading
+
+    web, journal, clock, _ = remote_app(tmp_path)
+    auth = web.remote
+    start = threading.Barrier(40)
+    said = []
+
+    def guess(i):
+        start.wait()
+        if at == "sign_in":
+            said.append(auth.sign_in("sam", "wrong password!", code(clock), "203.0.113.7").message)
+        else:
+            said.append(auth.check_code(f"{i:06d}", "203.0.113.7", "live approval") or "")
+
+    threads = [threading.Thread(target=guess, args=(i,)) for i in range(40)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    checked = len(journal.events(kind="ui_login_failed"))
+    assert checked <= remote.FAILS_PER_IP, said
+    assert sum("Too many" in s for s in said) >= 40 - remote.FAILS_PER_IP
+
+
+def test_an_ipv6_address_is_counted_by_its_64(tmp_path):
+    web, _, clock, _ = remote_app(tmp_path)
+    for i in range(remote.FAILS_PER_IP):
+        assert sign_in(web, clock, "wrong password!", peer=f"2001:db8:1:2::{i + 1}").status == 401
+    resp = sign_in(web, clock, peer="2001:db8:1:2:ffff::9")  # the same /64
+    assert "Too many tries" in resp.body
+    assert sign_in(web, clock, peer="2001:db8:1:3::1").status == 303  # the next /64
+    assert remote.address_key("::ffff:198.51.100.7") == "198.51.100.7"
+    assert remote.address_key("198.51.100.7") == "198.51.100.7"
 
 
 def test_sessions_end_after_12_idle_hours_or_7_days(tmp_path):
@@ -705,6 +767,55 @@ def test_the_chat_needs_a_code_for_a_live_ticket_and_a_tool_call(tmp_path):
     assert result == [True]
 
 
+def test_cancelling_a_live_order_and_resuming_need_a_code(tmp_path):
+    from opentrader.core import Account, Order, OrderStatus, OrderType
+
+    def order(oid, ref):
+        intent = OrderIntent(
+            ref, Instrument("AAPL"), Side.SELL, D(2), OrderType.STOP, stop_price=D(90)
+        )
+        return Order(oid, intent, OrderStatus.OPEN)
+
+    account = Account(REF, "USD", D(1000), D(1000), D(1000))
+    snap = Snapshot(account, open_orders=[order("live-1", REF), order("paper-1", "paper:main")])
+    cancelled = []
+
+    def cancel(oid):
+        cancelled.append(oid)
+        return f"Order {oid} is canceled."
+
+    web, journal, clock, _ = remote_app(tmp_path, snapshot=lambda: snap, cancel=cancel)
+    sid = sid_of(sign_in(web, clock))
+    token = csrf_of(web, sid)
+    page = req(web, "GET", "/", sid).body
+    live_form = page[page.index('value="live-1"') :].split("</form>")[0]
+    paper_form = page[page.index('value="paper-1"') :].split("</form>")[0]
+    assert 'name="code"' in live_form and 'name="code"' not in paper_form
+    resp = post(web, "/orders/cancel", sid, {"_csrf": token, "order": "live-1"})
+    assert "Not cancelled: type the code" in where(resp) and cancelled == []
+    # an order the snapshot doesn't list can't be told paper: the code is asked for
+    post(web, "/orders/cancel", sid, {"_csrf": token, "order": "other-1"})
+    assert cancelled == []
+    post(web, "/orders/cancel", sid, {"_csrf": token, "order": "paper-1"})
+    assert cancelled == ["paper-1"]
+    post(web, "/orders/cancel", sid, {"_csrf": token, "order": "live-1", "code": code(clock, 1)})
+    assert cancelled == ["paper-1", "live-1"]
+
+    web.halt_path.touch()
+    page = req(web, "GET", "/", sid).body
+    resume = page[page.index('action="/resume"') :].split("</form>")[0]
+    assert 'name="code"' in resume
+    resp = post(web, "/resume", sid, {"_csrf": token})
+    assert "Still halted: type the code" in where(resp) and web.halt_path.exists()
+    assert not journal.events(kind="resumed")
+    clock.t += remote.STEP
+    post(web, "/resume", sid, {"_csrf": token, "code": code(clock, 1)})
+    assert not web.halt_path.exists() and journal.events(kind="resumed")
+    # halting needs no code: stopping is always allowed
+    post(web, "/halt", sid, {"_csrf": token})
+    assert web.halt_path.exists()
+
+
 RISK = "max_order_notional = 5000\n"
 
 
@@ -823,6 +934,62 @@ def test_the_ui_serves_tls_itself(tmp_path):
         # and the server still answers after it
         with urllib.request.urlopen(server.login_url, context=trust, timeout=5) as resp:
             assert resp.status == 200
+    finally:
+        server.stop()
+
+
+def test_slow_or_silent_connections_are_capped_and_timed_out(tmp_path, monkeypatch):
+    import socket
+    import time
+
+    from opentrader.surfaces import web as webmod
+
+    monkeypatch.setattr(webmod, "MAX_CONNECTIONS", 2)
+    monkeypatch.setattr(webmod, "HANDSHAKE_SECONDS", 0.5)
+    monkeypatch.setattr(webmod, "REQUEST_SECONDS", 0.5)
+    cert, key = self_signed(tmp_path)
+    made, _ = server_plan("127.0.0.1", 0, tls_cert=cert, tls_key=key, login_ready=lambda: None)
+    web, _, clock, _ = remote_app(tmp_path, made)
+    server = WebServer(web, port=0, host="127.0.0.1", tls=tls_context(cert, key))
+    port = server.port
+    web.remote.plan = dataclasses.replace(made, port=port, allowed_hosts=(f"127.0.0.1:{port}",))
+    server.start()
+
+    def hung_up(sock, within):
+        sock.settimeout(within)
+        try:
+            return sock.recv(1) == b""
+        except ConnectionResetError:
+            return True
+        except TimeoutError:
+            return False
+
+    try:
+        silent = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
+        time.sleep(0.1)  # both taken
+        extra = socket.create_connection(("127.0.0.1", port))
+        assert hung_up(extra, 0.3)  # no third thread: hung up on at once
+        start = time.monotonic()
+        assert all(hung_up(s, 3) for s in silent)  # a silent handshake ends
+        assert time.monotonic() - start < 2
+        trust = ssl.create_default_context(cafile=cert)
+        trust.check_hostname = False
+        slow = trust.wrap_socket(socket.create_connection(("127.0.0.1", port)))
+        start = time.monotonic()
+        line = b"GET /login HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        closed = False
+        for i in range(len(line)):  # a byte every 0.1 seconds: each read is quick
+            try:
+                slow.send(line[i : i + 1])
+            except OSError:
+                closed = True
+                break
+            if hung_up(slow, 0.1):
+                closed = True
+                break
+        assert closed and time.monotonic() - start < 2
+        with urllib.request.urlopen(server.login_url, context=trust, timeout=5) as resp:
+            assert resp.status == 200  # and the places are free again
     finally:
         server.stop()
 

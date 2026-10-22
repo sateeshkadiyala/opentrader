@@ -27,6 +27,7 @@ notification for each new one.
 from __future__ import annotations
 
 import hmac
+import io
 import json
 import os
 import re
@@ -36,6 +37,7 @@ import ssl
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -608,8 +610,9 @@ class WebApp:
     def _second_factor(self, path: str, form: dict[str, str], ip: str) -> Response | None:
         """In remote mode, a fresh code for: a live approval (any form with Real money
         ticked: the inbox, the order ticket, Close, the chat), a tool call the chat asks
-        about (an MCP tool, which may trade outside the order gate), and a looser risk limit
-        or MCP tier. None when none is needed or the code is good."""
+        about (an MCP tool, which may trade outside the order gate), a looser risk limit
+        or MCP tier, lifting the kill switch, and cancelling a live order (it may be a
+        position's stop). None when none is needed or the code is good."""
         assert self.remote is not None
         if form.get("real_money") == "1":
             what = "live approval"
@@ -617,12 +620,17 @@ class WebApp:
             what = "looser setting"
         elif path == "/chat/answer" and form.get("yes") == "1" and self._tool_ask(form):
             what = "tool approval"
+        elif path == "/resume":
+            what = "resume trading"
+        elif path == "/orders/cancel" and self._live_order(form.get("order", "")[:100]):
+            what = "live cancel"
         else:
             return None
         why = self.remote.check_code(form.get("code", "")[:20], ip, what)
         if why is None:
             return None
         nothing = "Nothing saved" if path.startswith("/settings/") else "Nothing placed"
+        nothing = {"/resume": "Still halted", "/orders/cancel": "Not cancelled"}.get(path, nothing)
         text = f"{nothing}: {why[:1].lower()}{why[1:]}"
         token = form.get("review", "")[:40]
         if path == "/settings/risk/confirm":
@@ -642,6 +650,15 @@ class WebApp:
             again = f"{back}&review={token}" if back.startswith("/symbol?") and draft else back
             return _back(again, text)
         return _back(self._safe_back(form.get("back", "/")), text)
+
+    def _live_order(self, order_id: str) -> bool:
+        """Whether a Cancel is for a live account's order: True too when that can't be
+        told (no account, or the order isn't listed), so the code is asked for, not skipped."""
+        snap = self.snapshot()
+        order = next((o for o in snap.open_orders if o.order_id == order_id), None)
+        if order is not None:
+            return is_live_ref(order.intent.account_ref)
+        return snap.account is None or is_live_ref(snap.account.account_ref)
 
     def _tool_ask(self, form: dict[str, str]) -> bool:
         """Whether the chat's question is about a tool call (not an order ticket)."""
@@ -1307,7 +1324,7 @@ class WebApp:
         halted = self.halt_path.exists()
         switch = (
             '<form method="post" action="/resume" class="switch"><span class="bad">Kill switch '
-            "on: no new orders.</span> <button>Resume trading</button></form>"
+            f"on: no new orders.</span> {_RESUME_ASK}<button>Resume trading</button></form>"
             if halted
             else '<form method="post" action="/halt" class="switch"><span class="muted">Trading '
             'allowed.</span> <button class="danger">Halt all trading</button></form>'
@@ -2677,17 +2694,46 @@ def tls_context(cert: str, key: str) -> ssl.SSLContext:
     return context
 
 
+# Remote mode's limits on connections: this many at once (one more is hung up on at once,
+# not given a thread), and overall deadlines for the TLS handshake and for each request (its
+# line, headers and body). A timeout on each read isn't one: a byte every 29 seconds would
+# hold a thread for ever. On 127.0.0.1 none of these apply.
+MAX_CONNECTIONS = 64
+HANDSHAKE_SECONDS = 10.0
+REQUEST_SECONDS = 15.0
+
+
 class _Server(ThreadingHTTPServer):
     """ThreadingHTTPServer, on IPv6 when the address is one, with the TLS handshake made on
-    the request's own thread (so a slow or silent client holds up only itself)."""
+    the request's own thread (so a slow or silent client holds up only itself). `slots`
+    caps the connections served at once (None: no cap)."""
 
     daemon_threads = True
     tls: ssl.SSLContext | None = None
+    slots: threading.BoundedSemaphore | None = None
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if self.slots is not None and not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)  # full: hang up rather than start a thread
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            if self.slots is not None:
+                self.slots.release()  # its thread never started
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if self.slots is not None:
+                self.slots.release()
 
     def finish_request(self, request: Any, client_address: Any) -> None:
         if self.tls is None:
             return super().finish_request(request, client_address)
-        request.settimeout(30)
+        request.settimeout(HANDSHAKE_SECONDS)  # for the whole handshake, not each read
         try:
             wrapped = self.tls.wrap_socket(request, server_side=True)
         except (ssl.SSLError, OSError):
@@ -2702,6 +2748,25 @@ class _Server6(_Server):
     address_family = socket.AF_INET6
 
 
+class _Paced(io.RawIOBase):
+    """A socket's reads, all due by `end` (a time.monotonic() time; none when it's None)."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.end: float | None = None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        if self.end is not None:
+            left = self.end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the request took too long")
+            self.sock.settimeout(min(left, 30))
+        return self.sock.recv_into(buffer)
+
+
 class WebServer:
     def __init__(
         self,
@@ -2714,9 +2779,23 @@ class WebServer:
         (see `remote.server_plan`), over TLS when `tls` is given."""
         self.app = app
         self.tls = tls
+        paced = app.remote is not None
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 30
+
+            def setup(self) -> None:
+                super().setup()
+                self.paced: _Paced | None = None
+                if paced:
+                    self.rfile.close()  # the socket's own reader: its file is released
+                    self.paced = _Paced(self.connection)
+                    self.rfile = io.BufferedReader(self.paced)
+
+            def handle_one_request(self) -> None:
+                if self.paced is not None:  # the line, headers and body, by this time
+                    self.paced.end = time.monotonic() + REQUEST_SECONDS
+                super().handle_one_request()
 
             def version_string(self) -> str:  # no Python version in the Server header
                 return "opentrader"
@@ -2769,8 +2848,17 @@ class WebServer:
                 pass  # the URL carries the login key; keep it out of the terminal
 
         server = _Server6 if ":" in host else _Server
-        self.httpd = server((host.strip("[]"), port), Handler)
+        self.httpd = server((host.strip("[]"), port), Handler, bind_and_activate=False)
         self.httpd.tls = tls
+        if paced:
+            self.httpd.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+            self.httpd.request_queue_size = MAX_CONNECTIONS
+        try:
+            self.httpd.server_bind()
+            self.httpd.server_activate()
+        except BaseException:
+            self.httpd.server_close()
+            raise
         app.port = self.port
 
     @property
@@ -4020,6 +4108,8 @@ _TRUST_BOX = (
     "Let it run without asking</label>"
 )
 _TOOL_ASK = '<input type="hidden" name="tool" value="1">'
+_RESUME_ASK = '<input type="hidden" name="resume" value="1">'
+_LIVE_CANCEL = '<input type="hidden" name="live" value="1">'
 _CODE_BOX = (
     '<label class="code">Code from your authenticator app <input name="code" '
     'inputmode="numeric" autocomplete="one-time-code" maxlength="6" size="7" '
@@ -4032,11 +4122,11 @@ _POST_FORM = re.compile(r'(<form method="post"[^>]*>)')
 def _remote_html(html: str, csrf: str) -> str:
     """A page or the chat log as remote mode serves it: the CSRF token in every form that
     posts and in a meta tag (for the script's own posts), and a code box after each Real
-    money box, tool approval and loosening confirm."""
+    money box, tool approval, loosening confirm, Resume trading and a live order's Cancel."""
     token = escape(csrf)
     html = html.replace("<head>", f'<head><meta name="csrf" content="{token}">', 1)
     html = _POST_FORM.sub(rf'\1<input type="hidden" name="_csrf" value="{token}">', html)
-    for box in (_REAL_MONEY, _LOOSEN_BOX, _TRUST_BOX, _TOOL_ASK):
+    for box in (_REAL_MONEY, _LOOSEN_BOX, _TRUST_BOX, _TOOL_ASK, _RESUME_ASK, _LIVE_CANCEL):
         html = html.replace(box, box + _CODE_BOX)
     return html
 
@@ -5329,6 +5419,7 @@ def _orders(orders: Sequence[Order], back: str, changes: dict[str, str] | None =
             f'{change}<form method="post" action="/orders/cancel" class="inline">'
             f'<input type="hidden" name="order" value="{escape(o.order_id)}">'
             f'<input type="hidden" name="back" value="{escape(back)}">'
+            f"{_LIVE_CANCEL if is_live_ref(o.intent.account_ref) else ''}"
             '<button class="small">Cancel</button></form>'
         )
         rows.append(row)
