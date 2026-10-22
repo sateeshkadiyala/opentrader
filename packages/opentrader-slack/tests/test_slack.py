@@ -41,7 +41,7 @@ def test_posts_escaped_text_and_only_our_link():
     text = post["text"]
     assert text.startswith("*Ticket t-1 waiting*\n")
     assert "<!channel>" not in text and "<@U123>" not in text and "@here" not in text
-    assert "&lt;https[:]//evil.example|click&gt;" in text and "&amp;" in text
+    assert "&lt;https[:]//evil[.]example|click&gt;" in text and "&amp;" in text
     assert "*now*" not in text
     assert text.endswith("\n<http://127.0.0.1:8700/inbox>")  # ours, as a link
     assert post["unfurl_links"] is False

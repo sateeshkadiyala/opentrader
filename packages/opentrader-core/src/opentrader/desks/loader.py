@@ -184,6 +184,8 @@ def read_desk(path: Path, source: str = "builtin") -> DeskConfig:
             data = tomllib.load(fh)
     except tomllib.TOMLDecodeError as exc:
         raise DeskError(f"{path}: not valid TOML: {exc}") from None
+    except UnicodeDecodeError:
+        raise DeskError(f"{path}: not valid TOML: save it as UTF-8") from None
     unknown = set(data) - DESK_KEYS
     if unknown:
         raise DeskError(f"{path}: unknown keys {', '.join(sorted(unknown))}")
@@ -215,6 +217,7 @@ class DeskLibrary:
 
     desks: dict[str, DeskConfig] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    broken: dict[str, str] = field(default_factory=dict)  # desk name: why its file failed
 
     def add_folder(self, root: Path, source: str) -> None:
         if not root.is_dir():
@@ -224,17 +227,21 @@ class DeskLibrary:
                 desk = read_desk(path, source)
             except (OSError, DeskError) as exc:
                 self.errors.append(str(exc))
+                # a broken copy of an earlier desk hides it: falling back would quietly run
+                # the earlier one's models and tools in place of the ones this file meant
+                self.desks.pop(path.stem, None)
+                self.broken[path.stem] = str(exc)
                 continue
             self.desks[desk.name] = desk
+            self.broken.pop(desk.name, None)
 
     def get(self, name: str) -> DeskConfig:
         try:
             return self.desks[name]
         except KeyError:
             known = ", ".join(sorted(self.desks)) or "none"
-            problems = [e for e in self.errors if f"{name}.toml" in e]
-            if problems:  # the file is there but broken: say why, not "unknown"
-                raise DeskError(problems[0]) from None
+            if name in self.broken:  # the file is there but broken: say why, not "unknown"
+                raise DeskError(self.broken[name]) from None
             raise DeskError(f"unknown desk {name!r} (installed: {known})") from None
 
 

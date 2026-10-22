@@ -89,11 +89,11 @@ def test_sends_over_starttls_with_text_and_html_escaped():
         "quit",
     ]
     [msg] = server.sent
-    assert msg["Subject"] == "opentrader: Ticket t-1 waiting Bcc: spy@evil.example"
+    assert msg["Subject"] == "opentrader: Ticket t-1 waiting Bcc: spy@evil[.]example"
     assert msg["To"] == "you@example.com" and msg["Bcc"] is None
     text = msg.get_body(("plain",)).get_content()
     html = msg.get_body(("html",)).get_content()
-    assert "https://evil.example" not in text and "https[:]//evil.example" in text
+    assert "https://evil.example" not in text and "https[:]//evil[.]example" in text
     assert "<script>" not in html and "&lt;script&gt;" in html
     assert '<a href="http://127.0.0.1:8700/inbox">' in html  # only ours is a link
     assert "hunter2" not in msg.as_string()

@@ -13,7 +13,9 @@ import html
 import re
 
 ZWSP = "\u200b"  # zero-width space: breaks a mention or a link without showing
-_URL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}):(//)|\b(www)\.")
+_URL = re.compile(r"(?i)\b(?:([a-z][a-z0-9+.-]{1,15}):(?=//)|(mailto|tel|sms|callto):)")
+# a bare name such as evil.example/approve, which chat apps link too: dots before a TLD
+_DOMAIN = re.compile(r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}\b")
 _MENTION = re.compile(r"(?i)@(everyone|here|channel|group)\b")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _DISCORD_SPECIAL = re.compile(r"([\\*_~`|>#\-\[\]()<])")
@@ -22,9 +24,10 @@ _SLACK_LOOKALIKES = str.maketrans({"*": "∗", "_": "ˍ", "~": "∼", "`": "ˋ"}
 
 
 def defang(text: str) -> str:
-    """`https://x.com` as `https[:]//x.com` and `www.x.com` as `www[.]x.com`: still
-    readable, but no app turns it into a link to tap."""
-    return _URL.sub(lambda m: f"{m[1]}[:]//" if m[1] else f"{m[3]}[.]", text)
+    """`https://x.com` as `https[:]//x[.]com`, `x.com/a` as `x[.]com/a` and `mailto:` as
+    `mailto[:]`: still readable, but no app turns it into a link to tap."""
+    text = _URL.sub(lambda m: f"{m[1] or m[2]}[:]", text)
+    return _DOMAIN.sub(lambda m: m[0].replace(".", "[.]"), text)
 
 
 def plain(text: str) -> str:

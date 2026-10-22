@@ -715,11 +715,15 @@ with the Real money box ticked.
 
 What comes from a signal or a model, a trade call's text or a rationale, is escaped for each
 app so it can't ping `@everyone` or `<!channel>`, add a link or change the markup; links in
-it are shown defanged (`https[:]//...`). Messages never hold keys, account numbers or the
+it are shown defanged (`https[:]//evil[.]example`, `mailto[:]`). Messages never hold keys, account numbers or the
 web UI's login key. Each destination gets at most six messages a minute; past that, what's
 waiting goes out as one message listing it all, so a burst of fills is one ping. A send that
-fails is tried again up to three times, journaled as `notify_failed`, and never holds up the
-run or an order; each one sent is journaled as `notify_sent`, with its kind and title only.
+fails is tried again after 1 and then 5 minutes, three tries in all, journaled as
+`notify_failed`, and never holds up the run or an order (a destination that fails gets
+nothing more that pass); each one sent is journaled as `notify_sent`, with its kind and title
+only. Alerts still waiting when `opentrader run` stops go out when it starts again, if they
+are less than a day old. The Discord bot never reads its own messages, and a channel it reads
+trade calls from can't be a `[[notify]]` channel.
 
 To see fills and exits while nobody is at the terminal, `opentrader run` asks the broker for
 order updates about once a minute when a destination wants them.
@@ -893,8 +897,8 @@ uv run opentrader ui login reset                 # delete it; every session is s
 What changes on a server:
 
 - **Signing in** is the username, the password and a code. The key link is off. Five wrong
-  tries from one address lock it out for 15 minutes, and many failures from everywhere slow
-  every attempt; sign-ins and lockouts go in the journal (`ui_login`, `ui_login_failed`),
+  tries from one address (for IPv6, one /64) lock it out for 15 minutes, and many failures
+  from everywhere slow every attempt; sign-ins and lockouts go in the journal (`ui_login`, `ui_login_failed`),
   never with the password or the code. Each code works once.
 - **Sessions** last 12 hours unused, or 7 days in all, in a `Secure; HttpOnly;
   SameSite=Strict` cookie for that host and port. Settings has Sign out and **Sign out
@@ -902,19 +906,23 @@ What changes on a server:
 - **Real money wants a fresh code.** Approving a live order (in the inbox, on the order
   ticket, Close, or in the chat), approving a tool call the chat asks about, and loosening a
   risk limit or an MCP tool's tier each need a code typed on the card, on top of the Real
-  money box. Paper approvals need only the session. The live rules don't change: live trading
+  money box; so do Resume trading and cancelling a live order (it may be a stop). Halting
+  needs no code, and paper approvals need only the session. The live rules don't change: live trading
   is turned on only in the terminal, with the account number typed; standing rules,
   unattended runs and Telegram taps never place a live order.
 - **Only your names.** The UI answers only to the host in `--public-url`, the address it
   listens on, and any `--allowed-host`. Behind a proxy it takes requests only from
-  `--trusted-proxy` (default 127.0.0.1), and reads `X-Forwarded-For` and `-Proto` only from
-  there. Every form carries a CSRF token, cross-site posts are refused, and pages are sent
+  `--trusted-proxy` (default 127.0.0.1; a network wider than /16, or /48 for IPv6, is
+  refused), and reads `X-Forwarded-For` and `-Proto` only from there. It serves at most 64
+  connections at once, and a TLS handshake or a request that takes over 10 or 15 seconds is
+  hung up on. Every form carries a CSRF token, cross-site posts are refused, and pages are sent
   with HSTS and the same strict Content-Security-Policy.
 - **Saved keys without a keychain.** A server usually has no OS keychain, so keys go to an
   encrypted file, `secrets.json` (0600), instead: set `OPENTRADER_SECRETS=file` (it's picked
   on its own when no keychain works) and the key in `OPENTRADER_SECRETS_KEY` or a file named
-  by `OPENTRADER_SECRETS_KEY_FILE` (`openssl rand -base64 32`). Keep the key off the disk the
-  data is on. `opentrader connect` and every connector work the same; nothing is ever written
+  by `OPENTRADER_SECRETS_KEY_FILE` (`openssl rand -base64 32`; a key file anyone on the
+  machine can read is refused, its group may). Keep the key off the disk the data is on: the
+  doctor fails a key file inside `OPENTRADER_HOME`. `opentrader connect` and every connector work the same; nothing is ever written
   unencrypted, and a wrong key is an error, not an empty store. The UI's two-factor secret is
   kept there too (or in the keychain), apart from the password's scrypt hash in
   `ui-login.json` (0600).

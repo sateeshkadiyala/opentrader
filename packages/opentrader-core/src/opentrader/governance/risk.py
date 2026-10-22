@@ -172,6 +172,13 @@ class RiskLimits:
                 values[f.name] = mine or theirs
             elif f.name == "reviewer_mode":
                 values[f.name] = "block" if "block" in (mine, theirs) else mine
+            elif f.name == "reviewer_timeout_seconds":  # 0 is automatic: compare the waits
+                from .reviewer import Reviewer  # imported late: reviewer.py imports this module
+
+                model = values.get("reviewer_model", self.reviewer_model)
+                wait = Reviewer().timeout_for
+                shorter = theirs and wait(model, theirs) < wait(model, mine)
+                values[f.name] = theirs if shorter else mine
             elif f.name.startswith("allow_"):  # permissions: a playbook can only take away
                 values[f.name] = mine and theirs
             elif isinstance(mine, bool):

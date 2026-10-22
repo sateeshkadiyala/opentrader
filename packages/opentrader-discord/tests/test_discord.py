@@ -30,7 +30,7 @@ class FakeDiscord:
             return httpx.Response(self.status, json={"retry_after": 1.5})
         path = request.url.path.removeprefix("/api/v10")
         if path == "/users/@me":
-            return httpx.Response(200, json={"username": "calls-bot"})
+            return httpx.Response(200, json={"id": "777", "username": "calls-bot"})
         if path == "/users/@me/guilds":
             return httpx.Response(200, json=[{"id": "9", "name": "Traders"}])
         if path == "/guilds/9/channels":
@@ -80,6 +80,17 @@ def test_feed_reads_new_messages_and_embeds():
     assert [m.author_handle for m in got] == ["guru", "caller"]
     assert got[0].ts.tzinfo is not None
     assert f.poll() == []
+
+
+def test_the_bots_own_messages_are_not_read():
+    """An alert the bot posted where it reads ("Sold 10 AAPL") is no trade call."""
+    api = FakeDiscord()
+    _, f = feed(api)
+    f.poll()
+    own = message(2, "**Filled: AAPL**\nSold 10 AAPL at 190.")
+    own["author"] = {"id": "777", "username": "calls-bot", "bot": True}
+    api.messages["111"] += [own, message(3, "BUY NVDA @ 215")]
+    assert [m.message_id for m in f.poll()] == ["3"]
 
 
 def test_handles_are_usernames_or_ids_and_webhooks_get_none():

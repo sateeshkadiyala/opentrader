@@ -167,6 +167,17 @@ def test_bad_destinations_are_refused(entry, why):
         AutomationConfig.from_mapping({"notify": [entry]})
 
 
+def test_a_discord_channel_read_as_a_source_gets_no_alerts():
+    """The bot would read its own "Sold 10 AAPL" back as a trade call."""
+    source = {"ref": "discord:main", "chats": ["111", "222"]}
+    with pytest.raises(ValueError, match="come back as calls"):
+        AutomationConfig.from_mapping(
+            {"sources": [source], "notify": [{"ref": "discord:main", "channel": "111"}]}
+        )
+    for notify in ({"ref": "discord:main", "channel": "333"}, {"ref": "discord:main", "dm": "9"}):
+        AutomationConfig.from_mapping({"sources": [source], "notify": [notify]})
+
+
 def test_one_telegram_destination_and_no_repeats():
     two = [{"ref": "telegram:a", "chat": "1"}, {"ref": "telegram:b", "chat": "2"}]
     with pytest.raises(ValueError, match="one Telegram destination"):
@@ -184,7 +195,7 @@ def test_slack_text_cant_ping_link_or_format():
     assert "<" not in out and ">" not in out  # no <!channel>, <@U..> or <url|text>
     assert "&lt;!channel&gt;" in out and "&lt;b&gt;" in out
     assert "@everyone" not in out and "@here" not in out
-    assert "https://" not in out and "https[:]//evil.example" in out and "www[.]evil" in out
+    assert "https://" not in out and "https[:]//evil[.]example" in out and "www[.]evil" in out
     assert not any(c in out for c in "*_~`")
     assert for_slack("AT&T") == "AT&amp;T"
 
@@ -192,15 +203,27 @@ def test_slack_text_cant_ping_link_or_format():
 def test_discord_text_cant_ping_link_or_format():
     out = for_discord(NASTY)
     assert "@everyone" not in out and "@here" not in out
-    assert "\\<@123\\>" in out and "\\[free money\\]\\(https\\[:\\]//evil.example/x\\)" in out
+    assert "\\<@123\\>" in out and "\\[free money\\]\\(https\\[:\\]//evil\\[.\\]example/x\\)" in out
     assert "\\*stars\\*" in out and "\\_under\\_" in out and "\\`code\\`" in out
     assert "https://" not in out
+
+
+def test_links_without_a_scheme_are_defanged_too():
+    out = defang("Approve at evil.example/approve, a.b.evil.co or mailto:x@evil.example, tel:123")
+    assert out == (
+        "Approve at evil[.]example/approve, a[.]b[.]evil[.]co or "
+        "mailto[:]x@evil[.]example, tel[:]123"
+    )
+    # prices, tickers and times stay as they are
+    assert defang("Sold 10 BRK.B at 95.50, down 3.2% at 9.30am") == (
+        "Sold 10 BRK.B at 95.50, down 3.2% at 9.30am"
+    )
 
 
 def test_email_text_and_html_are_escaped():
     assert "<b>" not in for_html(NASTY) and "&lt;b&gt;bold&lt;/b&gt;" in for_html(NASTY)
     assert "https://" not in plain(NASTY) and "\x07" not in plain("bell\x07")
-    assert one_line("Ticket\r\nBcc: x@y.com") == "Ticket Bcc: x@y.com"
+    assert one_line("Ticket\r\nBcc: x@y.com") == "Ticket Bcc: x@y[.]com"
     assert defang("see http://a.b and ftp://c.d") == "see http[:]//a.b and ftp[:]//c.d"
 
 
@@ -370,7 +393,7 @@ def test_a_failed_send_is_journaled_retried_then_dropped_and_never_raises():
     lines = []
     for _ in range(4):
         lines += box.run_once()  # no exception gets out
-        clock.now += timedelta(seconds=1)
+        clock.now += timedelta(minutes=16)  # past each wait before the next try
     failed = journal.events(kind="notify_failed")
     assert [e.payload["tries"] for e in failed] == [1, 2, 3]
     assert all("sk-ant" not in e.payload["error"] for e in failed)
@@ -383,6 +406,140 @@ def test_a_failed_send_is_journaled_retried_then_dropped_and_never_raises():
     again = Outbox(journal, Inbox(journal), [(Notify("slack:a"), n)], clock=clock)
     again.run_once()
     assert n.sent == []
+
+
+def test_a_failed_send_waits_longer_before_each_try():
+    clock = Clock()
+    box, journal, (n,) = outbox(Notify("slack:a"), clock=clock)
+    add_ticket(journal)
+    n.down = True
+
+    def tries_after(seconds):
+        clock.now = NOW + timedelta(seconds=seconds)
+        box.run_once()
+        box.run_once()  # `opentrader run` hands it two passes a turn
+        return [e.payload["tries"] for e in journal.events(kind="notify_failed")]
+
+    assert tries_after(0) == [1]
+    assert tries_after(30) == [1]  # not a second try a few seconds on
+    assert tries_after(61) == [1, 2]
+    assert tries_after(61 + 4 * 60) == [1, 2]
+    assert tries_after(61 + 5 * 60) == [1, 2, 3]  # and given up
+    n.down = False
+    tries_after(3600)
+    assert n.sent == []
+
+
+def test_a_destination_that_fails_gets_nothing_more_that_pass():
+    """One that can't be reached costs one timeout a pass, not one per alert."""
+    clock = Clock()
+    box, journal, (n,) = outbox(Notify("slack:a", alerts=frozenset({"fills"})), clock=clock)
+    calls = []
+    send = n.send
+    n.send = lambda note: calls.append(note) or send(note)
+    for i in range(3):
+        add_fill(journal, f"o-{i}", side=Side.BUY)
+    n.down = True
+    box.run_once()
+    assert len(calls) == 1
+    assert [e.payload["key"] for e in journal.events(kind="notify_failed")] == ["o-0"]
+    n.down = False
+    box.run_once()  # the two untried go now; the failed one waits its minute
+    assert [x.body.split(" at ")[0] for x in n.sent] == ["Bought 10 AAPL"] * 2
+    clock.now += timedelta(minutes=2)
+    box.run_once()
+    assert len(n.sent) == 3
+
+
+def test_alerts_still_waiting_are_sent_after_a_restart(tmp_path):
+    clock = Clock()
+    halt = tmp_path / "HALT"
+    dest = Notify("slack:a", alerts=frozenset({"fills", "halts"}))
+    box, journal, (n,) = outbox(dest, clock=clock, halt_path=halt)
+    add_fill(journal, "o-1", side=Side.BUY)
+    add_fill(journal, "o-2", side=Side.BUY)
+    n.down = True
+    box.run_once()  # o-1 fails, o-2 waits untried
+    # `opentrader run` restarts; while it was down, the UI halted trading
+    journal.record("halted", {"by": "web:local"})
+    halt.touch()
+    clock.now += timedelta(minutes=2)
+    again, _, (m,) = outbox(dest, clock=clock, halt_path=halt, journal=journal)
+    again.run_once()
+    assert sorted(x.title for x in m.sent) == ["Filled: AAPL", "Filled: AAPL", "Trading halted"]
+    [failed] = journal.events(kind="notify_failed")
+    retried = [e for e in journal.events(kind="notify_sent") if e.payload["key"] == "o-1"]
+    assert failed.payload["tries"] == 1 and len(retried) == 1
+    # and a second restart sends none of it again
+    third, _, (k,) = outbox(dest, clock=clock, halt_path=halt, journal=journal)
+    third.run_once()
+    assert k.sent == []
+
+
+def test_a_restart_doesnt_send_alerts_older_than_a_day():
+    clock = Clock()
+    dest = Notify("slack:a", alerts=frozenset({"fills"}))
+    box, journal, (n,) = outbox(dest, clock=clock)
+    n.down = True
+    add_fill(journal, "o-1", side=Side.BUY)
+    box.run_once()
+    clock.now += timedelta(hours=25)
+    again, _, (m,) = outbox(dest, clock=clock, journal=journal)
+    again.run_once()
+    assert m.sent == []
+
+
+def test_halting_and_resuming_between_passes_both_alert(tmp_path):
+    clock = Clock()
+    halt = tmp_path / "HALT"
+    box, journal, (n,) = outbox(
+        Notify("slack:a", alerts=frozenset({"halts"})), clock=clock, halt_path=halt
+    )
+    box.run_once()
+    journal.record("halted", {"by": "web:local"})  # the web UI's Halt, then Resume
+    journal.record("resumed", {"by": "web:local"})
+    box.run_once()
+    assert [x.title for x in n.sent] == ["Trading halted", "Trading resumed"]
+    halt.touch()  # by hand, or `opentrader halt`: the file alone still alerts, once
+    box.run_once()
+    journal.record("halted", {"by": "web:local"})  # the journal catching up says nothing new
+    box.run_once()
+    assert [x.title for x in n.sent][2:] == ["Trading halted"]
+
+
+def test_a_signal_that_fails_again_after_retry_alerts_again():
+    box, journal, (n,) = outbox(Notify("slack:a"))
+    failed = {"signal_id": "s9", "outcome": "model down", "failed": True}
+    journal.record("signal_handled", failed)
+    box.run_once()
+    journal.record("signal_handled", failed)  # Retry from the web UI, and down again
+    box.run_once()
+    assert [x.title for x in n.sent] == ["Signal s9 failed", "Signal s9 failed"]
+
+
+def test_two_destinations_with_one_ref_each_get_their_own():
+    from opentrader.governance import MarketCalendar
+    from opentrader.governance.calendar import MARKET_TZ
+    from opentrader.triggers import Job
+
+    clock = Clock()
+    five_ago = (NOW - timedelta(minutes=5)).astimezone(MARKET_TZ).time()
+    brief = Job("morning-brief", five_ago, "-", "daily")
+    me = Notify("email:me", to=("me@example.com",), brief=brief, alerts=frozenset({"fills"}))
+    partner = Notify("email:me", to=("partner@example.com",), brief=brief, alerts=me.alerts)
+    box, journal, (a, b) = outbox(me, partner, clock=clock)
+    b.down = True
+    add_fill(journal, "o-1", side=Side.BUY)
+    box.run_once()
+    build = lambda: Notification("Morning brief", "The market is open.")  # noqa: E731
+    box.briefs(MarketCalendar(), build)
+    b.down = False
+    clock.now += timedelta(minutes=2)
+    again, _, (a2, b2) = outbox(me, partner, clock=clock, journal=journal)
+    again.run_once()
+    again.briefs(MarketCalendar(), build)
+    assert [x.title for x in a.sent] == ["Filled: AAPL", "Morning brief"] and a2.sent == []
+    assert [x.title for x in b2.sent] == ["Filled: AAPL", "Morning brief"]
 
 
 def test_a_combined_message_says_where_to_approve_and_flags_live_tickets():
@@ -427,6 +584,22 @@ def test_briefs_go_to_each_destination_with_a_brief():
     box.briefs(MarketCalendar(), build)
     assert len(na.sent) == 1 and len(nb.sent) == 1  # once a day each
     assert [e.payload["ref"] for e in journal.events(kind="brief_sent")] == ["slack:a", "email:b"]
+
+
+def test_the_brief_marks_live_tickets_as_real_money():
+    from opentrader.governance import MarketCalendar
+    from opentrader.triggers import morning_brief
+
+    journal = Journal(clock=Clock())
+    add_ticket(journal, "t-1")
+    add_ticket(journal, "t-2", account="alpaca:live")
+    brief = morning_brief(
+        now=NOW, journal=journal, inbox=Inbox(journal), calendar=MarketCalendar(), account=None
+    )
+    lines = brief.body.splitlines()
+    assert next(x for x in lines if "t-1 BUY" in x).endswith("from signal:s1")
+    assert next(x for x in lines if "t-2 BUY" in x).endswith("(live, real money)")
+    assert sum("a live ticket is approved only in the terminal" in x for x in lines) == 1
 
 
 def test_no_account_number_or_key_in_the_brief_or_alerts(tmp_path):

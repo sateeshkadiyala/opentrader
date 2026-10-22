@@ -153,6 +153,10 @@ class Engine:
         session.messages.append({"role": "user", "content": user_text})
         runs: list[ToolRun] = []
         nudged = False
+        # sent with the next call only, never kept: in the history it would look like a new
+        # user message, so trimming could drop the real question and a desk's consult cap
+        # would start a new turn
+        nudge: list[dict[str, Any]] = []
         for step in range(1, self.max_steps + 1):
             if self.over_budget(session):
                 result = self._budget_stop(session, runs, step - 1)
@@ -162,8 +166,11 @@ class Engine:
             if dropped:
                 self._emit("trimmed", dropped)
             turn = self.gateway.complete(
-                model=session.model, messages=session.messages, tools=self.tools.schemas() or None
+                model=session.model,
+                messages=session.messages + nudge,
+                tools=self.tools.schemas() or None,
             )
+            nudge = []
             if turn.usage:
                 session.tokens_used += turn.usage.input_tokens + turn.usage.output_tokens
             self._emit("model_turn", turn)
@@ -172,7 +179,7 @@ class Engine:
                 if not text and not nudged and step < self.max_steps:
                     nudged = True
                     self._emit("empty_reply", step)
-                    session.messages.append({"role": "user", "content": EMPTY_NUDGE})
+                    nudge = [{"role": "user", "content": EMPTY_NUDGE}]
                     continue
                 if not text:
                     text = empty_reply(session.model, bool(runs))

@@ -7,11 +7,14 @@ each into a notification and sends it to the destinations whose `alerts` ask for
 Telegram's tickets, with their buttons, stay with `Approvals`; nothing sent from here has a
 button, so a ticket alert says where to approve it instead.
 
-Every send lands in the journal (`notify_sent`, `notify_failed`) with its kind and a key for
-what it was about, so a restart doesn't send a ticket again. A destination gets at most
-`per_minute` messages a minute: past that, what is waiting goes out as one message listing
-it all. A failed send is tried again on the next passes, up to SEND_TRIES times, and never
-raises: a chat app being down must not stop the run or an order.
+Every send lands in the journal (`notify_sent`, `notify_failed`) with its kind, a key for
+what it was about and the destination, so a restart doesn't send a ticket again; with `upto`
+too, the journal id everything before was sent by, so a restart sends what was still waiting
+(from the last REPLAY at most) and nothing twice. A destination gets at most `per_minute`
+messages a minute: past that, what is waiting goes out as one message listing it all. A
+failed send is tried again later (after RETRY_AFTER), up to SEND_TRIES times, and never
+raises: a chat app being down must not stop the run or an order. After a failed send a
+destination gets nothing more that pass, so one that can't be reached costs one timeout.
 """
 
 from __future__ import annotations
@@ -33,10 +36,13 @@ from .notify import ticket_alert
 
 PER_MINUTE = 6  # messages a destination gets in a minute; more wait and go out as one
 SEND_TRIES = 3
+# how long a failed alert waits before its next try, after its first, second... failure
+RETRY_AFTER = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=15))
+REPLAY = timedelta(hours=24)  # after a restart, unsent alerts from this far back still go
 DIGEST_LINES = 12  # alerts listed one by one in a combined message
 ERROR_CHARS = 200
 WINDOW = timedelta(minutes=1)
-_WATCHED = ("fill", "risk_check", "signal_handled", "job_run")
+_WATCHED = ("fill", "risk_check", "signal_handled", "job_run", "halted", "resumed")
 
 
 @dataclass(frozen=True)
@@ -45,12 +51,14 @@ class Alert:
     key: str  # what it is about (a ticket, an order...), so it is sent once
     notification: Notification
     ticket_id: str | None = None
+    event_id: int | None = None  # the journal event it is about, for a restart to find
 
 
 @dataclass
 class _Waiting:
     alert: Alert
     tries: int = 0
+    next_try: datetime | None = None  # not before this, after a failed try
 
 
 @dataclass
@@ -63,6 +71,22 @@ class Destination:
     @property
     def ref(self) -> str:
         return self.notify.ref
+
+    @property
+    def id(self) -> str:
+        return destination_id(self.notify)
+
+    def owns(self, e: JournalEvent) -> bool:
+        """Whether a notify or brief event is this destination's (one from before
+        destinations had ids counts for each with its ref)."""
+        if "dest" in e.payload:
+            return e.payload["dest"] == self.id
+        return e.payload.get("ref") == self.ref
+
+
+def destination_id(n: Notify) -> str:
+    """Two destinations can share a ref (two email addresses, say): their ref and where."""
+    return f"{n.ref}|{n.where()}"
 
 
 def safe_error(text: str) -> str:
@@ -101,22 +125,31 @@ class Outbox:
         self.per_minute = max(per_minute, 1)
         self._clock = clock
         self._halt_path = halt_path
-        # what the HALT file said last pass; the first pass only notes it
+        # what the HALT file said last pass (the first pass only notes it), and whether that
+        # was alerted from the file alone, before the journal said it (see `collect`)
         self._halted = halt_path.exists() if halt_path is not None else None
-        # from now on: a restart doesn't replay old fills, only tickets still pending
-        self._cursor = journal.last_id()
+        self._halt_from_file = False
+        # from where the last run had sent everything, so what it hadn't yet goes now; a
+        # first run starts from now: it doesn't replay old fills, only tickets still pending
+        self._cursor = _resume_from(journal)
         self._failing: dict[str, str] = {}  # signal sources failing now, by ref: the alert key
         self._extra: list[Alert] = []  # alerts from the run loop itself (see `saw`)
         self._count = 0
-        self._done: set[tuple[str, str, str]] = set()  # (ref, kind, key) sent or given up on
-        tries: dict[tuple[str, str, str], int] = {}
+        # (destination id, kind, key): sent or given up on, and failed tries so far
+        self._done: set[tuple[str, str, str]] = set()
+        self._tries: dict[tuple[str, str, str], int] = {}
         for e in journal.events(kind="notify_sent"):
-            self._done.add(_done_key(e))
-        for e in journal.events(kind="notify_failed"):
-            key = _done_key(e)
-            tries[key] = tries.get(key, 0) + 1
-            if tries[key] >= SEND_TRIES:
+            for key in self._keys(e):
                 self._done.add(key)
+        for e in journal.events(kind="notify_failed"):
+            for key in self._keys(e):
+                self._tries[key] = self._tries.get(key, 0) + 1
+                if self._tries[key] >= SEND_TRIES:
+                    self._done.add(key)
+
+    def _keys(self, e: JournalEvent) -> list[tuple[str, str, str]]:
+        kind, key = str(e.payload.get("kind")), str(e.payload.get("key"))
+        return [(d.id, kind, key) for d in self.destinations if d.owns(e)]
 
     def _stamp(self) -> str:
         """A key for something that can happen again (a halt, a source failing): the time,
@@ -133,16 +166,22 @@ class Outbox:
             Alert("tickets", item.ticket_id, ticket_alert(item, self.ui_url), item.ticket_id)
             for item in self.inbox.pending(now)
         ]
-        events = self.journal.events(after=self._cursor)
+        events = self.journal.events(after=self._cursor, since=now - REPLAY)
         if events:
             self._cursor = events[-1].id
         for e in events:
-            if e.kind in _WATCHED:
+            if e.kind in ("halted", "resumed"):
+                halted = e.kind == "halted"
+                if not (self._halt_from_file and halted == self._halted):
+                    alerts.append(_halt_alert(halted, f"{e.kind}:{e.id}", e.id))
+                self._halted, self._halt_from_file = halted, False
+            elif e.kind in _WATCHED:
                 alerts += self._from_event(e)
-        if self._halt_path is not None:
+        if self._halt_path is not None:  # the HALT file touched by hand, or `opentrader halt`
             halted = self._halt_path.exists()
             if self._halted is not None and halted != self._halted:
-                alerts.append(_halt_alert(halted, self._stamp()))
+                alerts.append(_halt_alert(halted, f"{_word(halted)}:{self._stamp()}"))
+                self._halt_from_file = True
             self._halted = halted
         alerts += self._extra
         self._extra = []
@@ -190,7 +229,7 @@ class Outbox:
         lines = []
         for dest in self.destinations:
             if "failures" in dest.notify.alerts:
-                lines.append(self._deliver(dest, [alert]))
+                lines.append(self._deliver(dest, [alert])[0])
         return lines
 
     def _from_event(self, e: JournalEvent) -> list[Alert]:
@@ -213,6 +252,7 @@ class Outbox:
                                 "closes still go through. `opentrader risk` shows the limit.",
                                 "warning",
                             ),
+                            event_id=e.id,
                         )
                     ]
             return []
@@ -221,7 +261,7 @@ class Outbox:
             return [
                 Alert(
                     "failures",
-                    f"signal:{sid}",
+                    f"signal:{sid}:{e.id}",  # each failure: a retried signal can fail again
                     Notification(
                         f"Signal {sid} failed",
                         f"The agent couldn't handle signal {sid}, even after trying again: "
@@ -229,6 +269,7 @@ class Outbox:
                         "Signals in the web UI.",
                         "warning",
                     ),
+                    event_id=e.id,
                 )
             ]
         if e.kind == "job_run" and p.get("error"):
@@ -244,6 +285,7 @@ class Outbox:
                         "tried again while its start window lasts.",
                         "warning",
                     ),
+                    event_id=e.id,
                 )
             ]
         return []
@@ -271,6 +313,7 @@ class Outbox:
                         "warning",
                     ),
                     e.ticket_id,
+                    e.id,
                 )
             ]
         return [
@@ -279,6 +322,7 @@ class Outbox:
                 str(e.order_id),
                 Notification(f"Filled: {symbol}", f"{what}.{money}"),
                 e.ticket_id,
+                e.id,
             )
         ]
 
@@ -291,13 +335,13 @@ class Outbox:
         for dest in self.destinations:
             queued = {(w.alert.kind, w.alert.key) for w in dest.waiting}
             for alert in alerts:
-                done = (dest.ref, alert.kind, alert.key)
+                done = (dest.id, alert.kind, alert.key)
                 if alert.kind not in dest.notify.alerts or done in self._done:
                     continue
                 if alert.kind == "tickets" and dest.notify.takes_taps:
                     continue  # Approvals sends Telegram's, with the buttons
                 if (alert.kind, alert.key) not in queued:
-                    dest.waiting.append(_Waiting(alert))
+                    dest.waiting.append(_Waiting(alert, self._tries.get(done, 0)))
                     queued.add((alert.kind, alert.key))
         lines = []
         for dest in self.destinations:
@@ -311,15 +355,19 @@ class Outbox:
         while dest.recent and now - dest.recent[0] >= WINDOW:
             dest.recent.popleft()
         room = self.per_minute - len(dest.recent)
-        if not dest.waiting or room <= 0:
+        due = [w for w in dest.waiting if w.next_try is None or w.next_try <= now]
+        if not due or room <= 0:
             return []
-        if len(dest.waiting) <= room:
-            batches = [[w] for w in dest.waiting]
+        if len(due) <= room:
+            batches = [[w] for w in due]
         else:  # the rest go as one message, so a burst of fills is one ping, not twenty
-            batches = [[w] for w in dest.waiting[: room - 1]] + [dest.waiting[room - 1 :]]
+            batches = [[w] for w in due[: room - 1]] + [due[room - 1 :]]
         lines = []
         for batch in batches:
-            lines.append(self._deliver(dest, [w.alert for w in batch], batch))
+            line, sent = self._deliver(dest, [w.alert for w in batch], batch)
+            lines.append(line)
+            if not sent:
+                break  # down or refusing: the rest wait for a later pass, untried
         return lines
 
     def _still_news(self, alert: Alert, now: datetime) -> bool:
@@ -328,40 +376,59 @@ class Outbox:
         item = self.inbox.get(alert.ticket_id, now)
         return item is not None and item.status == "pending"
 
+    def _upto(self) -> int:
+        """The journal id every alert up to has been sent (or given up on) by: before the
+        oldest event an alert still waits for."""
+        waits = [
+            w.alert.event_id - 1
+            for d in self.destinations
+            for w in d.waiting
+            if w.alert.event_id is not None
+        ]
+        return min([self._cursor, *waits])
+
     def _deliver(
         self, dest: Destination, alerts: list[Alert], waiting: list[_Waiting] | None = None
-    ) -> str:
+    ) -> tuple[str, bool]:
+        """Send one message (one alert, or several as one); a line for the terminal, and
+        whether it went."""
         note = alerts[0].notification if len(alerts) == 1 else self._digest(alerts)
-        dest.recent.append(self._clock())
+        now = self._clock()
+        dest.recent.append(now)
         error = send_safely(dest.notifier, note)
+        upto = self._upto()
         for i, alert in enumerate(alerts):
-            payload = {"kind": alert.kind, "ref": dest.ref, "key": alert.key}
+            done = (dest.id, alert.kind, alert.key)
+            payload = {"kind": alert.kind, "ref": dest.ref, "dest": dest.id, "key": alert.key}
             payload["title"] = alert.notification.title[:80]
+            payload["upto"] = upto
             if len(alerts) > 1:
                 payload["combined"] = len(alerts)
             if error is None:
                 self.journal.record("notify_sent", payload, ticket_id=alert.ticket_id)
-                self._done.add((dest.ref, alert.kind, alert.key))
+                self._done.add(done)
             else:
                 tries = 1
                 if waiting is not None:
                     waiting[i].tries += 1
                     tries = waiting[i].tries
+                    waiting[i].next_try = now + RETRY_AFTER[min(tries, len(RETRY_AFTER)) - 1]
+                self._tries[done] = tries
                 payload |= {"error": error, "tries": tries}
                 self.journal.record("notify_failed", payload, ticket_id=alert.ticket_id)
                 if tries >= SEND_TRIES or waiting is None:
-                    self._done.add((dest.ref, alert.kind, alert.key))
+                    self._done.add(done)
         if waiting is not None:
             sent_or_dropped = {id(w) for w in waiting if error is None or w.tries >= SEND_TRIES}
             dest.waiting = [w for w in dest.waiting if id(w) not in sent_or_dropped]
         what = alerts[0].notification.title if len(alerts) == 1 else f"{len(alerts)} alerts"
         if error is None:
-            return f"{dest.ref}: sent {what}"
+            return f"{dest.ref}: sent {what}", True
         later = ""
         if waiting is not None:
             gave_up = max(w.tries for w in waiting) >= SEND_TRIES
             later = "; giving up" if gave_up else "; will try again"
-        return f"{dest.ref}: couldn't send {what}: {error}{later}"
+        return f"{dest.ref}: couldn't send {what}: {error}{later}", False
 
     def _digest(self, alerts: list[Alert]) -> Notification:
         lines = []
@@ -395,12 +462,12 @@ class Outbox:
             brief = dest.notify.brief
             if brief is None:
                 continue
-            sent = [e for e in self.journal.events(kind="brief_sent") if _ref(e) == dest.ref]
+            sent = [e for e in self.journal.events(kind="brief_sent") if dest.owns(e)]
             if not brief.due(now, sent[-1].ts if sent else None, calendar):
                 continue
             since = brief.scheduled_for(now, calendar)
             failed = self.journal.events(kind="brief_failed", since=since)
-            if sum(1 for e in failed if _ref(e) == dest.ref) >= SEND_TRIES:
+            if sum(1 for e in failed if dest.owns(e)) >= SEND_TRIES:
                 continue
             due.append(dest)
         if not due:
@@ -416,20 +483,24 @@ class Outbox:
             if error is None:
                 dest.recent.append(now)
             self.journal.record(
-                "brief_failed" if error else "brief_sent", {"ref": dest.ref, "error": error}
+                "brief_failed" if error else "brief_sent",
+                {"ref": dest.ref, "dest": dest.id, "error": error},
             )
             said = f"couldn't send, {error}" if error else "sent"
             lines.append(f"morning brief to {dest.ref}: {said}")
         return lines
 
 
-def _ref(e: JournalEvent) -> str | None:
-    return e.payload.get("ref")
-
-
-def _done_key(e: JournalEvent) -> tuple[str, str, str]:
-    p = e.payload
-    return (str(p.get("ref")), str(p.get("kind")), str(p.get("key")))
+def _resume_from(journal: Journal) -> int:
+    """The `upto` of the newest alert sent or failed: where the last run had sent all up
+    to. With none (a first run, or a journal from before `upto`), the journal's end."""
+    last = journal.events(kind="notify_sent", newest_first=True, limit=20)
+    last += journal.events(kind="notify_failed", newest_first=True, limit=20)
+    for e in sorted(last, key=lambda e: e.id, reverse=True):
+        upto = e.payload.get("upto")  # `opentrader notify test`'s have none
+        if isinstance(upto, int):
+            return upto
+    return journal.last_id()
 
 
 def _number(value: Any) -> str:
@@ -453,7 +524,11 @@ def _exit_kind(order: dict[str, Any]) -> str | None:
     return None
 
 
-def _halt_alert(halted: bool, stamp: str) -> Alert:
+def _word(halted: bool) -> str:
+    return "halted" if halted else "resumed"
+
+
+def _halt_alert(halted: bool, key: str, event_id: int | None = None) -> Alert:
     if halted:
         note = Notification(
             "Trading halted",
@@ -467,7 +542,7 @@ def _halt_alert(halted: bool, stamp: str) -> Alert:
             "The kill switch is off: new orders go through again, each still checked "
             "against the risk limits.",
         )
-    return Alert("halts", f"{'halted' if halted else 'resumed'}:{stamp}", note)
+    return Alert("halts", key, note, event_id=event_id)
 
 
 def describe_alerts(kinds: Collection[str]) -> str:

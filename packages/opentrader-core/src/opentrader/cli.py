@@ -119,7 +119,7 @@ from .triggers import (
     morning_brief,
     parse_call,
 )
-from .triggers.alerts import Outbox, describe_alerts, safe_error, send_safely
+from .triggers.alerts import Outbox, describe_alerts, destination_id, safe_error, send_safely
 from .triggers.config import ALERT_KINDS, LATE_START, Notify
 from .triggers.notify import PlaceTicket, drifted
 from .triggers.tradingview import WEBHOOK_PATH
@@ -1335,7 +1335,7 @@ def _doctor_secrets(check: Checkup, remote: bool) -> bool:
     """Where saved keys go: the OS keychain, or the encrypted file (its key and its
     permissions). True when keys can be saved and read there."""
     from .connectors.credentials import _keyring
-    from .connectors.secretfile import SECRETS_ENV, FileSecrets, choice
+    from .connectors.secretfile import KEY_ENV, KEY_FILE_ENV, SECRETS_ENV, FileSecrets, choice
 
     picked = choice()
     if picked not in ("auto", "file", "keyring"):
@@ -1355,6 +1355,14 @@ def _doctor_secrets(check: Checkup, remote: bool) -> bool:
             return False
         if mode is not None and mode != "0600":
             check.fail(f"secrets file {backend.path} is {mode}; run `chmod 600 {backend.path}`")
+            return False
+        key_file = os.environ.get(KEY_FILE_ENV) if not os.environ.get(KEY_ENV) else None
+        if key_file and Path(key_file).expanduser().resolve().is_relative_to(home().resolve()):
+            # a backup or a copy of the volume would hold the secrets and their key together
+            check.fail(
+                f"secrets key file {key_file} is inside {home()}, beside the secrets it opens; "
+                "keep it elsewhere (a Docker or systemd secret)"
+            )
             return False
         held = f", {_plural(backend.count(), 'entry', 'entries')}" if mode else ", empty so far"
         check.ok(f"secrets in {backend.describe()}{held}")
@@ -1532,9 +1540,18 @@ def doctor(
             team = desk_library().get(desk_name)
         except DeskError as exc:
             check.fail(str(exc))
+    playbook: Playbook | None = None
+    if team is not None and team.playbook:
+        # the desk's playbook sets the model and tightens the reviewer, as in `chat --desk`
+        playbook = load_library(home()).playbooks.get(team.playbook)  # _doctor_desk: missing
+        try:
+            limits = limits.tightened(playbook.risk) if playbook is not None else limits
+        except ValueError as exc:
+            check.fail(f"desk {team.name}'s playbook {team.playbook}: {exc}")
     model = (
         model
         or (team.model if team is not None else None)
+        or (playbook.model if playbook is not None else None)
         or os.environ.get("OPENTRADER_MODEL")
         or DEFAULT_MODEL
     )
@@ -2539,6 +2556,15 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
                     "ticked, or with `opentrader inbox approve`"
                 )
                 return False
+            review = ticket.review
+            seen = item.review.at if item.review is not None else None
+            if review is not None and review.needs_human and review.at != seen:
+                # asked again (the ticket's verdict was stale), and the user hasn't seen this one
+                why = f"the reviewer was asked again and now {review.headline()}"
+                if review.reasons:
+                    why += ": " + "; ".join(r.rstrip(".") for r in review.reasons)
+                moved.append(f"{why}. Look at it again with `opentrader inbox approve`")
+                return False
             # market prices, not order prices: a limit ticket's limit never moves
             why = drifted(item.ref_price or item.est_price, ticket.ref_price or ticket.est_price)
             if why:
@@ -2851,6 +2877,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     finally:
         if server is not None:
             server.stop()
+        if hasattr(lock, "close"):
+            lock.close()  # the next loop may start now, even in this process
 
 
 UI_PORT_ENV = "OPENTRADER_UI_PORT"  # set by `opentrader ui` for the loop it starts
@@ -2876,7 +2904,7 @@ def order_sync(
     minute. None when no destination wants them."""
     if not any(n.alerts & {"fills", "exits"} for n in config.notifiers):
         return None
-    gate: list[OrderGate | None] = []
+    gate: list[OrderGate] = []
     last = [0.0]
 
     def sync() -> None:
@@ -2887,9 +2915,10 @@ def order_sync(
             data, broker = open_connectors(
                 args.data, args.data_dir, _path(args.paper_state), args.broker
             )
-            gate.append(OrderGate(broker, data, journal) if broker and data else None)
-        if gate[0] is not None:
-            gate[0].sync()
+            if not (broker and data):
+                return  # tried again in SYNC_EVERY: a keychain locked at boot, a blip
+            gate.append(OrderGate(broker, data, journal))
+        gate[0].sync()
 
     return sync
 
@@ -3180,7 +3209,8 @@ def show_brief(args: argparse.Namespace, journal_path: str | None) -> int:
             status = 1
             continue
         error = send_safely(notifier, brief)
-        journal.record("brief_failed" if error else "brief_sent", {"ref": n.ref, "error": error})
+        payload = {"ref": n.ref, "dest": destination_id(n), "error": error}
+        journal.record("brief_failed" if error else "brief_sent", payload)
         if error:
             print(f"error: couldn't send it to {n.ref}: {error}", file=sys.stderr)
             status = 1

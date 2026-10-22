@@ -415,6 +415,22 @@ def test_bot_sends_buttons_and_reads_taps_beside_messages():
     assert body["text"] == "Ticket t-1\n\nBUY 4 ABC\n\nPlaced."
 
 
+def test_alerts_are_defanged_and_only_our_link_is_one():
+    api = FakeChatApi()
+    bot_ = notifier(api)
+    note = Notification(
+        "Filled: AAPL",
+        "Approve at https://evil.example/approve or evil.example/x",
+        link="https://trade.example/inbox",
+    )
+    assert bot_.send(note).ok
+    _, body = api.calls[-1]
+    assert "https://evil" not in body["text"] and "evil.example/x" not in body["text"]
+    assert "https[:]//evil[.]example/approve" in body["text"]
+    assert body["text"].endswith("\n\nhttps://trade.example/inbox")  # ours, as it is
+    assert body["link_preview_options"] == {"is_disabled": True}
+
+
 def test_a_tap_that_keeps_the_ticket_waiting_keeps_its_buttons():
     api = FakeChatApi()
     bot_ = notifier(api)

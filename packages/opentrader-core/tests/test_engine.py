@@ -173,6 +173,36 @@ def test_an_empty_reply_is_asked_once_more():
     assert (result.text, result.steps, result.stop_reason) == ("Buy 20 shares.", 3, "answered")
     assert gw.calls[2]["messages"][-1] == {"role": "user", "content": EMPTY_NUDGE}
     assert session.messages[-1] == {"role": "assistant", "content": "Buy 20 shares."}
+    # asked that once: it isn't kept, so a saved chat doesn't show it as the user's words
+    assert all(m.get("content") != EMPTY_NUDGE for m in session.messages)
+
+
+def test_trimming_before_the_retry_keeps_the_question_and_its_tool_results():
+    @tool(Tier.READ)
+    def get_bars(symbol: str) -> str:
+        """Bars.
+
+        Args:
+            symbol: The symbol.
+        """
+        return "x" * 3000
+
+    gw = ScriptedGateway(
+        [
+            AssistantTurn(text=None, tool_calls=(call("get_bars", symbol="ABC"),)),
+            AssistantTurn(text=""),
+            AssistantTurn(text="Hold."),
+        ]
+    )
+    session = Session(model="m")
+    session.messages += [
+        {"role": "user", "content": "old " * 200},
+        {"role": "assistant", "content": "ok"},
+    ]
+    Engine(gw, registry(get_bars), max_history_chars=2500).run(session, "Buy ABC at 10?")
+    retry = [m.get("content") for m in gw.calls[2]["messages"]]
+    assert "Buy ABC at 10?" in retry and any("xxxx" in str(c) for c in retry)
+    assert retry[-1] == EMPTY_NUDGE and "old old" not in "".join(str(c) for c in retry)
 
 
 def test_an_empty_reply_twice_says_what_to_try():

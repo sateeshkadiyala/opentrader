@@ -198,9 +198,12 @@ def _wait(limits: RiskLimits) -> float:
 def _looser(current: RiskLimits, name: str, limits: RiskLimits) -> bool:
     """Whether the new value is one a playbook couldn't set: tightening keeps the stricter
     of two values, so a change it wouldn't keep loosens the limit. The reviewer's model is
-    the exception: another model is a change, not a loosening; none at all is one."""
+    the exception: another model is a change, not a loosening, unless it is waited for longer
+    (an Ollama one, on the automatic wait); none at all is one."""
     if name == "reviewer_model":
-        return bool(current.reviewer_model) and not limits.reviewer_model
+        if not current.reviewer_model:
+            return False  # turning it on
+        return not limits.reviewer_model or _wait(limits) > _wait(current)
     if name == "reviewer_timeout_seconds":  # a longer wait leaves fewer tickets unchecked
         return _wait(limits) > _wait(current)
     if name == "reviewer_mode":

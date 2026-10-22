@@ -460,29 +460,21 @@ class OrderGate:
 
     def _record_order(self, order: Order, ticket_id: str | None) -> bool:
         """Journal an order's new state. Repeats of the last journaled state are skipped, so a
-        cancel of a filled order or a second sync never records the fill again."""
-        previous = self.journal.events(
-            kind="order", order_id=order.order_id, limit=1, newest_first=True
-        )
-        if previous and previous[0].payload["order"]["status"] == order.status.value:
-            return False
-        account = order.intent.account_ref
-        self.journal.record(
-            "order",
-            {"order": order},
-            account_ref=account,
-            ticket_id=ticket_id,
-            order_id=order.order_id,
-        )
+        cancel of a filled order or a second sync never records the fill again; the check and
+        the write are one transaction, so neither does a sync in another process at once."""
+        records: list[tuple[str, dict[str, Any]]] = [("order", {"order": order})]
         if order.status is OrderStatus.FILLED:
-            self.journal.record(
-                "fill",
-                {"quantity": order.filled_quantity, "price": order.avg_fill_price},
-                account_ref=account,
-                ticket_id=ticket_id,
-                order_id=order.order_id,
-            )
-        return True
+            fill = {"quantity": order.filled_quantity, "price": order.avg_fill_price}
+            records.append(("fill", fill))
+        return self.journal.record_order_if(
+            order.order_id,
+            records,
+            account_ref=order.intent.account_ref,
+            ticket_id=ticket_id,
+            allow=lambda last: (
+                last is None or last.payload["order"]["status"] != order.status.value
+            ),
+        )
 
     def _ticket_for(self, order_id: str) -> str | None:
         rows = self.journal.events(kind="order", order_id=order_id, limit=1)
