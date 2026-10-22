@@ -1,0 +1,17 @@
+# Caddy in front of opentrader: it gets and renews the TLS certificate (Let's Encrypt) for
+# OPENTRADER_DOMAIN and passes requests to the UI. It sets X-Forwarded-For and
+# X-Forwarded-Proto, which opentrader reads only from the address in OPENTRADER_TRUSTED_PROXY.
+#
+# Without Docker (Caddy and the systemd unit on the same machine), use
+# `reverse_proxy 127.0.0.1:8700` below; opentrader's default trusted proxy is 127.0.0.1.
+
+{$OPENTRADER_DOMAIN} {
+	encode zstd gzip
+	request_body {
+		max_size 1MB
+	}
+	# opentrader sends its own Content-Security-Policy, HSTS and X-Frame-Options
+	header -Server
+	reverse_proxy opentrader:8700
+	log
+}

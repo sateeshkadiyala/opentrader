@@ -108,7 +108,7 @@ the broker's real-money account. Until `live enable`, every order there is block
 - **Only that account.** The account number the broker reported is saved. If the same ref
   later signs in to a different account, its orders are blocked.
 - **Every order asks you.** In the terminal you type `live`; in the web UI you tick Real
-  money. Standing rules never approve a live order, unattended runs only queue them, a
+  money (and on your own server also type a fresh two-factor code). Standing rules never approve a live order, unattended runs only queue them, a
   Telegram tap can't place one, and `inbox approve --yes` doesn't either.
 - **In the journal.** Turning it on and off is recorded with the caps, so use the same
   journal (`OPENTRADER_JOURNAL`) for `live enable` as for trading. Without one, live orders
@@ -851,14 +851,107 @@ ticket in the inbox is never retried. Chats can be renamed from the chat's heade
 renamed or deleted (after a confirm) on the Chats page, which also lists the ones older than
 the sidebar's newest 30.
 
-The UI is for your own machine only. It listens on 127.0.0.1, and only the login link printed
-at start opens it; it then keeps a cookie for that tab. The link's key is kept in
+By default the UI is for your own machine only (to open it from your phone, see
+[Run it on your own server](#run-it-on-your-own-server)). It listens on 127.0.0.1, and only
+the login link printed at start opens it; it then keeps a cookie for that tab. The link's key is kept in
 `~/.opentrader/ui.key` (readable by you only), so the link and open tabs keep working when the
 UI restarts; `opentrader ui --new-key` makes a new one, which locks out every tab that had the
 old one. A locked tab says to run `opentrader ui` for the link. It refuses
 requests for any other host name and form posts from other sites, and pages load no scripts but
 its own small one, which keeps the chat live.
 Use `--port` to change the port and `--no-browser` to just print the link.
+
+## Run it on your own server
+
+> **This puts your trading desk on the internet.** Anyone who gets your password and your
+> phone's codes can place orders. Run it on a **paper account first**, for weeks. The safer
+> way to reach it from your phone is to keep it off the public internet entirely: a firewall
+> that lets only your own addresses in, or a VPN such as [Tailscale](https://tailscale.com)
+> or WireGuard, with the UI listening on the VPN address. If you do turn on live trading,
+> keep its caps low (`opentrader live enable --max-order 500 --max-orders-per-day 3`).
+
+`opentrader ui` can run on a VPS or a home server, for one person: you. It is not
+multi-user. Any address but 127.0.0.1 is remote mode, and it refuses to start unless both:
+
+- **a login is set up**: `opentrader ui login setup` makes one user with a password (typed
+  twice, hidden) and two-factor codes from an authenticator app (it prints an `otpauth://`
+  link and the key, and a QR code if `qrencode` is installed, then checks one code before
+  saving anything);
+- **the connection is encrypted**: either the UI serves TLS itself (`--tls-cert` and
+  `--tls-key`), or a TLS proxy such as Caddy is in front (`--behind-proxy --public-url
+  https://...`). Plain HTTP on a public interface is never served.
+
+```shell
+uv run opentrader ui login setup                 # username, password, then a code to check
+uv run opentrader ui login show                  # who, where it's kept; never a secret
+uv run opentrader ui --host 0.0.0.0 --tls-cert cert.pem --tls-key key.pem \
+    --allowed-host trade.example.com:8700        # TLS here, https://trade.example.com:8700
+uv run opentrader ui --host 127.0.0.1 --behind-proxy --public-url https://trade.example.com
+uv run opentrader ui login reset                 # delete it; every session is signed out
+```
+
+What changes on a server:
+
+- **Signing in** is the username, the password and a code. The key link is off. Five wrong
+  tries from one address lock it out for 15 minutes, and many failures from everywhere slow
+  every attempt; sign-ins and lockouts go in the journal (`ui_login`, `ui_login_failed`),
+  never with the password or the code. Each code works once.
+- **Sessions** last 12 hours unused, or 7 days in all, in a `Secure; HttpOnly;
+  SameSite=Strict` cookie for that host and port. Settings has Sign out and **Sign out
+  everywhere**. Signing in always makes a new session.
+- **Real money wants a fresh code.** Approving a live order (in the inbox, on the order
+  ticket, Close, or in the chat), approving a tool call the chat asks about, and loosening a
+  risk limit or an MCP tool's tier each need a code typed on the card, on top of the Real
+  money box. Paper approvals need only the session. The live rules don't change: live trading
+  is turned on only in the terminal, with the account number typed; standing rules,
+  unattended runs and Telegram taps never place a live order.
+- **Only your names.** The UI answers only to the host in `--public-url`, the address it
+  listens on, and any `--allowed-host`. Behind a proxy it takes requests only from
+  `--trusted-proxy` (default 127.0.0.1), and reads `X-Forwarded-For` and `-Proto` only from
+  there. Every form carries a CSRF token, cross-site posts are refused, and pages are sent
+  with HSTS and the same strict Content-Security-Policy.
+- **Saved keys without a keychain.** A server usually has no OS keychain, so keys go to an
+  encrypted file, `secrets.json` (0600), instead: set `OPENTRADER_SECRETS=file` (it's picked
+  on its own when no keychain works) and the key in `OPENTRADER_SECRETS_KEY` or a file named
+  by `OPENTRADER_SECRETS_KEY_FILE` (`openssl rand -base64 32`). Keep the key off the disk the
+  data is on. `opentrader connect` and every connector work the same; nothing is ever written
+  unencrypted, and a wrong key is an error, not an empty store. The UI's two-factor secret is
+  kept there too (or in the keychain), apart from the password's scrypt hash in
+  `ui-login.json` (0600).
+- **`OPENTRADER_HOME`** moves every file (journal, risk.toml, login, secrets, chats) to one
+  folder, such as a Docker volume.
+
+`opentrader doctor` checks a server setup too: the login, its two-factor secret, the
+permissions of `ui-login.json` and `secrets.json`, the secrets key, the TLS certificate (it
+fails within 14 days of expiry) and that the public URL is https. Pass the same `--host`,
+`--tls-cert`, `--behind-proxy` and `--public-url` as `ui`, or set `OPENTRADER_UI_HOST`,
+`OPENTRADER_TLS_CERT`, `OPENTRADER_TLS_KEY`, `OPENTRADER_BEHIND_PROXY=1` and
+`OPENTRADER_PUBLIC_URL`, which `ui` reads too.
+
+**Docker with Caddy.** The `Dockerfile` builds an image (Python slim, uv, a non-root user,
+`/data` as `OPENTRADER_HOME`) that runs `opentrader ui --host 0.0.0.0 --behind-proxy`, and
+[`deploy/docker-compose.yml`](deploy/docker-compose.yml) puts Caddy in front for TLS (it gets
+the certificate itself; see [`deploy/Caddyfile`](deploy/Caddyfile)). Only Caddy publishes
+ports, and the UI trusts only Caddy's fixed address:
+
+```shell
+cd deploy
+echo "OPENTRADER_DOMAIN=trade.example.com" > .env
+mkdir -p secrets && openssl rand -base64 32 > secrets/opentrader_secrets_key
+sudo chown 10001:10001 secrets/opentrader_secrets_key && sudo chmod 400 secrets/opentrader_secrets_key
+docker compose run --rm opentrader ui login setup
+docker compose run --rm opentrader connect alpaca:paper
+docker compose up -d
+```
+
+The model: a hosted one needs only its key in the environment (`ANTHROPIC_API_KEY` in
+`deploy/.env`). For Ollama, `OLLAMA_API_URL` says where it runs: the compose file points it at
+the Docker host (`http://host.docker.internal:11434`; Ollama there must listen beyond
+localhost, so firewall port 11434), or at an `ollama` service you uncomment in the file.
+
+**systemd.** [`deploy/opentrader.service`](deploy/opentrader.service) runs the UI as its own
+user on 127.0.0.1 behind a Caddy on the same machine, with its files in
+`/var/lib/opentrader`; its comments list the setup commands.
 
 ## Backtesting
 

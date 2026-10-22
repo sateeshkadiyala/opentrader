@@ -51,7 +51,7 @@ from .connectors import (
     resolve_credentials,
     store_credentials,
 )
-from .connectors.credentials import env_names
+from .connectors.credentials import env_names, store_name
 from .connectors.mcp import (
     KEYRING_SERVICE,
     LOGIN_TIMEOUT,
@@ -66,6 +66,7 @@ from .connectors.mcp import (
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, OrderStatus, Side
 from .core.options import OptionsDataPort, describe_contract, resolve_instrument
+from .core.paths import home
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .desks import Consult, Consults, DeskConfig, DeskError, DeskLibrary, lead_prompt, load_desks
 from .governance import (
@@ -135,11 +136,6 @@ DESK_HELP = (
     "and a risk manager (see `opentrader desks`)"
 )
 EXIT_WORDS = {"exit", "quit", ":q"}
-
-
-def home() -> Path:
-    """Where opentrader keeps its files (env OPENTRADER_HOME, default ~/.opentrader)."""
-    return Path(os.environ.get("OPENTRADER_HOME") or "~/.opentrader").expanduser()
 
 
 def halt_path() -> Path:
@@ -733,7 +729,11 @@ def connect(ref: str, check: bool = True) -> int:
     print(f"Connecting {desc.title} as {parsed}.")
     if desc.docs_url:
         print(f"Get these from {desc.docs_url}")
-    print("Values go to your OS keychain, not a file. The agent never sees them.")
+    store = store_name()
+    if store == "the OS keychain":
+        print("Values go to your OS keychain, not a file. The agent never sees them.")
+    else:
+        print(f"Values go to {store}, encrypted. The agent never sees them.")
     values: dict[str, str] = {}
     try:
         for field in desc.auth_fields:
@@ -763,7 +763,7 @@ def connect(ref: str, check: bool = True) -> int:
     except KeychainUnavailableError as exc:
         print(f"error: {exc}; set {names} in your environment instead", file=sys.stderr)
         return 1
-    print(f"Saved {len(written)} values to the OS keychain (service 'opentrader').")
+    print(f"Saved {len(written)} values to {store} (service 'opentrader').")
     for _field, source in credential_sources(desc, parsed.account):
         if source not in (None, "keychain"):
             print(f"note: {source} is set in your environment and wins over the keychain")
@@ -784,9 +784,9 @@ def disconnect(ref: str) -> int:
         status = 1
     else:
         if removed:
-            print(f"Removed {len(removed)} saved values for {parsed} from the OS keychain.")
+            print(f"Removed {len(removed)} saved values for {parsed} from {store_name()}.")
         else:
-            print(f"Nothing was saved for {parsed} in the OS keychain.")
+            print(f"Nothing was saved for {parsed} in {store_name()}.")
     # state a connector keeps outside the keychain, such as a login file: removed even when
     # the keys came from the environment and there is no keychain
     forget = getattr(connector, "forget", None)
@@ -1066,7 +1066,7 @@ def list_connectors() -> int:
 def _key_source(field: AuthField, source: str | None) -> str:
     """Where a credential is read from, in words. Never its value."""
     if source == "keychain":
-        return "from the OS keychain"
+        return f"from {store_name()}"
     if source:
         return f"from {source}"
     return "not set" + ("" if field.required else " (optional)")
@@ -1263,6 +1263,185 @@ def _doctor_notify(path: Path, check: Checkup) -> None:
         check.ok(f"notify {n.ref} ready for {describe_alerts(n.alerts)} (no message sent)")
 
 
+@dataclass(frozen=True)
+class UiServer:
+    """How `opentrader ui` listens: its flags, or for the doctor their env defaults."""
+
+    host: str = "127.0.0.1"
+    port: int = 8700
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    behind_proxy: bool = False
+    public_url: str | None = None
+    allowed_hosts: tuple[str, ...] = ()
+    trusted_proxies: tuple[str, ...] = ()
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> UiServer:
+        return cls(
+            args.host,
+            getattr(args, "port", 8700),
+            _path(args.tls_cert),
+            _path(args.tls_key),
+            bool(args.behind_proxy),
+            args.public_url or None,
+            tuple(getattr(args, "allowed_host", None) or _env_list("OPENTRADER_ALLOWED_HOSTS")),
+            tuple(getattr(args, "trusted_proxy", None) or _env_list("OPENTRADER_TRUSTED_PROXY")),
+        )
+
+    @classmethod
+    def from_env(cls) -> UiServer:
+        env = os.environ
+        return cls(
+            env.get("OPENTRADER_UI_HOST") or "127.0.0.1",
+            8700,
+            env.get("OPENTRADER_TLS_CERT") or None,
+            env.get("OPENTRADER_TLS_KEY") or None,
+            env.get("OPENTRADER_BEHIND_PROXY", "").lower() in ("1", "true", "yes"),
+            env.get("OPENTRADER_PUBLIC_URL") or None,
+            _env_list("OPENTRADER_ALLOWED_HOSTS"),
+            _env_list("OPENTRADER_TRUSTED_PROXY"),
+        )
+
+    def remote(self) -> bool:
+        """Remote mode, or a login set up for it: what the doctor checks for."""
+        from .surfaces.remote import LOGIN_FILE, is_loopback
+
+        flags = self.tls_cert or self.tls_key or self.behind_proxy or self.public_url
+        return bool(flags) or not is_loopback(self.host) or (home() / LOGIN_FILE).exists()
+
+    def plan(self) -> Any:
+        from .surfaces.remote import login_problem, server_plan
+
+        return server_plan(
+            self.host,
+            self.port,
+            tls_cert=self.tls_cert,
+            tls_key=self.tls_key,
+            behind_proxy=self.behind_proxy,
+            public_url=self.public_url,
+            allowed_hosts=self.allowed_hosts,
+            trusted_proxies=self.trusted_proxies,
+            login_ready=lambda: login_problem(home()),
+        )
+
+
+def _env_list(name: str) -> tuple[str, ...]:
+    """A comma-separated environment variable, such as OPENTRADER_TRUSTED_PROXY."""
+    return tuple(part.strip() for part in os.environ.get(name, "").split(",") if part.strip())
+
+
+def _doctor_secrets(check: Checkup, remote: bool) -> bool:
+    """Where saved keys go: the OS keychain, or the encrypted file (its key and its
+    permissions). True when keys can be saved and read there."""
+    from .connectors.credentials import _keyring
+    from .connectors.secretfile import SECRETS_ENV, FileSecrets, choice
+
+    picked = choice()
+    if picked not in ("auto", "file", "keyring"):
+        check.warn(f"{SECRETS_ENV}={os.environ[SECRETS_ENV]!r} isn't file or keyring; read as auto")
+    backend = _keyring()
+    if isinstance(backend, FileSecrets):
+        from .surfaces.remote import file_mode
+
+        mode = file_mode(backend.path)
+        try:
+            backend.ready()
+        except KeychainUnavailableError as exc:
+            say = check.fail if remote or mode else check.warn
+            say(f"secrets: {exc}")
+            if not remote:
+                check.note("        connector keys must come from environment variables")
+            return False
+        if mode is not None and mode != "0600":
+            check.fail(f"secrets file {backend.path} is {mode}; run `chmod 600 {backend.path}`")
+            return False
+        held = f", {_plural(backend.count(), 'entry', 'entries')}" if mode else ", empty so far"
+        check.ok(f"secrets in {backend.describe()}{held}")
+        return True
+    try:
+        require_keychain()
+        check.ok("OS keychain available for saved keys")
+        return True
+    except KeychainUnavailableError as exc:
+        (check.fail if remote else check.warn)(
+            f"{exc}; connector keys must come from environment variables"
+        )
+        return False
+
+
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def _doctor_remote(server: UiServer, check: Checkup, store_ok: bool) -> None:
+    """The UI on your own server: the login and its two-factor secret, the files'
+    permissions, the TLS certificate and the public URL, and whether `opentrader ui` would
+    start with these settings."""
+    from .surfaces.remote import LOGIN_FILE, SESSIONS_FILE, file_mode, login_status
+
+    check.note(f"ui on your own server ({server.host})")
+    status = login_status(home(), require_keychain if store_ok else None)
+    if status.login is None:
+        check.fail(f"ui login: {status.problem}; run `opentrader ui login setup`")
+    else:
+        check.ok(f"ui login for {status.login.username}, set up {status.login.created[:10]}")
+        if status.secret_found is False or not store_ok:
+            more = f" ({status.extra[0]})" if status.extra else ""
+            check.fail(f"ui two-factor secret not found in {status.login.kept_in}{more}")
+    for name in (LOGIN_FILE, SESSIONS_FILE):
+        mode = file_mode(home() / name)
+        if mode is None:
+            continue
+        if mode == "0600":
+            check.ok(f"{name} is 0600")
+        else:
+            check.fail(f"{home() / name} is {mode}; run `chmod 600 {home() / name}`")
+    if server.public_url:
+        if server.public_url.startswith("https://"):
+            check.ok(f"public URL {server.public_url}")
+        else:
+            check.fail(f"public URL {server.public_url} isn't https://")
+    if server.tls_cert:
+        _doctor_cert(server.tls_cert, server.tls_key, check)
+    _, problems = server.plan()
+    for text in problems:
+        if "login" not in text:  # said above
+            check.fail(f"ui wouldn't start: {text}")
+
+
+CERT_WARN_DAYS = 14
+
+
+def _doctor_cert(cert: str, key: str | None, check: Checkup) -> None:
+    """The TLS certificate: readable, and not expired or expiring within 14 days."""
+    import ssl
+
+    from cryptography import x509
+
+    try:
+        data = Path(cert).read_bytes()
+        parsed = x509.load_pem_x509_certificate(data)
+    except (OSError, ValueError) as exc:
+        check.fail(f"tls certificate {cert} can't be read: {exc}")
+        return
+    ends = parsed.not_valid_after_utc
+    days = (ends - datetime.now(UTC)).total_seconds() / 86400
+    if days < 0:
+        check.fail(f"tls certificate {cert} expired on {ends:%Y-%m-%d}")
+    elif days < CERT_WARN_DAYS:
+        check.fail(f"tls certificate {cert} expires in {days:.0f} days ({ends:%Y-%m-%d}); renew it")
+    else:
+        check.ok(f"tls certificate {cert}, good until {ends:%Y-%m-%d}")
+    if key:
+        from .surfaces.web import tls_context
+
+        try:
+            tls_context(cert, key)
+        except (OSError, ssl.SSLError) as exc:
+            check.fail(f"tls key {key} doesn't go with the certificate, or can't be read: {exc}")
+
+
 def doctor(
     model: str | None,
     data_ref: str | None,
@@ -1277,12 +1456,15 @@ def doctor(
     reviewer_model: str | None = None,
     desk_name: str | None = None,
     automation: str | None = None,
+    server: UiServer | None = None,
 ) -> int:
     """Check every piece a chat needs, with real calls, before money depends on it. The
     web UI passes a quiet `check` and reads its lines. `reviewer_model` is `--reviewer`'s
     model, in place of risk.toml's [reviewer] one. `desk_name` (`--desk`) also checks the
     desk's file and each of its roles' models. `automation` (`--config`) is the file whose
-    [[notify]] destinations are checked, without sending them anything."""
+    [[notify]] destinations are checked, without sending them anything. `server` is how
+    `opentrader ui` is run; on your own server (remote mode, or once a login is set up) the
+    login, TLS certificate, public URL and file permissions are checked too."""
     check = check or Checkup()
     check.note("opentrader doctor")
     limits = RiskLimits()
@@ -1294,11 +1476,10 @@ def doctor(
         check.fail(f"risk settings in {risk_config}: {exc}")
     if halt_path().exists():
         check.warn("trading is halted; run `opentrader resume` to allow orders")
-    try:
-        require_keychain()
-        check.ok("OS keychain available for saved keys")
-    except KeychainUnavailableError as exc:
-        check.warn(f"{exc}; connector keys must come from environment variables")
+    server = server or UiServer.from_env()
+    store_ok = _doctor_secrets(check, server.remote())
+    if server.remote():
+        _doctor_remote(server, check, store_ok)
     try:
         if journal_path:
             Journal(journal_path)
@@ -1692,6 +1873,15 @@ def summarize(event: JournalEvent) -> str:
         return f"declined by {p['by']}" + (f" ({p['reason']})" if p.get("reason") else "")
     if event.kind == "ticket_reviewed":
         return review_words(p)
+    if event.kind == "ui_login":
+        return f"ui sign-in by {p.get('user')} from {p.get('ip')}"
+    if event.kind == "ui_login_failed":
+        what = {"sign_in": "sign-in"}.get(p.get("at", ""), f"code at a {p.get('at')}")
+        locked = "; that address is locked out for 15 minutes" if p.get("locked") else ""
+        return f"ui {what} failed from {p.get('ip')}{locked}"
+    if event.kind == "ui_logout":
+        n = p.get("sessions", 0)
+        return f"ui signed out everywhere from {p.get('ip')} ({n} session{'s' * (n != 1)})"
     if event.kind == "desk_consult":
         return consult_words(p)
     if event.kind == "fill":
@@ -2664,12 +2854,16 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
 
 
 UI_PORT_ENV = "OPENTRADER_UI_PORT"  # set by `opentrader ui` for the loop it starts
+UI_URL_ENV = "OPENTRADER_UI_URL"  # and, on your own server, its public address
 SYNC_EVERY = 60.0  # seconds between order syncs, for fill alerts
 
 
 def ui_inbox_url() -> str | None:
     """The web UI's inbox, when the UI started this loop and so its port is known. Never
     the login key: the link opens the inbox in a browser that is already signed in."""
+    url = os.environ.get(UI_URL_ENV, "")
+    if url.startswith("https://"):
+        return url.rstrip("/") + "/inbox"
     port = os.environ.get(UI_PORT_ENV, "")
     return f"http://127.0.0.1:{port}/inbox" if port.isdigit() and port != "0" else None
 
@@ -3183,8 +3377,9 @@ def _read_snapshot(data: MarketDataPort | None, broker: BrokerPort) -> Any:
     return Snapshot(account, positions, quotes, orders)
 
 
-def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
-    """The web UI's pages and chat, without the server."""
+def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) -> Any:
+    """The web UI's pages and chat, without the server. `remote`: remote mode's sign-in
+    (a RemoteAuth), or None for the loopback key link."""
     from .surfaces.chat import ChatStore, WebChat
     from .surfaces.runner import SignalRunner
     from .surfaces.trading import UiTrader
@@ -3420,6 +3615,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             check=check,
             reviewer_model=args.reviewer,
             automation=str(automation_file),
+            server=UiServer.from_args(args),
         )
         return check.lines
 
@@ -3500,7 +3696,169 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         keys=keys,
         trading=trader,
         mcp=mcp_panel,
+        remote=remote,
     )
+
+
+def ui_remote(args: argparse.Namespace) -> tuple[Any, Any, list[str]]:
+    """Remote mode's sign-in and TLS for `opentrader ui`, from its flags: (RemoteAuth or
+    None on 127.0.0.1, an SSLContext or None, and every reason it may not start)."""
+    import ssl
+
+    from .surfaces.remote import RemoteAuth, login_status
+    from .surfaces.web import tls_context
+
+    plan, problems = UiServer.from_args(args).plan()
+    if plan is None or not plan.remote:
+        return None, None, problems
+    try:
+        require_keychain()
+    except KeychainUnavailableError as exc:
+        return None, None, [f"{exc}; the UI's two-factor secret is kept there"]
+    status = login_status(home(), require_keychain)
+    if not status.secret_found:
+        why = status.extra[0] if status.extra else "it isn't there"
+        kept = status.login.kept_in if status.login else "the secret store"
+        return None, None, [f"the UI's two-factor secret can't be read from {kept}: {why}"]
+    tls = None
+    if plan.tls_cert:
+        try:
+            tls = tls_context(plan.tls_cert, plan.tls_key)
+        except (OSError, ssl.SSLError) as exc:
+            return None, None, [f"--tls-cert/--tls-key can't be used: {exc}"]
+    return RemoteAuth(plan, home(), store=require_keychain), tls, []
+
+
+def ui_login(action: str) -> int:
+    """`opentrader ui login setup|reset|show`: the one user who signs in to the UI on your
+    own server. Nothing here prints a password, a hash or the two-factor secret, except
+    the secret once, at setup, for the authenticator app."""
+    from .surfaces import remote as r
+
+    folder = home()
+    path = folder / r.LOGIN_FILE
+    if action == "show":
+        status = r.login_status(folder, _store_or_none)
+        if status.login is None:
+            print(f"No UI login: {status.problem}.")
+            print("Set one up with `opentrader ui login setup`.")
+            return 1 if status.problem and "doesn't exist" not in status.problem else 0
+        login = status.login
+        found = {True: "found", False: "NOT found", None: "not checked"}[status.secret_found]
+        print(f"UI login: {login.username}, set up {login.created}")
+        print(f"  {path} ({status.mode})")
+        print(f"  password: scrypt (n={login.password.get('n')}), never stored in the clear")
+        every = f"TOTP, {r.DIGITS} digits every {r.STEP}s"
+        print(f"  two-factor: {every}; secret in {login.kept_in} ({found})")
+        for line in status.extra:
+            print(f"  {line}")
+        print(f"  signed in now: {_plural(status.sessions, 'session', 'sessions')}")
+        return 0
+    if action == "reset":
+        try:
+            login = r.load_login(path)
+        except r.LoginError:
+            login = None  # a broken file is removed as well
+        if login is None and not path.exists():
+            print("No UI login to reset.")
+            return 0
+        who = login.username if login is not None else "an unreadable login"
+        if not _confirm(f"Delete the UI login ({who}) and sign out every session? [y/N] "):
+            print("Nothing changed.")
+            return 1
+        path.unlink(missing_ok=True)
+        (folder / r.SESSIONS_FILE).unlink(missing_ok=True)
+        try:
+            require_keychain().delete_password(KEYRING_SERVICE, r.TOTP_KEY)
+        except Exception:
+            pass  # nothing saved there, or no store: the login file is what counts
+        print("Deleted. Every session is signed out; the UI on your server takes no sign-in")
+        print("until you run `opentrader ui login setup` again (and add the new code to your")
+        print("authenticator app: the old one stops working).")
+        return 0
+    return _ui_login_setup(folder)
+
+
+def _store_or_none() -> Any:
+    return require_keychain()
+
+
+def _ui_login_setup(folder: Path) -> int:
+    import shutil
+    import subprocess
+
+    from .surfaces import remote as r
+
+    path = folder / r.LOGIN_FILE
+    try:
+        existing = r.load_login(path)
+    except r.LoginError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if existing is not None:
+        print(
+            f"error: a UI login is set up already ({existing.username}); run `opentrader ui "
+            "login reset` first to replace it",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        store = require_keychain()
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}; the two-factor secret is kept there", file=sys.stderr)
+        return 1
+    print("One user signs in to the UI on your own server: a username, a password and a")
+    print("code from an authenticator app. The password is stored only as a scrypt hash.")
+    try:
+        username = input("Username: ").strip()
+        if not r.USERNAME.match(username):
+            print("error: a username is letters, digits and . _ @ -", file=sys.stderr)
+            return 2
+        password = getpass.getpass(f"Password (hidden, at least {r.MIN_PASSWORD} characters): ")
+        if len(password) < r.MIN_PASSWORD:
+            print(f"error: the password needs {r.MIN_PASSWORD} characters or more", file=sys.stderr)
+            return 2
+        if password.strip().lower() == username.lower():
+            print("error: the password can't be the username", file=sys.stderr)
+            return 2
+        if getpass.getpass("Password again: ") != password:
+            print("error: the two passwords differ; nothing was saved", file=sys.stderr)
+            return 2
+        secret = r.new_totp_secret()
+        uri = r.otpauth_uri(secret, username)
+        print("\nAdd this account to your authenticator app (1Password, Aegis, Google")
+        print("Authenticator...): scan the code, or open the link, or type the key.")
+        if shutil.which("qrencode"):  # a QR code in the terminal, when qrencode is there
+            subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=uri.encode(), check=False)
+        print(f"  {uri}")
+        print("  key: " + " ".join(secret[i : i + 4] for i in range(0, len(secret), 4)))
+        print("Keep this terminal's scrollback private: anyone with the key can make codes.")
+        step = None
+        for _ in range(3):
+            code = input("Code from the app, to check it: ").strip().replace(" ", "")
+            step, _reused = r.match_step(r.secret_bytes(secret), code, clock.time(), 0)
+            if step is not None:
+                break
+            print("That code doesn't match. Is the phone's clock right? Try the next one.")
+        if step is None:
+            print("error: no code matched; nothing was saved", file=sys.stderr)
+            return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\ncancelled; nothing was saved")
+        return 1
+    try:
+        store.set_password(KEYRING_SERVICE, r.TOTP_KEY, secret)
+    except Exception as exc:
+        print(f"error: the two-factor secret couldn't be saved: {exc}", file=sys.stderr)
+        return 1
+    login = r.new_login(username, password, step, store_name(store))
+    r.save_login(path, login)
+    (folder / r.SESSIONS_FILE).unlink(missing_ok=True)  # no session outlives a new login
+    print(f"Saved: {path} (0600) holds the password's hash; the two-factor secret is in")
+    print(f"{login.kept_in}. That code is used up: sign in with the next one.")
+    print("Start it with `opentrader ui --host 0.0.0.0 --tls-cert ... --tls-key ...`, or")
+    print("`--behind-proxy --public-url https://...` behind Caddy (see the README).")
+    return 0
 
 
 def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
@@ -3511,28 +3869,50 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
             "error: the UI reads the journal; set --journal or OPENTRADER_JOURNAL", file=sys.stderr
         )
         return 2
-    app = build_ui(args, journal_path)
-    # the same key every run, so the link and open tabs survive a restart
-    app.key, note = login_key(home() / "ui.key", new=args.new_key)
-    if note:
-        print(note)
+    remote, tls, problems = ui_remote(args)
+    if problems:
+        for text in problems:
+            print(f"error: {text}", file=sys.stderr)
+        print("the UI did not start; nothing listens", file=sys.stderr)
+        return 2
+    app = build_ui(args, journal_path, remote)
+    if remote is None:
+        # the same key every run, so the link and open tabs survive a restart
+        app.key, note = login_key(home() / "ui.key", new=args.new_key)
+        if note:
+            print(note)
+    host = remote.plan.host if remote is not None else "127.0.0.1"
     try:
-        server = WebServer(app, args.port)
+        if remote is None:
+            server = WebServer(app, args.port)  # 127.0.0.1, as ever
+        else:
+            server = WebServer(app, args.port, host=host, tls=tls)
     except OSError as exc:
-        print(f"error: can't listen on 127.0.0.1:{args.port}: {exc}", file=sys.stderr)
+        print(f"error: can't listen on {host}:{args.port}: {exc}", file=sys.stderr)
         return 2
     server.start()
     if app.runner is not None:
         # so the loop's ticket alerts can link to this UI's inbox (never with the key)
-        app.runner.env = {**(app.runner.env or {}), UI_PORT_ENV: str(server.port)}
+        env = {UI_PORT_ENV: str(server.port)}
+        if remote is not None:
+            env[UI_URL_ENV] = remote.plan.url(server.port)
+        app.runner.env = {**(app.runner.env or {}), **env}
         app.runner.start()
         print("signal loop started: signals become inbox tickets (see Activity in the UI)")
     print(f"opentrader UI at {server.login_url}")
-    print(
-        "the link carries the UI's key (the same each run; `opentrader ui --new-key` makes a "
-        "new one and locks open tabs); only this machine can open it · Ctrl-C stops"
-    )
-    if not args.no_browser:
+    if remote is not None:
+        how = "TLS here" if tls is not None else f"TLS at the proxy, from {remote.plan.public_url}"
+        print(
+            f"on your own server: listening on {host}:{server.port} ({how}); sign in with "
+            "your username, password and a code. Live approvals want a fresh code · Ctrl-C "
+            "stops"
+        )
+    else:
+        print(
+            "the link carries the UI's key (the same each run; `opentrader ui --new-key` makes "
+            "a new one and locks open tabs); only this machine can open it · Ctrl-C stops"
+        )
+    if not args.no_browser and remote is None:
         import webbrowser
 
         webbrowser.open(server.login_url)
@@ -3714,6 +4094,19 @@ def main(argv: list[str] | None = None) -> int:
     doctor_cmd.add_argument(
         "--config", default=str(automation_path()), help="automation TOML, for [[notify]]"
     )
+    doctor_cmd.add_argument(
+        "--host",
+        default=os.environ.get("OPENTRADER_UI_HOST") or "127.0.0.1",
+        help="the UI's --host, to check it as on your own server (env OPENTRADER_UI_HOST)",
+    )
+    doctor_cmd.add_argument("--tls-cert", default=os.environ.get("OPENTRADER_TLS_CERT") or None)
+    doctor_cmd.add_argument("--tls-key", default=os.environ.get("OPENTRADER_TLS_KEY") or None)
+    doctor_cmd.add_argument(
+        "--behind-proxy",
+        action="store_true",
+        default=os.environ.get("OPENTRADER_BEHIND_PROXY", "").lower() in ("1", "true", "yes"),
+    )
+    doctor_cmd.add_argument("--public-url", default=os.environ.get("OPENTRADER_PUBLIC_URL") or None)
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
@@ -3790,7 +4183,9 @@ def main(argv: list[str] | None = None) -> int:
     chats_cmd.add_argument("ref", help="such as telegram-user:me or discord:main")
     parse_cmd = sub.add_parser("parse", help="show how a chat message would be read as a call")
     parse_cmd.add_argument("text", help="the message, in quotes")
-    ui_cmd = sub.add_parser("ui", help="open the desk in your browser (this machine only)")
+    ui_cmd = sub.add_parser(
+        "ui", help="open the desk in your browser (this machine, or your own server)"
+    )
     desk_flags(ui_cmd)
     ui_cmd.add_argument(
         "--model", help="model for the chat pane (default: as for `opentrader chat`)"
@@ -3823,6 +4218,54 @@ def main(argv: list[str] | None = None) -> int:
         default=30,
         help="seconds between the signal loop's passes, up to 1800 (default 30)",
     )
+    remote_flags = ui_cmd.add_argument_group(
+        "your own server", "any address but 127.0.0.1 needs a login (`ui login setup`) and TLS"
+    )
+    remote_flags.add_argument(
+        "--host",
+        default=os.environ.get("OPENTRADER_UI_HOST") or "127.0.0.1",
+        help="address to listen on (env OPENTRADER_UI_HOST; default 127.0.0.1, this machine)",
+    )
+    remote_flags.add_argument(
+        "--tls-cert",
+        default=os.environ.get("OPENTRADER_TLS_CERT") or None,
+        help="serve https with this PEM certificate (env OPENTRADER_TLS_CERT)",
+    )
+    remote_flags.add_argument(
+        "--tls-key",
+        default=os.environ.get("OPENTRADER_TLS_KEY") or None,
+        help="and this PEM private key (env OPENTRADER_TLS_KEY)",
+    )
+    remote_flags.add_argument(
+        "--behind-proxy",
+        action="store_true",
+        default=os.environ.get("OPENTRADER_BEHIND_PROXY", "").lower() in ("1", "true", "yes"),
+        help="a TLS proxy (such as Caddy) is in front; needs --public-url",
+    )
+    remote_flags.add_argument(
+        "--public-url",
+        default=os.environ.get("OPENTRADER_PUBLIC_URL") or None,
+        help="the https:// address browsers open (env OPENTRADER_PUBLIC_URL)",
+    )
+    remote_flags.add_argument(
+        "--trusted-proxy",
+        action="append",
+        metavar="ADDRESS",
+        help="the proxy's address or network, whose X-Forwarded-For is read; can repeat "
+        "(env OPENTRADER_TRUSTED_PROXY, comma-separated; default 127.0.0.1)",
+    )
+    remote_flags.add_argument(
+        "--allowed-host",
+        action="append",
+        metavar="NAME[:PORT]",
+        help="another name the UI answers to; can repeat (env OPENTRADER_ALLOWED_HOSTS)",
+    )
+    ui_sub = ui_cmd.add_subparsers(dest="ui_command")
+    ui_login_cmd = ui_sub.add_parser("login", help="the sign-in for the UI on your own server")
+    ui_login_sub = ui_login_cmd.add_subparsers(dest="login_command", required=True)
+    ui_login_sub.add_parser("setup", help="make the one user: password and two-factor codes")
+    ui_login_sub.add_parser("reset", help="delete the login and sign out every session")
+    ui_login_sub.add_parser("show", help="who it is and where it's kept (never a secret)")
     bt_cmd = sub.add_parser(
         "backtest", help="test a strategy or past signals on price history, with your limits"
     )
@@ -3964,6 +4407,7 @@ def main(argv: list[str] | None = None) -> int:
             reviewer_model=args.reviewer,
             desk_name=args.desk,
             automation=args.config,
+            server=UiServer.from_args(args),
         )
     if args.command == "halt":
         return halt()
@@ -3995,6 +4439,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "notify":
             return notify_command(args, path)
         if args.command == "ui":
+            if getattr(args, "ui_command", None) == "login":
+                return ui_login(args.login_command)
             return serve_ui(args, path)
         if args.command == "brief":
             return show_brief(args, path)

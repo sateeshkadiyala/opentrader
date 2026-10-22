@@ -5,8 +5,11 @@ Each auth field is looked up in this order:
 1. The environment: `OPENTRADER_<CONNECTOR>_<ACCOUNT>_<FIELD>`, then
    `OPENTRADER_<CONNECTOR>_<FIELD>`, then any vendor names the field lists in `env`
    (Alpaca's own `APCA_API_KEY_ID`, for example).
-2. The OS keychain, through the optional `keyring` package, under the service `opentrader`
-   and the user name `<connector>:<account>:<field>`.
+2. The OS keychain, through the `keyring` package, under the service `opentrader` and the
+   user name `<connector>:<account>:<field>`. On a machine with no usable keychain (a server),
+   or with `OPENTRADER_SECRETS=file`, the same entries live in an encrypted file instead (see
+   `secretfile`): `_keyring()` is the one place either is picked, and every read and write
+   goes through it.
 
 Values passed explicitly (such as a CLI flag) win over both. `opentrader connect` writes to the
 keychain with `store_credentials`; `opentrader connectors --check` reports where each value was
@@ -59,11 +62,33 @@ def keyring_user(connector: str, account: str | None, field: AuthField) -> str:
 
 
 def _keyring() -> Any | None:
+    """Where saved keys live: the keyring module, the encrypted secrets file, or None (no
+    keyring package, and `OPENTRADER_SECRETS=keyring`). Auto picks the file when keyring
+    has no usable backend, as on a headless server."""
+    from .secretfile import FileSecrets, choice
+
+    picked = choice()
+    if picked == "file":
+        return FileSecrets.from_env()
     try:
         import keyring
     except ImportError:
-        return None
+        keyring = None
+    if picked == "keyring":
+        return keyring
+    if keyring is None or _has_no_backend(keyring):
+        return FileSecrets.from_env()
     return keyring
+
+
+def store_name(backend: Any | None = None) -> str:
+    """The store keys are saved to, in words: "the OS keychain" or the encrypted file."""
+    from .secretfile import FileSecrets
+
+    keychain = backend if backend is not None else _keyring()
+    if isinstance(keychain, FileSecrets):
+        return "the encrypted secrets file"
+    return "the OS keychain"
 
 
 def _keyring_get() -> Callable[[str, str], str | None] | None:
@@ -136,9 +161,14 @@ def credential_sources(
 
 def require_keychain(backend: Any | None = None) -> Any:
     """The keyring module (or the given backend), or an error saying why there is none."""
+    from .secretfile import FileSecrets
+
     keychain = backend if backend is not None else _keyring()
     if keychain is None:
         raise KeychainUnavailableError("the OS keychain needs the keyring package")
+    if isinstance(keychain, FileSecrets):
+        keychain.ready()  # a key, and a file that opens with it
+        return keychain
     if backend is None and _has_no_backend(keychain):
         raise KeychainUnavailableError("no OS keychain was found on this machine")
     return keychain
@@ -161,7 +191,7 @@ def store_credentials(
     *,
     backend: Any | None = None,
 ) -> list[str]:
-    """Save values to the OS keychain. Returns the keychain user names written."""
+    """Save values to the OS keychain (or the secrets file). Returns the user names written."""
     keychain = require_keychain(backend)
     known = {f.key: f for f in descriptor.auth_fields}
     written = []
@@ -173,6 +203,8 @@ def store_credentials(
         user = keyring_user(descriptor.id, account, known[key])
         try:
             keychain.set_password(KEYRING_SERVICE, user, value)
+        except KeychainUnavailableError:
+            raise
         except Exception as exc:
             raise KeychainUnavailableError(f"could not write to the OS keychain: {exc}") from exc
         written.append(user)

@@ -1,0 +1,88 @@
+# opentrader behind Caddy on your own server. Read "Run it on your own server" in the README
+# first: this puts a trading desk on the internet. Start with a paper account.
+#
+#   cd deploy
+#   echo "OPENTRADER_DOMAIN=trade.example.com" > .env    # its DNS points at this server
+#   mkdir -p secrets && openssl rand -base64 32 > secrets/opentrader_secrets_key
+#   sudo chown 10001:10001 secrets/opentrader_secrets_key && sudo chmod 400 secrets/opentrader_secrets_key
+#   docker compose build
+#   docker compose run --rm opentrader ui login setup        # username, password, 2FA
+#   docker compose run --rm opentrader connect alpaca:paper  # keys go to the encrypted file
+#   docker compose run --rm opentrader doctor --skip-model
+#   docker compose up -d                                     # https://trade.example.com
+#
+# Only Caddy publishes ports (80 for the certificate, 443). The UI's port is reachable only on
+# the internal network, and the UI answers only Caddy's address there.
+
+services:
+  opentrader:
+    build: ..
+    image: opentrader:local
+    restart: unless-stopped
+    environment:
+      OPENTRADER_PUBLIC_URL: https://${OPENTRADER_DOMAIN:?set OPENTRADER_DOMAIN in deploy/.env}
+      OPENTRADER_TRUSTED_PROXY: 172.28.0.2 # Caddy's fixed address below
+      OPENTRADER_SECRETS_KEY_FILE: /run/secrets/opentrader_secrets_key
+      OPENTRADER_BROKER: ${OPENTRADER_BROKER:-alpaca:paper}
+      OPENTRADER_MODEL: ${OPENTRADER_MODEL:-ollama:qwen3.5}
+      # Ollama on the Docker host (set OLLAMA_HOST=0.0.0.0 for it there, and firewall 11434),
+      # or http://ollama:11434 for the service below. A hosted model needs only its key.
+      OLLAMA_API_URL: ${OLLAMA_API_URL:-http://host.docker.internal:11434}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    secrets:
+      - opentrader_secrets_key
+    volumes:
+      - opentrader-data:/data
+    networks:
+      - web
+    # no ports: only Caddy reaches the UI
+
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      OPENTRADER_DOMAIN: ${OPENTRADER_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      web:
+        ipv4_address: 172.28.0.2
+    depends_on:
+      - opentrader
+
+  # A local model in a container instead (set OLLAMA_API_URL=http://ollama:11434 in .env):
+  # ollama:
+  #   image: ollama/ollama
+  #   restart: unless-stopped
+  #   environment:
+  #     OLLAMA_CONTEXT_LENGTH: "32768"
+  #   volumes:
+  #     - ollama:/root/.ollama
+  #   networks:
+  #     - web
+
+networks:
+  web:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          ip_range: 172.28.0.128/25 # others get addresses from here, never Caddy's
+
+secrets:
+  opentrader_secrets_key:
+    file: ./secrets/opentrader_secrets_key
+
+volumes:
+  opentrader-data:
+  caddy-data:
+  caddy-config:
+  # ollama:

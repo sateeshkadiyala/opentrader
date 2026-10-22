@@ -1,0 +1,56 @@
+# opentrader's web UI as a systemd service, behind Caddy on the same machine (see Caddyfile:
+# `reverse_proxy 127.0.0.1:8700`). It listens on 127.0.0.1 only; Caddy serves TLS.
+#
+#   sudo useradd --system --home-dir /var/lib/opentrader --shell /usr/sbin/nologin opentrader
+#   sudo git clone https://github.com/sateeshkadiyala/opentrader /opt/opentrader
+#   cd /opt/opentrader && sudo uv sync --frozen --no-dev        # makes /opt/opentrader/.venv
+#   sudo install -d -m 750 -g opentrader /etc/opentrader
+#   openssl rand -base64 32 | sudo tee /etc/opentrader/secrets.key >/dev/null
+#   sudo chown root:opentrader /etc/opentrader/secrets.key && sudo chmod 440 /etc/opentrader/secrets.key
+#   sudoedit /etc/opentrader/env      # OPENTRADER_PUBLIC_URL=https://trade.example.com, keys
+#   sudo cp deploy/opentrader.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo install -d -m 700 -o opentrader -g opentrader /var/lib/opentrader
+#   sudo -u opentrader env OPENTRADER_HOME=/var/lib/opentrader OPENTRADER_SECRETS=file \
+#       OPENTRADER_SECRETS_KEY_FILE=/etc/opentrader/secrets.key \
+#       /opt/opentrader/.venv/bin/opentrader ui login setup
+#   sudo systemctl enable --now opentrader
+#
+# `opentrader connect ...` and `opentrader doctor` are run the same way, as the opentrader user
+# with these three variables. Keep the key out of /var/lib/opentrader (and out of backups of
+# it): with both, the saved keys can be read.
+
+[Unit]
+Description=opentrader web UI (your own server)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=opentrader
+Group=opentrader
+Environment=OPENTRADER_HOME=/var/lib/opentrader
+Environment=OPENTRADER_SECRETS=file
+Environment=OPENTRADER_SECRETS_KEY_FILE=/etc/opentrader/secrets.key
+# OPENTRADER_PUBLIC_URL, OPENTRADER_BROKER, OPENTRADER_MODEL, OLLAMA_API_URL, ANTHROPIC_API_KEY
+EnvironmentFile=/etc/opentrader/env
+ExecStart=/opt/opentrader/.venv/bin/opentrader ui --host 127.0.0.1 --port 8700 --behind-proxy --no-browser
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=opentrader
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
