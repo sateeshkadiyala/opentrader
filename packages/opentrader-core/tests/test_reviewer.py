@@ -788,7 +788,7 @@ def test_settings_turning_the_reviewer_off_needs_the_box_and_is_journaled(tmp_pa
 
 def test_the_inbox_card_shows_the_verdict(tmp_path):
     web, journal = web_app(tmp_path)
-    data = Prices()
+    data = Prices(clock=lambda: datetime.now(UTC))  # the gate runs on the real clock
     fake = FakeReviewer(verdict("reject", "<b>wrong</b> side"))
     gate = OrderGate(
         PaperBroker(data),

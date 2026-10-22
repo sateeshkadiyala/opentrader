@@ -865,6 +865,20 @@ requests for any other host name and form posts from other sites, and pages load
 its own small one, which keeps the chat live.
 Use `--port` to change the port and `--no-browser` to just print the link.
 
+
+### Get started
+
+The first time you open the UI, the Desk shows a **Get started** card that links to a
+checklist at `/start`. Each step is ticked off from what has really happened:
+1. A paper account is connected. On the built-in simulator, it says how to get real prices
+   from Alpaca paper.
+2. The chat's model has its key, or is local. For Ollama it gives the context-window tip.
+3. Settings → Doctor ran with no problems.
+4. Your risk limits are saved in risk.toml, not left on the defaults.
+5. The agent proposed a first trade. An Ask the agent button sends it a plan request for AAPL.
+6. You approved or declined a ticket.
+
+Hide puts the card away for good. The checklist stays under Settings.
 ## Run it on your own server
 
 > **This puts your trading desk on the internet.** Anyone who gets your password and your
