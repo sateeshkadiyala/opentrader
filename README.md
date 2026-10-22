@@ -640,6 +640,90 @@ results. It comes from the broker and the journal, not the model. `uv run opentr
 shows it now, and `--send` sends it. Set `approvals = false` under `[notify]` to get tickets
 without buttons.
 
+## Notifications
+
+Besides Telegram, `opentrader run` can send alerts and the morning brief to Discord, Slack and
+email. List each destination as a `[[notify]]` entry in automation.toml (a single `[notify]`
+table, as above, still works). Each one picks its own alerts and its own brief time:
+
+| Alert | Sent when |
+| --- | --- |
+| `tickets` | a ticket is waiting in the inbox |
+| `fills` | an order filled (off by default: you placed it) |
+| `exits` | a stop-loss or take-profit filled, a bracket's or one you set in the web UI |
+| `failures` | a signal failed for good, a job failed, a chat source can't be read, or the loop stopped |
+| `halts` | trading was halted or resumed (`opentrader halt`, or Halt in the web UI) |
+| `loss_limit` | the daily loss limit blocked a buy; new buys stop for the day |
+
+With no `alerts`, a `[[notify]]` entry gets all of them but `fills`; `alerts = "all"` adds
+fills, and `alerts = []` sends only the brief. An old single `[notify]` with no `alerts` gets
+the tickets only, as it always did.
+
+```toml
+# Telegram: tickets with Approve and Decline buttons, and everything else
+[[notify]]
+ref = "telegram:main"
+chat = "123456789"          # your private chat with the bot (`opentrader chats telegram:main`)
+brief = "09:00"
+
+# Discord: the Discord bot, posting to one channel (or dm = "<your user id>")
+[[notify]]
+ref = "discord:main"
+channel = "112233445566778899"
+alerts = ["tickets", "exits", "halts", "loss_limit"]
+
+# Slack: an incoming webhook, with fills too
+[[notify]]
+ref = "slack:desk"
+alerts = "all"
+
+# Email: the brief before the open, and failures only
+[[notify]]
+ref = "email:me"
+to = "you@example.com"      # or a list of addresses
+alerts = ["failures"]
+brief = "08:30"
+brief_days = "weekdays"
+```
+
+Set each one up once:
+
+- **Discord** uses the same bot as Discord groups (`opentrader connect discord:main`). To post
+  in a channel it needs the Send Messages permission there; for `dm`, turn on Developer Mode
+  in Discord, copy your user id, and share a server with the bot.
+- **Slack** posts through an [incoming webhook](https://api.slack.com/messaging/webhooks):
+  make one in a Slack app for the channel you want, then `opentrader connect slack:desk`
+  asks for its URL without showing it and keeps it in the OS keychain. Only
+  `https://hooks.slack.com/` URLs are taken.
+- **Email** goes over SMTP: `opentrader connect email:me` asks for the server, the port, your
+  user name and the from address, then the password without showing it (an app password, if
+  your provider has them), and logs in once to check. Only port 587 (STARTTLS) or 465 (TLS)
+  is taken, and the connection is encrypted before the password is sent: nothing ever goes
+  in plain text.
+
+`opentrader notify list` shows each destination and what it gets, and
+`opentrader notify test [REF]` sends each one (or one) a test message. `opentrader doctor`
+checks every destination's keys and login without sending anything (a Slack webhook's form
+only, since posting is the one way to test it). `opentrader brief --send` sends the brief to
+every destination that has a brief time.
+
+Only Telegram has buttons. Discord, Slack and email tickets say where to approve them: the
+web UI's inbox (with a link to `http://127.0.0.1:<port>/inbox` when the loop runs inside
+`opentrader ui`; the link never carries the login key) or `opentrader inbox`. A live
+(real-money) ticket says plainly that it needs approving in the terminal, or in the web UI
+with the Real money box ticked.
+
+What comes from a signal or a model, a trade call's text or a rationale, is escaped for each
+app so it can't ping `@everyone` or `<!channel>`, add a link or change the markup; links in
+it are shown defanged (`https[:]//...`). Messages never hold keys, account numbers or the
+web UI's login key. Each destination gets at most six messages a minute; past that, what's
+waiting goes out as one message listing it all, so a burst of fills is one ping. A send that
+fails is tried again up to three times, journaled as `notify_failed`, and never holds up the
+run or an order; each one sent is journaled as `notify_sent`, with its kind and title only.
+
+To see fills and exits while nobody is at the terminal, `opentrader run` asks the broker for
+order updates about once a minute when a destination wants them.
+
 ## Web UI
 
 `opentrader ui` opens the desk in your browser, laid out like a chat app: pages on the left,
@@ -712,7 +796,7 @@ again on fresh prices, and refuses when the price moved more than 2% from the ti
 ticket can't be placed twice, even if you approve it in the browser, the terminal and
 Telegram at once. The Halt button is the kill switch.
 
-Settings has five pages:
+Settings has six pages:
 
 - **Doctor** runs the checks `opentrader doctor` does (the risk file, the keychain, the
   journal, the broker's keys and account, a quote) when you press Run; the model check, a real
@@ -720,9 +804,12 @@ Settings has five pages:
   model provider's keys are read from (the environment or the OS keychain), never their values.
 - **Standing rules** lists, adds and revokes rules, with the same checks as `opentrader rules`:
   paper accounts only, at most $25,000 an order, never a live, option, crypto or signal order.
-- **Signal sources and jobs** shows the `[signals]`, `[[sources]]`, `[[jobs]]` and `[notify]`
+- **Signal sources and jobs** shows the `[signals]`, `[[sources]]`, `[[jobs]]` and `[[notify]]`
   sections of automation.toml (anything that looks like a token blanked out). It's read-only:
   edit the file, then stop and start the signal loop on Activity.
+- **Notifications** lists each `[[notify]]` destination, where it sends, which alerts it gets
+  and its brief time, with a Send test button for each (and one for all), and the last sends
+  and failures. Like the automation page it's read-only: edit the file to change them.
 - **Risk limits** edits risk.toml, checked exactly as loading it is, hard caps included. Saving
   writes the file in one step and keeps its comments; the next order (the open chat's too) is
   checked against it. A change that loosens any limit shows each change and waits for a ticked
@@ -899,7 +986,8 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | `opentrader chats <ref>` | The chats a Telegram or Discord connector can read, with their ids |
 | `opentrader parse "<message>"` | How a chat message would be read as a trade call |
 | `opentrader ui` | The desk in your browser: account, inbox approvals, signals, journal, report and risk |
-| `opentrader brief` | The morning brief now: market, account, positions, inbox and recent results; `--send` sends it |
+| `opentrader brief` | The morning brief now: market, account, positions, inbox and recent results; `--send` sends it to each destination with a brief |
+| `opentrader notify` | Lists the `[[notify]]` destinations and what each gets; `test [REF]` sends a test message |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader desks` | Lists installed desks with their roles, models and tools |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |

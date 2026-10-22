@@ -16,12 +16,26 @@ ref = "telegram:main"       # a connector added with `opentrader connect`
 chats = ["-1001234567890"]  # only these chats or channels are read
 authors = ["@caller"]       # optional: only these usernames or numeric user ids
 
-[notify]                    # tickets and the morning brief, sent to you on Telegram
+[[notify]]                  # where alerts and the morning brief go; repeat for each
 ref = "telegram:main"       # a Telegram bot connector
 chat = "123456789"          # your private chat with the bot (`opentrader chats telegram:main`)
 approvals = true            # Approve and Decline buttons on every new ticket (default true)
 brief = "09:00"             # a morning brief at this New York time (optional)
 brief_days = "market"       # market, weekdays or daily (default market)
+alerts = ["tickets", "exits", "failures", "halts", "loss_limit"]   # the default
+
+[[notify]]
+ref = "discord:main"        # the Discord bot: channel = "<channel id>" or dm = "<user id>"
+channel = "112233445566778899"
+
+[[notify]]
+ref = "slack:desk"          # an incoming webhook (`opentrader connect slack:desk`)
+alerts = ["tickets", "fills", "exits"]
+
+[[notify]]
+ref = "email:me"            # SMTP over TLS (`opentrader connect email:me`)
+to = "you@example.com"
+brief = "08:30"
 
 [[jobs]]
 name = "morning-review"
@@ -31,6 +45,11 @@ playbook = "swing"
 prompt = "Review my open positions against their plans. Propose exits where a plan broke."
 ```
 
+A single `[notify]` table, as older files have, still works: it is one destination, and with
+no `alerts` it gets the tickets only, as it always did. Each `[[notify]]` entry gets the
+default alerts unless it lists its own. Only Telegram takes Approve and Decline taps, and
+only one Telegram destination may be listed: its chat is the one taps count from.
+
 A job, and the brief, runs once per day at its time. If `opentrader run` was not running
 then, it is skipped for that day rather than run hours late; a missed morning review is stale
 by noon.
@@ -38,9 +57,10 @@ by noon.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -93,12 +113,69 @@ class Source:
         return (author_handle or "").lower().lstrip("@") in self.authors
 
 
+# The kinds of alert a destination can get, in words for `opentrader notify list`.
+ALERT_KINDS = {
+    "tickets": "tickets waiting in the inbox",
+    "fills": "orders that filled",
+    "exits": "stop-losses and take-profits that filled",
+    "failures": "signals, jobs and the signal loop failing",
+    "halts": "trading halted or resumed",
+    "loss_limit": "the daily loss limit blocking buys",
+}
+# Fills are off by default: you placed the order, and a busy day would be a stream of them.
+DEFAULT_ALERTS = frozenset(ALERT_KINDS) - {"fills"}
+# what each connector's destination takes, beyond ref, brief, brief_days and alerts
+_TARGETS = {"telegram": {"chat", "approvals"}, "discord": {"channel", "dm"}, "email": {"to"}}
+_ADDRESS = re.compile(r"[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[A-Za-z]{2,}")
+
+
 @dataclass(frozen=True)
 class Notify:
+    """One destination for alerts and the brief. Which fields it uses depends on the
+    connector: `chat` and `approvals` for Telegram, `channel` or `dm` for Discord, `to` for
+    email; a Slack webhook needs none (it posts where it was made for)."""
+
     ref: str
-    chat: str
-    approvals: bool = True
+    chat: str = ""
+    approvals: bool = True  # Telegram only: Approve and Decline buttons on tickets
     brief: Job | None = None  # the morning brief, scheduled like a job
+    alerts: frozenset[str] = DEFAULT_ALERTS
+    channel: str = ""  # Discord: a channel id
+    dm: str = ""  # Discord: a user id, for a direct message
+    to: tuple[str, ...] = ()  # email: the addresses
+
+    @property
+    def connector(self) -> str:
+        return self.ref.split(":", 1)[0]
+
+    @property
+    def takes_taps(self) -> bool:
+        """Telegram's ticket messages carry the buttons; no other destination's do."""
+        return self.connector == "telegram" and "tickets" in self.alerts
+
+    def where(self) -> str:
+        """Where it sends, in words. Never a key: those are in the keychain."""
+        if self.connector == "telegram":
+            return f"chat {self.chat}"
+        if self.channel:
+            return f"channel {self.channel}"
+        if self.dm:
+            return f"a direct message to user {self.dm}"
+        if self.to:
+            return ", ".join(self.to)
+        if self.connector == "slack":
+            return "the webhook's channel"
+        return self.ref
+
+    def context(self) -> dict[str, Any]:
+        """What the connector is opened with to send here."""
+        if self.connector == "telegram":
+            return {"notify_chat": self.chat}
+        if self.connector == "discord":
+            return {"notify_channel": self.channel or None, "notify_dm": self.dm or None}
+        if self.connector == "email":
+            return {"notify_to": list(self.to)}
+        return {}
 
 
 @dataclass(frozen=True)
@@ -110,7 +187,16 @@ class AutomationConfig:
     token_budget: int = 200_000
     jobs: tuple[Job, ...] = field(default_factory=tuple)
     sources: tuple[Source, ...] = field(default_factory=tuple)
-    notify: Notify | None = None
+    notify: Notify | None = None  # the Telegram destination, whose chat takes the taps
+    notifiers: tuple[Notify, ...] = ()  # every destination, Telegram's too
+
+    def __post_init__(self) -> None:
+        # either may be given: a config built in code with only `notify` sends there
+        if self.notify is not None and not self.notifiers:
+            object.__setattr__(self, "notifiers", (self.notify,))
+        if self.notify is None:
+            telegram = [n for n in self.notifiers if n.connector == "telegram"]
+            object.__setattr__(self, "notify", telegram[0] if telegram else None)
 
     @classmethod
     def load(cls, path: Path | None) -> AutomationConfig:
@@ -145,7 +231,7 @@ class AutomationConfig:
             token_budget=int(budget),
             jobs=jobs,
             sources=sources,
-            notify=_notify(data["notify"]) if "notify" in data else None,
+            notifiers=_notifiers(data.get("notify")),
         )
 
 
@@ -217,22 +303,40 @@ def _names(value: Any, what: str) -> list[str]:
     return [str(v).strip() for v in value if str(v).strip()]
 
 
-def _notify(raw: Any) -> Notify:
-    table = _table({"notify": raw}, "notify", {"ref", "chat", "approvals", "brief", "brief_days"})
-    ref = table.get("ref")
-    if not isinstance(ref, str) or ":" not in ref:
-        raise ValueError("[notify] needs a ref such as telegram:main")
-    chat = str(table.get("chat", "")).strip()
-    # Taps are only taken from this chat's own user, so it must be a private chat: in a group,
-    # anyone could press Approve.
-    if not chat.isdigit():
+def _notifiers(raw: Any) -> tuple[Notify, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, Mapping):  # a single [notify], as files had before [[notify]]
+        found = (_notify(raw, "[notify]", legacy=True),)
+    elif isinstance(raw, list):
+        found = tuple(_notify(n, f"[[notify]] {i + 1}") for i, n in enumerate(raw))
+    else:
+        raise ValueError("[notify] must be a table, or [[notify]] a list of them")
+    telegram = [n for n in found if n.connector == "telegram"]
+    if len(telegram) > 1:
         raise ValueError(
-            "[notify] chat must be the id of your private chat with the bot (a positive number); "
-            "`opentrader chats " + ref + "` lists it after you send the bot a message"
+            "list one Telegram destination: its chat is the one Approve taps count from"
         )
-    approvals = table.get("approvals", True)
-    if not isinstance(approvals, bool):
-        raise ValueError("[notify] approvals must be true or false")
+    seen = [(n.ref, n.where()) for n in found]
+    if len(seen) != len(set(seen)):
+        raise ValueError("each [[notify]] destination must be listed once")
+    return found
+
+
+def _notify(raw: Any, name: str, legacy: bool = False) -> Notify:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"each {name} entry must be a table")
+    ref = raw.get("ref")
+    if not isinstance(ref, str) or ":" not in ref:
+        raise ValueError(f"{name} needs a ref such as telegram:main or slack:desk")
+    connector = ref.split(":", 1)[0]
+    if "approvals" in raw and connector != "telegram":
+        raise ValueError(
+            f"{name}: approvals are Telegram only; {ref} gets tickets to read, and you "
+            "approve them in the web UI or with `opentrader inbox approve`"
+        )
+    keys = {"ref", "brief", "brief_days", "alerts"} | _TARGETS.get(connector, set())
+    table = _table({name: raw}, name, keys)
     brief = None
     if "brief" in table:
         brief = _job(
@@ -244,5 +348,54 @@ def _notify(raw: Any) -> Notify:
             }
         )
     elif "brief_days" in table:
-        raise ValueError("[notify] brief_days needs a brief time")
-    return Notify(ref, chat, approvals, brief)
+        raise ValueError(f"{name} brief_days needs a brief time")
+    # an old [notify] got the tickets only; it still does unless it lists more
+    alerts = _alerts(table.get("alerts"), name, frozenset({"tickets"}) if legacy else None)
+    notify = Notify(ref, brief=brief, alerts=alerts)
+    if connector == "telegram":
+        chat = str(table.get("chat", "")).strip()
+        # Taps are only taken from this chat's own user, so it must be a private chat: in a
+        # group, anyone could press Approve.
+        if not chat.isdigit():
+            raise ValueError(
+                f"{name} chat must be the id of your private chat with the bot (a positive "
+                f"number); `opentrader chats {ref}` lists it after you send the bot a message"
+            )
+        approvals = table.get("approvals", True)
+        if not isinstance(approvals, bool):
+            raise ValueError(f"{name} approvals must be true or false")
+        return replace(notify, chat=chat, approvals=approvals)
+    if connector == "discord":
+        channel, dm = (str(table.get(k, "")).strip() for k in ("channel", "dm"))
+        if bool(channel) == bool(dm) or not (channel or dm).isdigit():
+            raise ValueError(
+                f"{name}: give the Discord bot channel = a channel id or dm = your user id "
+                "(a number; turn on Developer Mode in Discord and copy it)"
+            )
+        return replace(notify, channel=channel, dm=dm)
+    if connector == "email":
+        to = table.get("to")
+        addresses = [to] if isinstance(to, str) else to
+        if not isinstance(addresses, list) or not addresses:
+            raise ValueError(f'{name} needs to = "you@example.com", where the email goes')
+        for address in addresses:
+            if not isinstance(address, str) or not _ADDRESS.fullmatch(address.strip()):
+                raise ValueError(f"{name}: {address!r} is not an email address")
+        return replace(notify, to=tuple(a.strip() for a in addresses))
+    return notify
+
+
+def _alerts(value: Any, name: str, default: frozenset[str] | None) -> frozenset[str]:
+    if value is None:
+        return default if default is not None else DEFAULT_ALERTS
+    if value == "all":
+        return frozenset(ALERT_KINDS)
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f'{name} alerts must be a list, such as ["tickets", "exits"]')
+    unknown = set(value) - set(ALERT_KINDS)
+    if unknown:
+        raise ValueError(
+            f"{name}: no alert called {', '.join(sorted(unknown))}; "
+            f"the kinds are {', '.join(ALERT_KINDS)}"
+        )
+    return frozenset(value)

@@ -1,0 +1,21 @@
+[project]
+name = "opentrader-slack"
+version = "0.0.1"
+description = "Alerts and the morning brief in Slack, through an incoming webhook, for opentrader."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["opentrader", "httpx>=0.27"]
+
+[project.entry-points."opentrader.connectors"]
+slack = "opentrader_slack:SlackConnector"
+
+[tool.uv.sources]
+opentrader = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/opentrader_slack"]

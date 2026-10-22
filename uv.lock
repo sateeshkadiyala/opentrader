@@ -19,6 +19,7 @@ members = [
     "opentrader-discord",
     "opentrader-ibkr",
     "opentrader-schwab",
+    "opentrader-slack",
     "opentrader-telegram",
     "opentrader-workspace",
     "opentrader-yfinance",
@@ -1274,6 +1275,21 @@ requires-dist = [
 ]
 
 [[package]]
+name = "opentrader-slack"
+version = "0.0.1"
+source = { editable = "packages/opentrader-slack" }
+dependencies = [
+    { name = "httpx" },
+    { name = "opentrader" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.27" },
+    { name = "opentrader", editable = "packages/opentrader-core" },
+]
+
+[[package]]
 name = "opentrader-telegram"
 version = "0.0.1"
 source = { editable = "packages/opentrader-telegram" }
@@ -1300,6 +1316,7 @@ dependencies = [
     { name = "opentrader-discord" },
     { name = "opentrader-ibkr" },
     { name = "opentrader-schwab" },
+    { name = "opentrader-slack" },
     { name = "opentrader-telegram" },
     { name = "opentrader-yfinance" },
 ]
@@ -1317,6 +1334,7 @@ requires-dist = [
     { name = "opentrader-discord", editable = "packages/opentrader-discord" },
     { name = "opentrader-ibkr", editable = "packages/opentrader-ibkr" },
     { name = "opentrader-schwab", editable = "packages/opentrader-schwab" },
+    { name = "opentrader-slack", editable = "packages/opentrader-slack" },
     { name = "opentrader-telegram", editable = "packages/opentrader-telegram" },
     { name = "opentrader-yfinance", editable = "packages/opentrader-yfinance" },
 ]

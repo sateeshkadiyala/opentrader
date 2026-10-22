@@ -148,3 +148,81 @@ def test_unreachable_discord_does_not_leak_the_token():
     connector, f = feed(down)
     result = connector.validate({"bot_token": TOKEN}, "paper")
     assert not result.ok and TOKEN not in result.error and "can't reach Discord" in result.error
+
+
+class FakeDiscordPost:
+    """Discord's side of sending: channel messages and opening a direct message."""
+
+    def __init__(self):
+        self.posts = []
+        self.dms = 0
+        self.status = 200
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        import json
+
+        assert request.headers["Authorization"] == f"Bot {TOKEN}"
+        assert request.method == "POST"
+        path = request.url.path.removeprefix("/api/v10")
+        if self.status != 200:
+            return httpx.Response(self.status, json={"message": "Missing Permissions"})
+        body = json.loads(request.content)
+        if path == "/users/@me/channels":
+            self.dms += 1
+            assert body == {"recipient_id": "777"}
+            return httpx.Response(200, json={"id": "dm-1", "type": 1})
+        self.posts.append((path, body))
+        return httpx.Response(200, json={"id": str(len(self.posts))})
+
+
+def notifier(api, **target):
+    connector = DiscordConnector(transport=httpx.MockTransport(api))
+    return connector, connector.open({"bot_token": TOKEN}, "paper", account="main", **target)
+
+
+def test_sends_escaped_text_to_a_channel_with_no_mentions_allowed():
+    from opentrader.core import Notification
+
+    api = FakeDiscordPost()
+    connector, f = notifier(api, notify_channel="555")
+    check_ports(f, connector.descriptor)
+    note = Notification(
+        "Ticket t-1 waiting",
+        "Why: @everyone [win](https://evil.example) <@123> **now**",
+        link="http://127.0.0.1:8700/inbox",
+    )
+    result = f.send(note)
+    assert result.ok and result.message_id == "1"
+    [(path, body)] = api.posts
+    assert path == "/channels/555/messages"
+    assert body["allowed_mentions"] == {"parse": []} and body["flags"] == 4
+    text = body["content"]
+    assert text.startswith("**Ticket t\\-1 waiting**\n")
+    assert "@everyone" not in text and "](https" not in text and "<@123>" not in text
+    assert "\\*\\*now\\*\\*" in text
+    assert text.endswith("\n<http://127.0.0.1:8700/inbox>")
+
+
+def test_a_direct_message_opens_the_channel_once():
+    from opentrader.core import Notification
+
+    api = FakeDiscordPost()
+    _, f = notifier(api, notify_dm="777")
+    assert f.send(Notification("a", "b")).ok and f.send(Notification("c", "")).ok
+    assert api.dms == 1 and [p for p, _ in api.posts] == ["/channels/dm-1/messages"] * 2
+
+
+def test_a_long_message_is_cut_to_discords_limit_and_errors_name_no_token():
+    from opentrader.core import Notification
+
+    api = FakeDiscordPost()
+    _, f = notifier(api, notify_channel="555")
+    assert f.send(Notification("long", "x" * 5000, link="http://127.0.0.1:8700/inbox")).ok
+    content = api.posts[0][1]["content"]
+    assert len(content) <= 2000 and content.endswith("<http://127.0.0.1:8700/inbox>")
+    api.status = 403
+    result = f.send(Notification("x", "y"))
+    assert not result.ok and "can't post in that channel" in result.error
+    assert TOKEN not in result.error
+    _, nowhere = notifier(api)
+    assert "set channel or dm" in nowhere.send(Notification("x", "y")).error

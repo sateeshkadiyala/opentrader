@@ -13,8 +13,8 @@ Either way `opentrader run` reads only the chats listed in automation.toml, and 
 that hold a clear trade call become signals.
 
 The bot is also a notifier: with `[notify]` in automation.toml it sends inbox tickets, with
-Approve and Decline buttons, and the morning brief to your private chat with it. It never
-writes to any other chat, and the user-account connector never sends anything at all.
+Approve and Decline buttons, other alerts and the morning brief to your private chat with
+it. It never writes to any other chat, and the user-account connector never sends anything at all.
 """
 
 from __future__ import annotations
@@ -92,6 +92,9 @@ class TelegramBotFeed:
             if notification.body
             else notification.title
         )
+        if notification.link:
+            text += f"\n\n{notification.link}"
+        # plain text (no parse_mode), so a call's or a model's text can't add markup
         params: dict[str, Any] = {"chat_id": self.notify_chat, "text": text}
         if notification.actions:
             params["reply_markup"] = {
