@@ -67,6 +67,7 @@ class OpenLot:
     opened_at: datetime
     playbook: str | None
     desk: str | None = None
+    multiplier: int = 1  # shares per unit: 100 for an option contract
 
 
 @dataclass(frozen=True)
@@ -263,6 +264,7 @@ def trade_results(
             lot.opened_at,
             lot.playbook,
             lot.desk,
+            lot.multiplier,
         )
         for (acct, sym), book in lots.items()
         for lot in book

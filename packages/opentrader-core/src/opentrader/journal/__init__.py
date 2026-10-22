@@ -11,6 +11,7 @@ from .results import (
     trade_results,
 )
 from .sqlite import Journal, JournalEvent
+from .tax import Sale, TaxYear, tax_year
 from .tools import results_tools
 
 __all__ = [
@@ -18,11 +19,14 @@ __all__ = [
     "JournalEvent",
     "OpenLot",
     "Results",
+    "Sale",
     "ReviewSummary",
     "Summary",
+    "TaxYear",
     "Trade",
     "results_tools",
     "review_summary",
     "summarize",
+    "tax_year",
     "trade_results",
 ]

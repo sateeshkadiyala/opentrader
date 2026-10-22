@@ -81,7 +81,8 @@ from ..governance.live import LiveAccounts, is_live_ref
 from ..governance.risk import HARD_LIMITS, REVIEWER_KEYS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
-from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
+from ..journal import Journal, JournalEvent, Results, review_summary, tax_year, trade_results
+from ..journal.tax import NOTE
 from ..tools.registry import Tier
 from ..triggers.config import ALERT_KINDS, AutomationConfig, Notify
 from ..triggers.inbox import Inbox, InboxItem
@@ -689,6 +690,7 @@ class WebApp:
             "/signals": self._signals,
             "/journal": self._journal,
             "/report": self._report,
+            "/report/tax": self._tax,
             "/risk": self._risk,
             "/symbol": self._symbol,
             "/activity": self._activity,
@@ -749,6 +751,12 @@ class WebApp:
             ]
             n = len(pending) + len(self.open_reviews(now))
             return Response(200, json.dumps({"n": n, "tickets": tickets}), (), "application/json")
+        if path == "/report/tax.csv":
+            year, paper = _tax_query(query)
+            tax = tax_year(trade_results(self.journal), year, MARKET_TZ, _tax_keep(paper))
+            name = f"opentrader-8949-{year}{'-paper' if paper else ''}.csv"
+            disposition = (("Content-Disposition", f'attachment; filename="{name}"'),)
+            return Response(200, tax.to_csv(), disposition, "text/csv; charset=utf-8")
         page = self._pages().get(path)
         if page is None:
             return Response(404, _page("Not found", "<p>No such page.</p>"))
@@ -1920,7 +1928,10 @@ class WebApp:
             else f'<a href="/report?days={n}">{name}</a>'
             for n, name in ((7, "7 days"), (30, "30 days"), (0, "all time"))
         )
-        parts = [f'<p class="windows">Results for {window}. {choices}</p>']
+        parts = [
+            f'<p class="windows">Results for {window}. {choices}'
+            ' · <a href="/report/tax">Tax worksheet</a></p>'
+        ]
         reviewed = review_summary(self.journal, results, since=since).describe().capitalize()
         if reviewed:
             parts.append(f'<p class="muted reviewed">{escape(reviewed)}.</p>')
@@ -2015,6 +2026,88 @@ class WebApp:
                 )
             )
         return "Results", "\n".join(parts)
+
+    def _tax(self, query: dict[str, str]) -> tuple[str, str]:
+        year, paper = _tax_query(query)
+        tax = tax_year(trade_results(self.journal), year, MARKET_TZ, _tax_keep(paper))
+        this = datetime.now(MARKET_TZ).year
+        flag = "&amp;paper=1" if paper else ""
+        years = " · ".join(
+            f'<strong class="chosen" aria-current="page">{y}</strong>'
+            if y == year
+            else f'<a href="/report/tax?year={y}{flag}">{y}</a>'
+            for y in (this - 2, this - 1, this)
+        )
+        other = (
+            f'<a href="/report/tax?year={year}">Real-money accounts only</a>'
+            if paper
+            else f'<a href="/report/tax?year={year}&amp;paper=1">Include paper accounts</a>'
+        )
+        parts = [
+            f'<p class="windows">Tax worksheet for {year}. {years}</p>',
+            f'<p class="muted">{escape(NOTE)} {other}.</p>',
+        ]
+        if paper:
+            parts.append(
+                '<p class="muted">Paper accounts are practice: nothing in them is taxable.</p>'
+            )
+        if not tax.sales:
+            parts.append(_empty(f"No sales in {year} in these accounts."))
+            return "Tax worksheet", "\n".join(parts)
+        rows = []
+        for label, long_term in (("Short term", False), ("Long term", True), ("Total", None)):
+            t = tax.totals(long_term)
+            if t.sales or long_term is None:
+                rows.append(
+                    [
+                        label,
+                        str(t.sales),
+                        f"${t.proceeds:,.2f}",
+                        f"${t.cost:,.2f}",
+                        f"${t.wash:,.2f}" if t.wash else "",
+                        _signed(t.gain),
+                    ]
+                )
+        parts.append(
+            _table(
+                ["", "Sales", "Proceeds", "Cost", "Wash sale (W)", "Gain or loss"],
+                rows,
+                num=(1, 2, 3, 4, 5),
+            )
+        )
+        if tax.carried:
+            parts.append(
+                f'<p class="muted">${tax.carried:,.2f} of disallowed losses is in the cost of '
+                "shares you still hold. It counts when you sell them.</p>"
+            )
+        parts.append(
+            f'<p><a class="btn" href="/report/tax.csv?year={year}{flag}" download>'
+            "Download CSV (Form 8949 columns)</a></p>"
+        )
+        several = len(tax.accounts) > 1
+        head = ["Sold", "Description", "Acquired", "Proceeds", "Cost", "Gain or loss"]
+        for label, long_term in (("Short term", False), ("Long term", True)):
+            sales = [s for s in reversed(tax.sales) if s.long_term == long_term]
+            if not sales:
+                continue
+            parts.append(f"<h2>{label}</h2>")
+            rows = [
+                [
+                    f'<span class="nowrap">{_tax_day(s.sold, year)}</span>',
+                    escape(s.description)
+                    + (
+                        f'<br><span class="muted">{escape(s.account_ref)}</span>' if several else ""
+                    ),
+                    f'<span class="nowrap">{_tax_day(s.acquired, year)}</span>',
+                    f"{s.proceeds:,.2f}",
+                    f"{s.cost:,.2f}",
+                    _signed(s.gain)
+                    + (f'<br><span class="muted">W {s.wash:,.2f}</span>' if s.wash else ""),
+                ]
+                for s in sales
+            ]
+            parts.append(_table(head, rows, num=(3, 4, 5)))
+        return "Tax worksheet", "\n".join(parts)
 
     def _result_charts(self, results: Results, since: datetime | None) -> str:
         """Equity from the journal's daily snapshots, per account, and the realized P&L
@@ -3797,7 +3890,11 @@ def _side(
         if href == "/inbox" and waiting:
             label = f"{_count(waiting, 'ticket')} waiting"
             badge = f'<span class="badge" aria-label="{label}" title="{label}">{waiting}</span>'
-        chosen = href == here or (href == "/settings" and settings)
+        chosen = (
+            href == here
+            or (href == "/settings" and settings)
+            or (href == "/report" and here == "/report/tax")
+        )
         cls = ' class="here" aria-current="page"' if chosen else ""
         links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')
     if chat is not None:  # on a phone the chat is a sheet over the page; this opens it
@@ -5296,6 +5393,26 @@ def _remember(store: dict[str, Any], value: Any, keep: int = 20) -> str:
 def _mask(text: str) -> str:
     """`text` with anything that looks like a key or token blanked out."""
     return _SECRET.sub("••••••", str(text))
+
+
+def _tax_query(query: dict[str, str]) -> tuple[int, bool]:
+    """The tax page's year (this year unless a sensible one is asked for) and whether paper
+    accounts are in."""
+    year = datetime.now(MARKET_TZ).year
+    asked = query.get("year", "").strip()
+    if asked.isdigit() and 1900 < int(asked) < 10000:
+        year = int(asked)
+    return year, query.get("paper", "") == "1"
+
+
+def _tax_day(day: date, year: int) -> str:
+    """Mar 9, with the year only when it isn't the worksheet's."""
+    text = f"{day:%b} {day.day}"
+    return text if day.year == year else f"{text}, {day.year}"
+
+
+def _tax_keep(paper: bool) -> Callable[[str], bool]:
+    return lambda ref: paper or is_live_ref(ref)
 
 
 def _empty(text: str) -> str:
