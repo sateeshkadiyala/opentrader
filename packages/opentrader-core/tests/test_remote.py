@@ -959,10 +959,10 @@ def test_slow_or_silent_connections_are_capped_and_timed_out(tmp_path, monkeypat
         sock.settimeout(within)
         try:
             return sock.recv(1) == b""
-        except ConnectionResetError:
-            return True
         except TimeoutError:
             return False
+        except (ConnectionError, ssl.SSLError):  # reset or broken pipe: the server closed it
+            return True
 
     try:
         silent = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
