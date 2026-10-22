@@ -3,6 +3,7 @@
 ```toml
 [signals]
 playbook = "swing"          # the playbook that looks at each signal (optional)
+desk = "swing-desk"         # or a desk: its lead consults its specialists (optional)
 
 [inbox]
 ttl_minutes = 120           # an unapproved ticket expires after this long
@@ -104,6 +105,7 @@ class Notify:
 class AutomationConfig:
     signal_playbook: str | None = None
     signal_model: str | None = None
+    signal_desk: str | None = None  # a desk handles each signal; its tickets still queue
     inbox_ttl: timedelta = timedelta(hours=2)
     token_budget: int = 200_000
     jobs: tuple[Job, ...] = field(default_factory=tuple)
@@ -122,7 +124,7 @@ class AutomationConfig:
         unknown = set(data) - {"signals", "inbox", "run", "jobs", "sources", "notify"}
         if unknown:
             raise ValueError(f"unknown sections: {', '.join(sorted(unknown))}")
-        signals = _table(data, "signals", {"playbook", "model"})
+        signals = _table(data, "signals", {"playbook", "model", "desk"})
         inbox = _table(data, "inbox", {"ttl_minutes"})
         run = _table(data, "run", {"token_budget"})
         ttl = _number(inbox.get("ttl_minutes", 120), "inbox.ttl_minutes")
@@ -138,6 +140,7 @@ class AutomationConfig:
         return cls(
             signal_playbook=_text(signals, "playbook"),
             signal_model=_text(signals, "model"),
+            signal_desk=_text(signals, "desk"),
             inbox_ttl=timedelta(minutes=ttl),
             token_budget=int(budget),
             jobs=jobs,

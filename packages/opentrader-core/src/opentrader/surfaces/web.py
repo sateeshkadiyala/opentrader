@@ -383,6 +383,7 @@ class WebApp:
         close: Callable[..., str] | None = None,  # close(symbol, live_ok=False)
         models: Sequence[str] = (),
         playbooks: Sequence[str] = (),
+        desks: Sequence[str] = (),
         runner: SignalRunner | None = None,
         backtest: Callable[[BacktestRequest], str] | None = None,
         backtests: BacktestStore | None = None,
@@ -405,6 +406,7 @@ class WebApp:
         self.close = close
         self.models = models
         self.playbooks = playbooks
+        self.desks = desks
         self.runner = runner
         self.backtest = backtest
         self.backtests = backtests
@@ -589,6 +591,7 @@ class WebApp:
                 self.models,
                 self.playbooks,
                 _chat_items(chats, self.chat, here, sheet=True) + _more_chats(older, len(chats)),
+                self.desks,
             )
         live = path in ("/", "/inbox", "/activity", "/settings/mcp")
         loop = self.runner.state() if self.runner is not None else None
@@ -701,7 +704,10 @@ class WebApp:
                 playbook = form.get("playbook") or None
                 if playbook is not None and playbook not in self.playbooks:
                     return _back(back, "That playbook isn't installed.")
-                return _back(back, chat.configure(form.get("model"), playbook))
+                desk = form.get("desk") or None
+                if desk is not None and desk not in self.desks:
+                    return _back(back, "That desk isn't installed.")
+                return _back(back, chat.configure(form.get("model"), playbook, desk))
         return Response(404, _page("Not found", "<p>No such action.</p>"))
 
     # -- the user's own orders -------------------------------------------------------------
@@ -1785,6 +1791,23 @@ class WebApp:
                     ],
                 )
             )
+        desks = results.by_desk()
+        if any(name is not None for name in desks):
+            parts.append("<h2>By desk</h2>")
+            parts.append(
+                _table(
+                    ["Desk", "Trades", "Win rate", "P&L"],
+                    [
+                        [
+                            escape(name or "(none)"),
+                            str(g.trades),
+                            f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
+                            _signed(g.pnl),
+                        ]
+                        for name, g in sorted(desks.items(), key=lambda kv: kv[0] or "")
+                    ],
+                )
+            )
         if results.trades:
             parts.append("<h2>Recent trades</h2>")
             parts.append(
@@ -2120,6 +2143,7 @@ stays on record in the journal.</p>"""
                 ["Setting", "Value"],
                 [
                     ["playbook", escape(_mask(config.signal_playbook or "none"))],
+                    ["desk", escape(_mask(config.signal_desk or "none"))],
                     ["model", escape(_mask(config.signal_model or "the default"))],
                     ["inbox ttl", f"{ttl} minutes"],
                     ["token budget", f"{config.token_budget:,} per signal or job"],
@@ -2731,6 +2755,13 @@ code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; background: var(--
 .tools summary { cursor: pointer; width: fit-content; }
 .tools div { font: 11.5px/1.45 ui-monospace, Menlo, Consolas, monospace; margin: 4px 0 0 14px;
   overflow-wrap: anywhere; }
+.consult[open] { background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  padding: 6px 10px; }
+.consult p { margin: 6px 0 0; overflow-wrap: anywhere; }
+.consult .answer { font: inherit; color: var(--fg); margin: 6px 0 0; font-size: 13px; }
+.consult .answer p { margin: 0 0 6px; }
+.consult .facts { font-size: 11.5px; }
+.desk-name { color: var(--muted); font-weight: 400; }
 .note { color: var(--muted); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .note.bad { color: var(--bad); }
 .typing { display: flex; gap: 4px; padding: 4px 2px; }
@@ -3446,9 +3477,10 @@ def _chat_pane(
     models: Sequence[str] = (),
     playbooks: Sequence[str] = (),
     chats: str = "",
+    desks: Sequence[str] = (),
 ) -> str:
     """The chat. `chats` is the list of saved chats (HTML), shown in the pane on a phone,
-    where the sidebar's list doesn't fit."""
+    where the sidebar's list doesn't fit. `desks` fills the desk picker."""
     uses = state.uses or state.model
     nokey = missing_key(uses)
     model = escape(uses) if uses else "Default model"
@@ -3467,6 +3499,22 @@ def _chat_pane(
         f"<option{' selected' if p == state.playbook else ''}>{escape(p)}</option>"
         for p in playbooks
     )
+    teams = '<option value="">No desk</option>' + "".join(
+        f"<option{' selected' if d == state.desk else ''}>{escape(d)}</option>" for d in desks
+    )
+    desk_picker = (
+        f'<label>Desk <select name="desk">{teams}</select></label>'
+        '<span class="muted">A desk\'s lead can ask its specialists (a researcher, a risk '
+        "manager) before it proposes; you approve every order as before. With no playbook "
+        "picked, the desk's own applies.</span>"
+        if desks or state.desk
+        else ""
+    )
+    on_desk = (
+        f' <span class="desk-name" title="The agent leads this desk">· {escape(state.desk)}</span>'
+        if state.desk
+        else ""
+    )
     warn = (
         f'<p class="nokey-note">{escape(uses or "")} needs {escape(nokey)}, which isn\'t '
         "set: replies will fail. Set it before starting <code>opentrader ui</code>, or pick "
@@ -3475,7 +3523,7 @@ def _chat_pane(
         else ""
     )
     settings = f"""<details class="settings"><summary title="The model the next reply uses">\
-<span class="model">{model}</span>{flag}</summary><div class="menu">
+<span class="model">{model}</span>{on_desk}{flag}</summary><div class="menu">
     <form method="post" action="/chat/settings{_SHEET}">{back_field}
       <label>Model <input name="model" list="models" value="{escape(state.model or "")}"
         placeholder="{escape(uses or "provider:model")}" maxlength="100"
@@ -3483,6 +3531,7 @@ def _chat_pane(
       <datalist id="models">{options}</datalist>
       {warn}
       <label>Playbook <select name="playbook">{books}</select></label>
+      {desk_picker}
       <button class="primary">Use for this chat</button>
       <span class="muted">The chat keeps its history when you switch. New chat starts on the
         default again.</span>
@@ -3549,6 +3598,9 @@ def _chat_log(state: ChatState) -> str:
             tools.append(e.text)
             continue
         fold()
+        if e.role == "consult":
+            parts.append(_consult_card(e, f"c{len(parts)}"))
+            continue
         parts.append(_chat_entry(e))
     fold()
     if state.busy:
@@ -3558,6 +3610,32 @@ def _chat_log(state: ChatState) -> str:
             "<span></span><span></span><span></span></div>"
         )
     return "".join(parts)
+
+
+def _consult_card(e: Entry, key: str) -> str:
+    """The lead asking one of its desk's specialists, folded like tool calls: who, what,
+    the answer, and the tools it used."""
+    c = e.card or {}
+    if not c:
+        return f'<div class="note">{escape(e.text)}</div>'
+    role = escape(c.get("role", "specialist"))
+    used = [t for t in c.get("tools", "").split(", ") if t]
+    n = len(used)
+    how = f"{n} tool{'s' * (n != 1)} · " if n else ""
+    if c.get("error"):
+        head = f'Asked the {role} · <span class="bad">no answer</span>'
+        body = f'<p class="bad">{escape(c["error"])}</p>'
+    else:
+        head = f"Asked the {role} · {how}{escape(c.get('seconds', '?'))}s"
+        body = f'<div class="answer">{markdown(c.get("answer", ""))}</div>'
+    facts = f"{escape(c.get('model', ''))} · {escape(c.get('tokens', '0'))} tokens"
+    if used:
+        facts = f"Tools: {escape(', '.join(used))} · " + facts
+    return (
+        f'<details class="tools consult" data-k="{key}"><summary>{head}</summary>'
+        f'<p class="q"><strong>Question</strong> {escape(c.get("question", ""))}</p>'
+        f'{body}<p class="muted facts">{facts}</p></details>'
+    )
 
 
 def _chat_entry(e: Entry) -> str:

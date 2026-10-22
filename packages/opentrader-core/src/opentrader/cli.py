@@ -1,5 +1,5 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
-`rules`, `playbooks`, `skills`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
+`rules`, `playbooks`, `skills`, `desks`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
 commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs` and `inbox` for work done
 while nobody is watching."""
 
@@ -67,6 +67,7 @@ from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, OrderStatus, Side
 from .core.options import OptionsDataPort, describe_contract, resolve_instrument
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
+from .desks import Consult, Consults, DeskConfig, DeskError, DeskLibrary, lead_prompt, load_desks
 from .governance import (
     GATE_APPROVED,
     HARD_LIMITS,
@@ -127,6 +128,10 @@ DEFAULT_BROKER = "paper"
 REVIEWER_HELP = (
     "ask this model (provider:model) about each order ticket before you approve it, for this "
     "session, in place of [reviewer] model in risk.toml; the mode stays risk.toml's"
+)
+DESK_HELP = (
+    "a team: the agent you talk to leads it and can ask its specialists, such as a researcher "
+    "and a risk manager (see `opentrader desks`)"
 )
 EXIT_WORDS = {"exit", "quit", ":q"}
 
@@ -338,6 +343,16 @@ def render(kind: str, data: Any) -> None:
         res = data.result
         if isinstance(res, dict) and res.get("outcome") != "submitted":
             print(f"  · ticket {res.get('ticket_id')} {res.get('message')}", file=sys.stderr)
+    elif kind == "consult" and isinstance(data, Consult):
+        if data.error:
+            print(f"  · the {data.role} couldn't answer: {data.error}", file=sys.stderr)
+        else:
+            n = len(data.tools)
+            used = f"{n} tool{'s' * (n != 1)}, " if n else ""
+            print(f"  · the {data.role} answered ({used}{data.seconds:.1f}s)", file=sys.stderr)
+    elif kind == "consult_step" and isinstance(data, tuple) and data[1] == "tool_start":
+        role, _, call = data
+        print(f"    · {role}: {call.name}({json.dumps(call.arguments)})", file=sys.stderr)
     elif kind == "thinking":
         print(data, file=sys.stderr)
     elif kind == "trimmed":
@@ -360,6 +375,8 @@ def journaling(journal: Journal, model: str, then: EventHandler) -> EventHandler
                     "usage": data.usage,
                 },
             )
+        elif kind == "consult" and isinstance(data, Consult):
+            journal.record("desk_consult", data.to_payload())
         elif kind == "tool_end" and isinstance(data, ToolRun):
             journal.record(
                 "tool_run",
@@ -383,6 +400,13 @@ def library() -> Library:
     return lib
 
 
+def desk_library() -> DeskLibrary:
+    lib = load_desks(home())
+    for err in lib.errors:
+        print(f"warning: {err}", file=sys.stderr)
+    return lib
+
+
 class SetupError(Exception):
     """A setting that stops a session from starting, such as a bad risk file."""
 
@@ -399,6 +423,7 @@ class Desk:
     data: MarketDataPort | None
     broker: BrokerPort | None
     standing: StandingRules | None
+    team: DeskConfig | None = None  # `--desk`: the specialists the lead can consult
 
 
 def build_desk(
@@ -420,14 +445,24 @@ def build_desk(
     approver: Callable[[ToolSpec, ToolCall], bool] = ask_approval,
     on_auto_approve: Callable[[Ticket, StandingRule], None] = show_auto_approval,
     reviewer_model: str | None = None,
+    desk_name: str | None = None,
 ) -> Desk:
     """A chat session, or with `queue` an unattended one whose tickets go to the inbox.
     `reviewer_model` (`--reviewer`) asks that model about each ticket in place of the one in
-    risk.toml's [reviewer]; the mode still comes from risk.toml."""
+    risk.toml's [reviewer]; the mode still comes from risk.toml. `desk_name` (`--desk`) gives
+    the lead an ask_<role> tool per specialist; the desk's playbook and model apply unless
+    the session names its own."""
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
     except (ValueError, OSError) as exc:
         raise SetupError(f"risk settings in {risk_config}: {exc}") from None
+    team: DeskConfig | None = None
+    if desk_name:
+        try:
+            team = desk_library().get(desk_name)
+        except DeskError as exc:
+            raise SetupError(str(exc)) from None
+        playbook_name = playbook_name or team.playbook
     lib = library()
     playbook: Playbook | None = None
     try:
@@ -440,6 +475,7 @@ def build_desk(
         raise SetupError(f"{where}{exc}") from None
     model = (
         model
+        or (team.model if team else None)
         or (playbook.model if playbook else None)
         or os.environ.get("OPENTRADER_MODEL")
         or DEFAULT_MODEL
@@ -460,6 +496,7 @@ def build_desk(
             "playbook": playbook_name,
             "limits": described,
             "source": source,
+            **({"desk": desk_name} if team else {}),
         },
     )
     data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
@@ -483,6 +520,7 @@ def build_desk(
                 model=(reviewer_model or "").strip() or None,
                 playbook_text=playbook.persona if playbook is not None else None,
             ),
+            desk=team.name if team else None,
         )
         gate.sync()  # snapshot opening equity and pick up orders that filled while away
     registry = build_registry(data, broker, gate, source)
@@ -495,6 +533,7 @@ def build_desk(
     if skills:
         registry.register_all(skill_tools(skills))
     registry.register_all(mcp_tools())
+    every_tool = registry  # what a desk's specialists pick their read-only tools from
     if playbook is not None and playbook.tools is not None:
         wanted = set(playbook.tools) | ({"load_skill", "read_skill_file"} if skills else set())
         missing = sorted(set(playbook.tools) - set(registry.names()))
@@ -505,18 +544,34 @@ def build_desk(
                 file=sys.stderr,
             )
         registry = registry.only(wanted)
+    gateway = AisuiteGateway()
+    handler = journaling(journal, model, on_event)
+    prompt = system_prompt(DEFAULT_SYSTEM_PROMPT, playbook, skills)
+    consults = None
+    if team is not None:
+        consults = Consults(
+            team,
+            gateway,
+            every_tool,
+            model,
+            token_budget=token_budget,
+            on_event=handler,
+            skills=system_prompt("", None, skills).strip(),
+        )
+        registry.register_all(consults.tools())
+        prompt += "\n\n" + lead_prompt(team, model, consults.max_per_turn)
     engine = Engine(
-        AisuiteGateway(),
+        gateway,
         registry,
         # Unattended, nobody can answer a prompt, so other trade tools (cancel) are refused.
         TierPolicy(approver=approver if queue is None else None, gate_approved=GATE_APPROVED),
         token_budget=token_budget,
-        on_event=journaling(journal, model, on_event),
+        on_event=handler,
     )
-    session = Session(
-        model=model, system_prompt=system_prompt(DEFAULT_SYSTEM_PROMPT, playbook, skills)
-    )
-    return Desk(engine, session, gate, model, playbook, data, broker, standing)
+    session = Session(model=model, system_prompt=prompt)
+    if consults is not None:
+        consults.session = session  # specialists' tokens count against this session's budget
+    return Desk(engine, session, gate, model, playbook, data, broker, standing, team)
 
 
 def chat(
@@ -530,6 +585,7 @@ def chat(
     playbook_name: str | None = None,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     reviewer_model: str | None = None,
+    desk_name: str | None = None,
 ) -> int:
     journal = Journal(journal_path or ":memory:")
     try:
@@ -545,6 +601,7 @@ def chat(
             broker_ref=broker_ref,
             token_budget=token_budget,
             reviewer_model=reviewer_model,
+            desk_name=desk_name,
         )
     except SetupError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -556,6 +613,9 @@ def chat(
     if playbook is not None:
         account += f" · {playbook.name} playbook"
     print(f"opentrader {__version__} · {model} · {feed} · {account} · type 'exit' to quit")
+    if desk.team is not None:
+        roles = ", ".join(f"{r.name} on {r.model or model}" for r in desk.team.roles)
+        print(f"{desk.team.name} desk: you talk to the lead, who can ask its {roles}")
     if gate is not None and gate.reviewer is not None:
         on = gate.reviewer.model_for(gate.risk.limits.reviewer_model)
         if on:
@@ -1155,6 +1215,25 @@ def _doctor_reviewer(model: str, check: Checkup, gateway: Any = None, timeout: i
         check.ok(f"reviewer {model} answered with a verdict{took}")
 
 
+def _doctor_desk(team: DeskConfig, lead: str, check: Checkup, skip_model: bool) -> None:
+    """A desk's file, its playbook, and one call to each role's model (each model once)."""
+    check.note(f"desk {team.name} ({team.source}): lead on {lead}")
+    if team.playbook and team.playbook not in load_library(home()).playbooks:
+        check.fail(f"desk {team.name} uses playbook {team.playbook}, which isn't installed")
+    checked = {lead}
+    for role in team.roles:
+        model = role.model or lead
+        tools = ", ".join(role.tools) or "no tools"
+        if skip_model:
+            check.note(f"role {role.name} on {model}: skipped ({tools})")
+        elif model in checked:
+            check.ok(f"role {role.name} on {model}, checked above ({tools})")
+        else:
+            check.note(f"role {role.name} on {model} ({tools})")
+            _doctor_model(model, check)
+            checked.add(model)
+
+
 def doctor(
     model: str | None,
     data_ref: str | None,
@@ -1167,10 +1246,12 @@ def doctor(
     paper_state: str | None = None,
     check: Checkup | None = None,
     reviewer_model: str | None = None,
+    desk_name: str | None = None,
 ) -> int:
     """Check every piece a chat needs, with real calls, before money depends on it. The
     web UI passes a quiet `check` and reads its lines. `reviewer_model` is `--reviewer`'s
-    model, in place of risk.toml's [reviewer] one."""
+    model, in place of risk.toml's [reviewer] one. `desk_name` (`--desk`) also checks the
+    desk's file and each of its roles' models."""
     check = check or Checkup()
     check.note("opentrader doctor")
     limits = RiskLimits()
@@ -1233,12 +1314,25 @@ def doctor(
     else:
         check.fail("no market data; quotes and trading would be off")
 
-    model = model or os.environ.get("OPENTRADER_MODEL") or DEFAULT_MODEL
+    team = None
+    if desk_name:
+        try:
+            team = desk_library().get(desk_name)
+        except DeskError as exc:
+            check.fail(str(exc))
+    model = (
+        model
+        or (team.model if team is not None else None)
+        or os.environ.get("OPENTRADER_MODEL")
+        or DEFAULT_MODEL
+    )
     if skip_model:
         check.note(f"model {model}: skipped")
     else:
         check.note(f"model {model}")
         _doctor_model(model, check)
+    if team is not None:
+        _doctor_desk(team, model, check, skip_model)
     reviewer = reviewer_model or limits.reviewer_model
     if reviewer and skip_model:
         check.note(f"reviewer {reviewer}: skipped")
@@ -1488,6 +1582,47 @@ def list_skills() -> int:
     return 0
 
 
+def list_desks() -> int:
+    lib = desk_library()
+    if not lib.desks:
+        print("no desks installed")
+        return 0
+    width = max(len(n) for n in lib.desks)
+    for desk in sorted(lib.desks.values(), key=lambda d: d.name):
+        pad = " " * width
+        print(f"  {desk.name:<{width}}  {desk.description}  [{desk.source}]")
+        lead = desk.model or "the session's model"
+        book = f", {desk.playbook} playbook" if desk.playbook else ""
+        print(f"  {pad}  lead trader on {lead}{book}")
+        for role in desk.roles:
+            model = role.model or "the lead's model"
+            print(f"  {pad}  {role.name} on {model}: {role.summary()}")
+            print(f"  {pad}    tools: {', '.join(role.tools) or 'none'}")
+    print("use one with: opentrader chat --desk <name>")
+    print(f"add your own in {home() / 'desks'}/<name>.toml")
+    return 0
+
+
+def consult_words(p: dict[str, Any]) -> str:
+    """A `desk_consult` event in words: who was asked what, and what they said."""
+    who = f"the {p.get('role', '?')} on {p.get('model', '?')} ({p.get('desk', '?')} desk)"
+    question = textwrap.shorten(str(p.get("question") or ""), 160, placeholder="…")
+    tools = p.get("tools") or []
+    how = []
+    if tools:
+        how.append(f"used {', '.join(tools)}")
+    if p.get("seconds") is not None:
+        how.append(f"{float(p['seconds']):.1f}s")
+    if p.get("tokens"):
+        how.append(f"{int(p['tokens']):,} tokens")
+    after = f" ({'; '.join(how)})" if how else ""
+    if p.get("error"):
+        return f"asked {who}: {question!r}; no answer: {p['error']}{after}"[:400]
+    plain = str(p.get("answer") or "").replace("**", "").replace("`", "")
+    answer = textwrap.shorten(plain, 200, placeholder="…")
+    return f"asked {who}: {question!r}; answered: {answer}{after}"[:500]
+
+
 def _from(intent: dict[str, Any]) -> str:
     """Where the user's own order came from, so it's easy to spot in the journal: the web UI's
     order ticket (or its option ticket, stop and target forms), or its Close button."""
@@ -1504,7 +1639,8 @@ def summarize(event: JournalEvent) -> str:
         i = p["intent"]
         how = f"limit {i['limit_price']}" if i.get("limit_price") else i["order_type"]
         why = f" ({i['rationale']})" if i.get("rationale") else ""
-        return f"{i['side']} {i['quantity']} {i['instrument']['symbol']} {how}{_from(i)}{why}"
+        desk = f" by the {p['desk']} desk" if p.get("desk") else ""
+        return f"{i['side']} {i['quantity']} {i['instrument']['symbol']} {how}{_from(i)}{desk}{why}"
     if event.kind == "risk_check":
         failed = [f"{c['name']}: {c['detail']}" for c in p["checks"] if not c["passed"]]
         return "passed" if p["passed"] else "blocked: " + "; ".join(failed)
@@ -1523,6 +1659,8 @@ def summarize(event: JournalEvent) -> str:
         return f"declined by {p['by']}" + (f" ({p['reason']})" if p.get("reason") else "")
     if event.kind == "ticket_reviewed":
         return review_words(p)
+    if event.kind == "desk_consult":
+        return consult_words(p)
     if event.kind == "fill":
         return f"{p['quantity']} at {p['price']}"
     if event.kind == "tool_run":
@@ -1553,6 +1691,7 @@ def summarize(event: JournalEvent) -> str:
         return f"{p.get('job', '?')} ran" + (f": tickets {tickets}" if tickets else ", no order")
     if event.kind == "session_start":
         book = f", {p['playbook']} playbook" if p.get("playbook") else ""
+        book += f", {p['desk']} desk" if p.get("desk") else ""
         return f"{p.get('source', '?')} session on {p.get('model', '?')}{book}"
     if event.kind == "equity_snapshot":
         return f"equity {p.get('equity')}"
@@ -1678,6 +1817,13 @@ def show_report(
     if len(groups) > 1 or (groups and None not in groups):
         print("by playbook")
         for name, g in sorted(groups.items(), key=lambda kv: kv[0] or ""):
+            rate = f"{g.win_rate:.0f}% won" if g.win_rate is not None else ""
+            noun = "trade " if g.trades == 1 else "trades"
+            print(f"  {name or '(none)':<12} {g.trades:>4} {noun}  {rate:>8}  {_signed(g.pnl)}")
+    desks = results.by_desk()
+    if any(name is not None for name in desks):
+        print("by desk")
+        for name, g in sorted(desks.items(), key=lambda kv: kv[0] or ""):
             rate = f"{g.win_rate:.0f}% won" if g.win_rate is not None else ""
             noun = "trade " if g.trades == 1 else "trades"
             print(f"  {name or '(none)':<12} {g.trades:>4} {noun}  {rate:>8}  {_signed(g.pnl)}")
@@ -1956,6 +2102,7 @@ def _describe(item: InboxItem, now: datetime) -> str:
     if stops:
         line += f" ({', '.join(stops)})"
     where = f"from {item.origin}" + (f", {item.playbook} playbook" if item.playbook else "")
+    where += f", {item.desk} desk" if item.desk else ""
     if item.status == "pending":
         left = int((item.expires_at - now).total_seconds() // 60)
         when = f"expires in {left // 60}h {left % 60:02d}m" if left >= 60 else f"expires in {left}m"
@@ -2037,6 +2184,7 @@ def _inbox_gate(args: argparse.Namespace, journal: Journal, item: InboxItem) -> 
             f"{args.broker} opened {account}"
         )
     gate.standing = None  # this is the user's own decision, not a rule's
+    gate.desk = item.desk  # the placed order's results count for the desk that proposed it
     return gate
 
 
@@ -2230,6 +2378,9 @@ def progress(kind: str, data: Any) -> None:
         print(f"          · {data.name}({json.dumps(data.arguments)})", flush=True)
     elif kind == "tool_end" and isinstance(data, ToolRun) and not data.ok:
         print(f"          · {data.call.name} failed: {data.result}", flush=True)
+    elif kind == "consult" and isinstance(data, Consult):
+        said = f"couldn't answer: {data.error}" if data.error else "answered"
+        print(f"          · the {data.role} {said} ({data.seconds:.1f}s)", flush=True)
 
 
 def run_lock(journal_path: str) -> Any:
@@ -2327,6 +2478,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     inbox = Inbox(journal, ttl=config.inbox_ttl)
 
     def make_agent(playbook: str | None, model: str | None, origin: str, budget: int) -> Agent:
+        # [signals] desk: a desk handles each signal; its lead's tickets still only queue
+        team = config.signal_desk if origin.startswith("signal:") else None
         desk = build_desk(
             model=args.model or model,
             playbook_name=playbook,
@@ -2342,11 +2495,13 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
             source=origin,
             on_event=progress,
             reviewer_model=args.reviewer,
+            desk_name=team,
         )
         if desk.gate is None:
             raise SetupError("no broker or market data; orders can't be proposed")
         stamp = datetime.now().strftime("%H:%M:%S")
-        print(f"{stamp}  {origin}: asking {desk.model}", flush=True)
+        with_desk = f" with the {team} desk" if team else ""
+        print(f"{stamp}  {origin}: asking {desk.model}{with_desk}", flush=True)
         return Agent(desk.engine, desk.session)
 
     feeds = open_feeds(config)
@@ -2482,6 +2637,8 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
     s = config
     print(f"automation from {path}")
     print(f"  signals go to the {s.signal_playbook or 'default'} playbook")
+    if s.signal_desk:
+        print(f"  signals are handled by the {s.signal_desk} desk; its tickets wait in the inbox")
     print(f"  unapproved tickets expire after {int(s.inbox_ttl.total_seconds() // 60)} minutes")
     for source in config.sources:
         who = f", only {', '.join(sorted(source.authors))}" if source.authors else ""
@@ -2837,6 +2994,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         return build_desk(
             model=chat.model or args.model,
             playbook_name=chat.playbook,
+            desk_name=chat.desk_name,
             data_ref=args.data,
             data_dir=args.data_dir,
             paper_state=_path(args.paper_state),
@@ -2982,13 +3140,16 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
     models += [summary.model for summary in store.list() if summary.model]
     lib = load_library(home())
+    teams = load_desks(home())
 
-    def chat_model(model: str | None, playbook: str | None) -> str:
+    def chat_model(model: str | None, playbook: str | None, desk: str | None = None) -> str:
         """The model a chat's next reply goes to, as `build_desk` picks it."""
-        book = lib.playbooks.get(playbook) if playbook else None
+        team = teams.desks.get(desk) if desk else None
+        book = lib.playbooks.get(playbook or (team.playbook if team else None) or "")
         return (
             model
             or args.model
+            or (team.model if team is not None else None)
             or (book.model if book is not None else None)
             or os.environ.get("OPENTRADER_MODEL")
             or DEFAULT_MODEL
@@ -3066,6 +3227,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         store=store,
         model=args.model,
         playbook=args.playbook,
+        desk=args.desk,
         resolve_model=chat_model,
     )
 
@@ -3108,6 +3270,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         close=close,
         models=list(dict.fromkeys(models)),
         playbooks=sorted(lib.playbooks),
+        desks=sorted(teams.desks),
         runner=runner,
         backtest=backtest,
         backtests=backtests,
@@ -3190,6 +3353,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("OPENTRADER_PLAYBOOK") or None,
         help="a desk persona with its own skills and tighter limits (env OPENTRADER_PLAYBOOK)",
     )
+    chat_cmd.add_argument("--desk", help=DESK_HELP)
     chat_cmd.add_argument(
         "--data",
         default=os.environ.get("OPENTRADER_DATA") or None,
@@ -3301,6 +3465,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("playbooks", help="list installed playbooks (desk personas)")
     sub.add_parser("skills", help="list installed skills")
+    sub.add_parser("desks", help="list desks: a lead trader and the specialists it can ask")
 
     doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
     doctor_cmd.add_argument(
@@ -3324,6 +3489,7 @@ def main(argv: list[str] | None = None) -> int:
         help="skip the model calls, the reviewer's too (they cost a few tokens)",
     )
     doctor_cmd.add_argument("--reviewer", metavar="MODEL", help="reviewer model to test")
+    doctor_cmd.add_argument("--desk", help="also check this desk and each of its roles' models")
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
@@ -3406,6 +3572,7 @@ def main(argv: list[str] | None = None) -> int:
         "--model", help="model for the chat pane (default: as for `opentrader chat`)"
     )
     ui_cmd.add_argument("--playbook", default=os.environ.get("OPENTRADER_PLAYBOOK") or None)
+    ui_cmd.add_argument("--desk", help="the chat pane's desk (pick another in the chat)")
     ui_cmd.add_argument(
         "--token-budget",
         type=_whole_number,
@@ -3511,6 +3678,7 @@ def main(argv: list[str] | None = None) -> int:
             args.playbook,
             args.token_budget,
             args.reviewer,
+            args.desk,
         )
     if args.command == "connect":
         return connect(args.ref, check=not args.no_check)
@@ -3542,6 +3710,8 @@ def main(argv: list[str] | None = None) -> int:
         return list_playbooks()
     if args.command == "skills":
         return list_skills()
+    if args.command == "desks":
+        return list_desks()
     if args.command == "doctor":
         return doctor(
             args.model,
@@ -3554,6 +3724,7 @@ def main(argv: list[str] | None = None) -> int:
             args.skip_model,
             str(Path(args.paper_state).expanduser()) if args.paper_state else None,
             reviewer_model=args.reviewer,
+            desk_name=args.desk,
         )
     if args.command == "halt":
         return halt()

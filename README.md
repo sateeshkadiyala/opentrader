@@ -401,6 +401,66 @@ You help a dividend investor. Buy in small pieces, never chase a price ...
 
 A standing rule can be limited to one playbook with `opentrader rules add --playbook swing`.
 
+## Desks
+
+A **desk** is a small team of agents. You talk to its **lead trader**, the only one that can
+propose orders. Before deciding, the lead can consult the desk's **specialists**, by default a
+researcher and a risk manager, each with its own model, instructions and read-only tools:
+
+```shell
+uv run opentrader desks                          # swing-desk is built in
+uv run opentrader chat --desk swing-desk
+uv run opentrader doctor --desk swing-desk       # one call to each role's model
+```
+
+The lead gets one tool per role, `ask_researcher(question)` and `ask_risk(question)`. A
+consult runs that specialist as its own short agent loop with only its tools, and its answer
+comes back to the lead as the tool's result. Specialists never see your conversation, never
+get `propose_order`, `cancel_order` or any MCP tool, and can't consult each other. Every
+order still goes through the order gate: the risk checks, the reviewer, your approval and the
+live-trading safeguards are the same as without a desk.
+
+A desk is a TOML file in `~/.opentrader/desks/<name>.toml`; yours replace built-in ones with
+the same name:
+
+```toml
+description = "Swing trades with a researcher and a risk manager"
+playbook = "swing"                    # optional: applied as --playbook is, so it only tightens
+model = "anthropic:claude-sonnet-5-5" # optional: the lead's model (else the session's)
+
+[roles.researcher]
+model = "ollama:qwen3.5"              # optional: else the lead's model
+description = "Levels, trend and backtests for one symbol"   # optional: what the lead reads
+instructions = "You research one swing setup at a time from daily bars ..."
+tools = ["get_quote", "get_bars", "backtest", "load_skill", "read_skill_file"]
+
+[roles.risk]
+instructions = "You are the desk's risk manager. Read the account, positions and limits ..."
+tools = ["get_account", "get_positions", "get_orders", "get_risk_limits", "get_trade_results",
+         "position_size"]
+```
+
+A role's `tools` come from the read-only ones: `get_quote`, `get_bars`,
+`get_option_expirations`, `get_option_chain`, `get_account`, `get_positions`, `get_orders`,
+`get_risk_limits`, `get_trade_results`, `position_size`, `risk_reward`, `backtest`,
+`load_skill` and `read_skill_file`. A file that gives a role an order tool, an `ask_` tool or
+an MCP tool doesn't load, and `opentrader desks` says why. `--model` and `--playbook` on the
+command line win over the desk's own.
+
+Limits keep a desk from running away: at most 4 consults per message (or signal), 6 steps
+per consult, and 2 minutes per consult (5 for Ollama models). Every specialist's tokens count
+against the session's `--token-budget`. A specialist that fails or runs out of time returns a
+short error to the lead, which carries on without it. Its answer reaches the lead fenced as
+data, like the reviewer's inputs, since it may quote signals or tool text that strangers wrote.
+
+Each consult is in the journal as a `desk_consult` event (who was asked what, the answer, the
+tools it used, how long it took and its tokens). Orders proposed in a desk session carry the
+desk's name, and `opentrader report` (and the UI's Results page) adds a "by desk" breakdown.
+For unattended signals, set `desk = "swing-desk"` under `[signals]` in automation.toml; the
+desk's tickets still only wait in the inbox. In the web UI, pick a desk beside the model and
+playbook in the chat's header; each consult shows in the chat as a folded card with the role,
+the question, the answer and the tools it used.
+
 ## Signals, scheduled jobs and the inbox
 
 The agent can also work while you are away. A signal is a trade idea from outside: for now
@@ -433,6 +493,7 @@ Signals, jobs and the inbox live in the journal, so `run` and `inbox` need the j
 [signals]
 playbook = "swing"          # the playbook that looks at each signal (optional)
 model = "ollama:qwen3.5"    # the model for signals (optional); jobs can set one too
+desk = "swing-desk"         # a desk handles each signal (optional); see Desks
 
 [inbox]
 ttl_minutes = 120           # an unapproved ticket expires after this long
@@ -604,7 +665,8 @@ the chat as a card (price, cost, stop, target, dollars at risk) with Approve and
 the agent waits for your click. No answer in 10 minutes counts as Decline, and Stop ends the
 agent's turn. Standing rules apply as in the terminal. Chats are saved in
 `~/.opentrader/chats` (readable by you only) and listed in the sidebar, so you can pick one
-up again after a restart; the model and playbook can be changed from the chat's header.
+up again after a restart; the model, playbook and desk can be changed from the chat's header
+(`--desk` sets the one a new chat starts with).
 
 The desk shows equity with its curve, today's P&L, the open risk at your stops (and any
 position without one) and buying power. Type a symbol in the sidebar, or click one, to see
@@ -839,6 +901,7 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | `opentrader ui` | The desk in your browser: account, inbox approvals, signals, journal, report and risk |
 | `opentrader brief` | The morning brief now: market, account, positions, inbox and recent results; `--send` sends it |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
+| `opentrader desks` | Lists installed desks with their roles, models and tools |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
 | `opentrader journal --ticket <id>` | Everything recorded for one ticket |

@@ -1,9 +1,9 @@
-"""Trading results from the journal: closed trades, win rate and P&L, by playbook.
+"""Trading results from the journal: closed trades, win rate and P&L, by playbook and desk.
 
 Every fill the order gate saw is in the journal with its order, so results need no broker
 call. Buys open lots and sells close them first in, first out, per account and symbol. A sell
 with no lot to close (shares bought before opentrader, say) is counted but not scored. A
-trade belongs to the playbook of the ticket that bought it, and when that buy carried a
+trade belongs to the playbook (and desk) of the ticket that bought it, and when that buy carried a
 stop-loss its result is also given in R: the P&L divided by what the stop put at risk.
 `review_summary` says what the reviewer flagged and how the flagged trades went.
 
@@ -44,6 +44,7 @@ class Trade:
     short: bool = False  # sold first (a written option), bought back later
     fees: Decimal = ZERO  # commissions paid on both fills (backtests; the journal has none)
     ticket_id: str | None = None  # the ticket that opened it
+    desk: str | None = None  # the desk whose lead proposed the opening ticket
 
     @property
     def pnl(self) -> Decimal:
@@ -65,6 +66,7 @@ class OpenLot:
     price: Decimal
     opened_at: datetime
     playbook: str | None
+    desk: str | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,13 @@ class Results:
             groups[t.playbook].append(t)
         return {name: summarize(ts) for name, ts in groups.items()}
 
+    def by_desk(self) -> dict[str | None, Summary]:
+        """Per desk, as `by_playbook` is per playbook; None: trades opened without a desk."""
+        groups: dict[str | None, list[Trade]] = defaultdict(list)
+        for t in self.trades:
+            groups[t.desk].append(t)
+        return {name: summarize(ts) for name, ts in groups.items()}
+
     def by_symbol(self) -> dict[str, Summary]:
         """Per symbol (an option contract is its own), as `by_playbook` is per playbook."""
         groups: dict[str, list[Trade]] = defaultdict(list)
@@ -152,6 +161,7 @@ class _Lot:
     multiplier: int = 1
     short: bool = False
     ticket_id: str | None = None
+    desk: str | None = None
 
 
 def trade_results(
@@ -165,10 +175,9 @@ def trade_results(
     orders: dict[str, dict[str, Any]] = {}
     for event in journal.events(kind="order", account_ref=account_ref):
         orders[event.order_id or ""] = event.payload["order"]
-    playbooks = {
-        e.ticket_id: e.payload.get("playbook")
-        for e in journal.events(kind="proposal", account_ref=account_ref)
-    }
+    proposals = journal.events(kind="proposal", account_ref=account_ref)
+    playbooks = {e.ticket_id: e.payload.get("playbook") for e in proposals}
+    desks = {e.ticket_id: e.payload.get("desk") for e in proposals}
 
     lots: dict[tuple[str, str], deque[_Lot]] = defaultdict(deque)
     trades: list[Trade] = []
@@ -212,6 +221,7 @@ def trade_results(
                     multiplier=mult,
                     short=lot.short,
                     ticket_id=lot.ticket_id,
+                    desk=lot.desk,
                 )
             )
             lot.quantity -= used
@@ -232,6 +242,7 @@ def trade_results(
                     mult,
                     short=not buying,
                     ticket_id=fill.ticket_id,
+                    desk=desks.get(fill.ticket_id),
                 )
             )
         else:
@@ -251,6 +262,7 @@ def trade_results(
             lot.price,
             lot.opened_at,
             lot.playbook,
+            lot.desk,
         )
         for (acct, sym), book in lots.items()
         for lot in book

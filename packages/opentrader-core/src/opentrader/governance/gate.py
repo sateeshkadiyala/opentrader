@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ..core.approval import Approval, issue
 from ..core.models import AssetClass, Order, OrderIntent, OrderStatus
@@ -64,6 +64,7 @@ class Ticket:
     playbook: str | None = None
     ref_price: Decimal | None = None  # the market price the checks saw, even for a limit order
     review: Review | None = None  # the reviewer's verdict, when the reviewer is on
+    desk: str | None = None  # the desk whose lead proposed it
 
 
 TicketApprover = Callable[[Ticket], bool]
@@ -98,6 +99,7 @@ class OrderGate:
         queue: Callable[[Ticket], None] | None = None,
         approved_by: str = "user:local",
         reviewer: Reviewer | None = None,
+        desk: str | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.broker = broker
@@ -113,6 +115,7 @@ class OrderGate:
         self.queue = queue  # unattended runs: tickets wait in the inbox for the user
         self.approved_by = approved_by
         self.reviewer = reviewer  # asked about each ticket when risk.toml turns it on
+        self.desk = desk  # the desk whose lead proposes here; on each proposal, for results
         self._clock = clock
 
     def set_limits(self, limits: RiskLimits) -> None:
@@ -136,9 +139,12 @@ class OrderGate:
         self.sync()
         ticket_id = f"t-{uuid.uuid4().hex[:10]}"
         account = intent.account_ref
+        proposal: dict[str, Any] = {"intent": intent, "playbook": self.playbook}
+        if self.desk:
+            proposal["desk"] = self.desk
         self.journal.record(
             "proposal",
-            {"intent": intent, "playbook": self.playbook},
+            proposal,
             account_ref=account,
             ticket_id=ticket_id,
         )
@@ -167,6 +173,7 @@ class OrderGate:
             self._clock(),
             self.playbook,
             ctx.reference_price,
+            desk=self.desk,
         )
         review = self._review(ticket, ctx, replacing, reviewed)
         if review is not None:
@@ -330,6 +337,7 @@ class OrderGate:
             self._clock(),
             self.playbook,
             ctx.reference_price,
+            desk=self.desk,
         )
         if not report.passed:
             return ticket
