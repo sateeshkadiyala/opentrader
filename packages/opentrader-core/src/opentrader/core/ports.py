@@ -87,6 +87,10 @@ class Notification:
     body: str
     level: Literal["info", "warning", "action"] = "info"
     actions: tuple[Action, ...] = ()
+    # Our own link (the web UI's inbox, say), never one from a signal or a model. The title
+    # and body may hold their text, so a notifier shows both as plain text, escaped for its
+    # app, and only this as a link.
+    link: str | None = None
 
 
 @dataclass(frozen=True)

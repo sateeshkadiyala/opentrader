@@ -75,7 +75,7 @@ from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
 from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
 from ..tools.registry import Tier
-from ..triggers.config import AutomationConfig
+from ..triggers.config import ALERT_KINDS, AutomationConfig, Notify
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
@@ -392,6 +392,7 @@ class WebApp:
         risk_path: Path | None = None,
         on_risk_saved: Callable[[RiskLimits], None] | None = None,
         doctor: Callable[[bool, str | None], Sequence[tuple[str, str]]] | None = None,
+        notify_test: Callable[[str | None], Sequence[tuple[str, str | None]]] | None = None,
         keys: Callable[[], Sequence[tuple[str, str, str]]] | None = None,
         trading: UiTrader | None = None,
         mcp: McpPanel | None = None,
@@ -415,6 +416,9 @@ class WebApp:
         self.risk_path = risk_path  # None: risk limits are read-only here
         self.on_risk_saved = on_risk_saved
         self.doctor = doctor  # (skip_model, model) -> `opentrader doctor`'s lines
+        # (ref or None for all) -> (ref, error or None): `opentrader notify test`
+        self.notify_test = notify_test
+        self._notify_lock = threading.Lock()
         self.keys = keys  # () -> (connector or provider, key, where it's read from)
         self.rules = StandingRules(journal)
         self.trading = trading  # the order ticket, stops and option closes; None: none here
@@ -515,6 +519,7 @@ class WebApp:
             "/settings/doctor": self._doctor_page,
             "/settings/rules": self._rules_page,
             "/settings/automation": self._automation_page,
+            "/settings/notify": self._notify_page,
             "/settings/risk": self._risk,
             "/settings/mcp": self._mcp_page,
         }
@@ -859,6 +864,8 @@ class WebApp:
     def _post_settings(self, path: str, form: dict[str, str]) -> Response:
         if path == "/settings/doctor/run":
             return self._run_doctor(form.get("model") == "1")
+        if path == "/settings/notify/test":
+            return self._send_test(form.get("ref") or None)
         if path == "/settings/rules/add":
             if form.get("playbook") and form["playbook"] not in self.playbooks:
                 return _back("/settings/rules", "That playbook isn't installed.")
@@ -1965,6 +1972,8 @@ sell after this many days.</li></ul></details>"""
             "revoke them.",
             "/settings/automation": "Where the signal loop reads trade calls from, its "
             "scheduled jobs and where it sends tickets, from automation.toml.",
+            "/settings/notify": "Where alerts and the morning brief go: Telegram, Discord, "
+            "Slack or email, and which alerts each gets. Send each a test.",
             "/settings/risk": "The limits every order is checked against, from risk.toml. "
             "Change them here.",
             "/settings/mcp": "The MCP servers in mcp.toml: up or down, each tool's tier, "
@@ -2185,24 +2194,110 @@ stays on record in the journal.</p>"""
             if config.jobs
             else _empty("No scheduled jobs.")
         )
-        parts.append("<h2>[notify]</h2>")
-        n = config.notify
-        if n is None:
+        parts.append("<h2>[[notify]]</h2>")
+        if not config.notifiers:
             parts.append(_empty("Nothing is sent to you: tickets wait here and in the terminal."))
-        else:
+        for n in config.notifiers:
             brief = f"{n.brief.at:%H:%M} New York time, {n.brief.days} days" if n.brief else "none"
+            rows = [["connector", escape(_mask(n.ref))], ["sends to", escape(_mask(n.where()))]]
+            if n.takes_taps:
+                rows.append(["Approve and Decline buttons", "yes" if n.approvals else "no"])
+            rows.append(["alerts", escape(", ".join(k for k in ALERT_KINDS if k in n.alerts))])
+            rows.append(["morning brief", escape(brief)])
+            parts.append(_table(["Setting", "Value"], rows))
+        if config.notifiers:
+            parts.append(
+                '<p class="muted">Send each a test on <a href="/settings/notify">Notifications'
+                "</a>.</p>"
+            )
+        return "Signal sources and jobs", "\n".join(parts)
+
+    def _notify_page(self, query: dict[str, str]) -> tuple[str, str]:
+        where = self.automation_path or "~/.opentrader/automation.toml"
+        parts = [_settings_tabs("/settings/notify")]
+        parts.append(
+            f'<div class="card hint"><p>Read from the <code>[[notify]]</code> entries in '
+            f"<code>{escape(where)}</code>; edit that file to change them, then restart the "
+            'signal loop on <a href="/activity">Activity</a>. Keys, tokens, webhook URLs and '
+            "passwords are never in that file or on this page: <code>opentrader connect "
+            "&lt;ref&gt;</code> keeps them in the OS keychain. Only Telegram has Approve "
+            "buttons; Discord, Slack and email say where to approve: this inbox or "
+            "<code>opentrader inbox</code>. A live (real-money) ticket is approved here with "
+            "the Real money box ticked, or in the terminal.</p></div>"
+        )
+        path = Path(where).expanduser()
+        if not path.exists():
+            parts.append(_empty("There's no automation file yet, so nothing is sent to you."))
+            return "Notifications", "\n".join(parts)
+        try:
+            config = AutomationConfig.load(path)
+        except (ValueError, OSError) as exc:
+            parts.append(
+                f'<p class="bad">The signal loop can\'t read this file: {escape(_mask(str(exc)))}'
+                "</p>"
+            )
+            return "Notifications", "\n".join(parts)
+        if not config.notifiers:
+            parts.append(
+                _empty("No [[notify]] destinations: tickets wait here and in the terminal.")
+            )
+            return "Notifications", "\n".join(parts)
+        can_test = self.notify_test is not None
+        if can_test and len(config.notifiers) > 1:
+            parts.append(
+                '<form method="post" action="/settings/notify/test"><p>'
+                '<button class="small">Send a test to all</button></p></form>'
+            )
+        elif not can_test:
+            parts.append(
+                '<p class="muted">Run <code>opentrader notify test</code> to try them.</p>'
+            )
+        for n in config.notifiers:
+            parts.append(_notify_card(n, can_test))
+        recent = self.journal.events(kind="notify_failed", newest_first=True, limit=200)
+        recent += self.journal.events(kind="notify_sent", newest_first=True, limit=200)
+        recent = sorted(recent, key=lambda e: e.id, reverse=True)[:15]
+        if recent:
+            parts.append("<h2>Recent</h2>")
             parts.append(
                 _table(
-                    ["Setting", "Value"],
+                    ["When", "Destination", "What", "Result"],
                     [
-                        ["connector", escape(_mask(n.ref))],
-                        ["chat", escape(_mask(n.chat))],
-                        ["Approve and Decline buttons", "yes" if n.approvals else "no"],
-                        ["morning brief", escape(brief)],
+                        [
+                            escape(_when(e.ts)),
+                            escape(_mask(str(e.payload.get("ref", "?")))),
+                            escape(_mask(str(e.payload.get("title") or e.payload.get("kind")))),
+                            (
+                                f'<span class="bad">failed: '
+                                f"{escape(_mask(str(e.payload.get('error') or '')))}</span>"
+                                if e.kind == "notify_failed"
+                                else "sent"
+                            ),
+                        ]
+                        for e in recent
                     ],
                 )
             )
-        return "Signal sources and jobs", "\n".join(parts)
+        return "Notifications", "\n".join(parts)
+
+    def _send_test(self, ref: str | None) -> Response:
+        if self.notify_test is None:
+            return _back("/settings/notify", "Tests are off in this UI.")
+        if not self._notify_lock.acquire(blocking=False):
+            return _back("/settings/notify", "A test is already being sent.")
+        try:
+            results = list(self.notify_test(ref))
+        except Exception as exc:
+            return _back("/settings/notify", f"Not sent: {_mask(str(exc))}"[:300])
+        finally:
+            self._notify_lock.release()
+        if not results:
+            return _back("/settings/notify", "No such destination in automation.toml.")
+        said = [
+            f"{r}: couldn't send, {_mask(error)}" if error else f"Sent a test to {r}."
+            for r, error in results
+        ]
+        return _back("/settings/notify", " ".join(said)[:600])
 
     def _risk(self, query: dict[str, str]) -> tuple[str, str]:
         if self.risk_path is None:
@@ -2645,6 +2740,8 @@ td .sym:hover { color: var(--accent); }
 .mcphead code { overflow-wrap: anywhere; }
 .mcpacts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
 .card.mcp .table { margin-top: 8px; box-shadow: none; }
+.notifydest ul { margin: 8px 0 10px; padding-left: 18px; font-size: 13.5px; }
+.notifydest li { margin: 2px 0; overflow-wrap: anywhere; }
 form.tierform { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 form.tierform label.check { font-size: 12px; }
 .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 0 0 10px; }
@@ -2866,6 +2963,7 @@ _SETTINGS = [
     ("/settings/doctor", "Doctor"),
     ("/settings/rules", "Standing rules"),
     ("/settings/automation", "Signal sources and jobs"),
+    ("/settings/notify", "Notifications"),
     ("/settings/risk", "Risk limits"),
     ("/settings/mcp", "MCP servers"),
 ]
@@ -4499,6 +4597,37 @@ def _mcp_login_note(login: Any) -> str:
     if login.error:
         return f'<p class="flash bad">Sign-in to {server} failed: {escape(_mask(login.error))}</p>'
     return f'<p class="flash">Signed in to {server}. The tokens are in the OS keychain.</p>'
+
+
+_NOTIFY_APPS = {"telegram": "Telegram", "discord": "Discord", "slack": "Slack", "email": "Email"}
+
+
+def _notify_card(n: Notify, can_test: bool) -> str:
+    """One [[notify]] destination: where it sends, what it gets, its brief, and Send test."""
+    app = _NOTIFY_APPS.get(n.connector, n.connector)
+    head = (
+        f'<div class="mcphead"><strong>{escape(_mask(n.ref))}</strong> '
+        f'<span class="pill none">{escape(app)}</span> '
+        f'<span class="muted">to {escape(_mask(n.where()))}</span></div>'
+    )
+    gets = [ALERT_KINDS[k] for k in ALERT_KINDS if k in n.alerts]
+    lines = [head, "<ul>"]
+    said = f"Gets: {'; '.join(gets)}" if gets else "Gets no alerts"
+    lines.append(f"<li>{escape(said)}</li>")
+    if n.takes_taps:
+        how = "with Approve and Decline buttons" if n.approvals else "to read, without buttons"
+        lines.append(f"<li>Tickets {how}</li>")
+    elif "tickets" in n.alerts:
+        lines.append("<li>Tickets to read, with where to approve them (no buttons)</li>")
+    brief = f"{n.brief.at:%H:%M} New York time, {n.brief.days} days" if n.brief else "not sent here"
+    lines.append(f"<li>Morning brief: {escape(brief)}</li></ul>")
+    if can_test:
+        lines.append(
+            '<form method="post" action="/settings/notify/test" class="inline">'
+            f'<input type="hidden" name="ref" value="{escape(n.ref)}">'
+            '<button class="small">Send test</button></form>'
+        )
+    return f'<div class="card notifydest">{"".join(lines)}</div>'
 
 
 def _mcp_server(v: ServerView, seen: str) -> str:

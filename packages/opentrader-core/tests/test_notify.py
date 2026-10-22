@@ -291,7 +291,7 @@ def test_a_ticket_is_approved_from_telegram(monkeypatch, capsys, tmp_path):
     config = tmp_path / "automation.toml"
     config.write_text('[notify]\nref = "telegram:main"\nchat = "555"\n')
     monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
-    monkeypatch.setattr(cli, "open_notifier", lambda cfg, feeds: chat)
+    monkeypatch.setattr(cli, "open_destination", lambda n, feeds=(): chat)
     monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nobody is there"))
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = str(tmp_path / "journal.db")
@@ -327,7 +327,7 @@ def test_brief_command(capsys, tmp_path):
     assert out.startswith("Morning brief, ") and "paper" in out and "No open positions." in out
     none = str(tmp_path / "none.toml")
     assert cli.main(["brief", "--send", "--config", none, "--journal", journal, *desk]) == 2
-    assert "needs a [notify] section" in capsys.readouterr().err
+    assert "needs a [[notify]] destination with a brief time" in capsys.readouterr().err
 
 
 def test_a_double_tap_places_once():

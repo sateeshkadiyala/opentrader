@@ -459,3 +459,14 @@ def test_closing_a_message_that_is_gone_or_unchanged_is_fine():
     api = Gone()
     notifier(api).close("70", "No longer waiting: expired.")
     assert [m for m, _ in api.calls] == []
+
+
+def test_an_alert_is_plain_text_with_our_link_last():
+    api = FakeChatApi()
+    note = Notification(
+        "Filled: AAPL", "Bought 10 AAPL at 95.5.", link="http://127.0.0.1:8700/inbox"
+    )
+    assert notifier(api).send(note).ok
+    method, body = api.calls[-1]
+    assert body["text"] == "Filled: AAPL\n\nBought 10 AAPL at 95.5.\n\nhttp://127.0.0.1:8700/inbox"
+    assert "parse_mode" not in body and "reply_markup" not in body

@@ -2973,3 +2973,72 @@ def test_csv_feed_says_it_has_no_intraday_chart(monkeypatch, tmp_path):
     body = get(web, "/symbol?s=ABC&range=5D").body
     assert "daily bars only" in body and "10.50" in body
     assert "10.50" in get(web, "/symbol/poll?s=ABC").body
+
+
+def test_the_notifications_page_lists_destinations_and_sends_tests(tmp_path):
+    web, journal, _ = app(tmp_path)
+    path = tmp_path / "automation.toml"
+    web.automation_path = str(path)
+    assert "no automation file yet" in get(web, "/settings/notify").body.lower()
+    path.write_text(
+        '[[notify]]\nref = "telegram:main"\nchat = "123456789"\nbrief = "09:00"\n\n'
+        '[[notify]]\nref = "slack:desk"\nalerts = ["tickets", "fills"]\n\n'
+        '[[notify]]\nref = "email:me"\nto = "you@example.com"\n'
+    )
+    page = get(web, "/settings/notify").body
+    assert '<strong class="chosen" aria-current="page">Notifications</strong>' in page
+    assert "telegram:main" in page and "chat 123456789" in page
+    assert "slack:desk" in page and "the webhook&#x27;s channel" in page
+    assert "you@example.com" in page and "09:00 New York time, market days" in page
+    assert "tickets waiting in the inbox; orders that filled" in page
+    assert "Only Telegram has Approve buttons" in page
+    assert "Send test" not in page  # no sender in this UI: the CLI command instead
+    assert "opentrader notify test" in page
+
+    sent = []
+
+    def notify_test(ref):
+        sent.append(ref)
+        if ref == "email:me":
+            return [("email:me", "the server refused the user name or password")]
+        return [(r, None) for r in ([ref] if ref else ["telegram:main", "slack:desk"])]
+
+    web.notify_test = notify_test
+    page = get(web, "/settings/notify").body
+    assert page.count('<button class="small">Send test</button>') == 3
+    assert '<input type="hidden" name="ref" value="slack:desk">' in page
+    assert "Send a test to all" in page
+    assert "Sent a test to slack:desk." in location(
+        post(web, "/settings/notify/test", "ref=slack:desk")
+    )
+    said = location(post(web, "/settings/notify/test", "ref=email:me"))
+    assert "email:me: couldn't send, the server refused" in said
+    assert "Sent a test to telegram:main. Sent a test to slack:desk." in location(
+        post(web, "/settings/notify/test", "")
+    )
+    assert sent == ["slack:desk", "email:me", None]
+
+    journal.record(
+        "notify_failed",
+        {"kind": "test", "ref": "email:me", "error": "token=abcdefghijklmnopqrstuvwxyz123456"},
+    )
+    journal.record("notify_sent", {"kind": "fills", "ref": "slack:desk", "title": "Filled: AAPL"})
+    page = get(web, "/settings/notify").body
+    assert "Recent" in page and "Filled: AAPL" in page and "failed:" in page
+    assert "abcdefghijklmnopqrstuvwxyz123456" not in page
+    assert "k3y" not in page  # the login key is never in a link
+    assert "/settings/notify" in get(web, "/settings").body
+    assert "Notifications</a>" in get(web, "/settings/automation").body
+
+
+def test_a_send_test_that_raises_is_shown_not_crashed(tmp_path):
+    web, _, _ = app(tmp_path)
+    path = tmp_path / "automation.toml"
+    path.write_text('[[notify]]\nref = "slack:desk"\n')
+    web.automation_path = str(path)
+
+    def broken(ref):
+        raise ValueError("bad file")
+
+    web.notify_test = broken
+    assert "Not sent: bad file" in location(post(web, "/settings/notify/test", "ref=slack:desk"))

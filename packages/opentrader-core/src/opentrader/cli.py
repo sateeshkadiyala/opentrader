@@ -1,7 +1,7 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
 `rules`, `playbooks`, `skills`, `desks`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
-commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs` and `inbox` for work done
-while nobody is watching."""
+commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs`, `inbox`, `brief` and
+`notify` for work done while nobody is watching."""
 
 from __future__ import annotations
 
@@ -118,7 +118,8 @@ from .triggers import (
     morning_brief,
     parse_call,
 )
-from .triggers.config import LATE_START
+from .triggers.alerts import Outbox, describe_alerts, safe_error, send_safely
+from .triggers.config import ALERT_KINDS, LATE_START, Notify
 from .triggers.notify import PlaceTicket, drifted
 from .triggers.tradingview import WEBHOOK_PATH
 
@@ -697,6 +698,11 @@ def _ask(field: AuthField) -> str:
 
 def _usage(parsed: ConnectorRef, connector: Any) -> str:
     ports = connector.descriptor.ports
+    if ports == {Port.NOTIFIER}:
+        return (
+            f'a [[notify]] entry with ref = "{parsed}" in automation.toml, then '
+            f"`opentrader notify test {parsed}`"
+        )
     if Port.SIGNALS in ports:
         return f"`opentrader chats {parsed}` to find chat ids, then a [[sources]] entry for it"
     flag = "--broker" if Port.BROKER in ports else "--data"
@@ -1234,6 +1240,29 @@ def _doctor_desk(team: DeskConfig, lead: str, check: Checkup, skip_model: bool) 
             checked.add(model)
 
 
+def _doctor_notify(path: Path, check: Checkup) -> None:
+    """Each [[notify]] destination: installed, its keys found, and its connector's own check
+    (a Slack webhook's form only; a bot's login; an email server's login). Nothing is sent:
+    `opentrader notify test` does that when asked."""
+    if not path.exists():
+        return
+    try:
+        config = AutomationConfig.load(path)
+    except (ValueError, OSError) as exc:
+        check.fail(f"automation file {path}: {exc}")
+        return
+    if not config.notifiers:
+        return
+    connectors = connector_registry()
+    quiet = check.echo is not print
+    for n in config.notifiers:
+        check.note(f"notify {n.ref}, to {n.where()}")
+        if not check_connector(connectors, n.ref, check.note if quiet else print):
+            check.fail(f"notify {n.ref} did not pass its check; nothing is sent there")
+            continue
+        check.ok(f"notify {n.ref} ready for {describe_alerts(n.alerts)} (no message sent)")
+
+
 def doctor(
     model: str | None,
     data_ref: str | None,
@@ -1247,11 +1276,13 @@ def doctor(
     check: Checkup | None = None,
     reviewer_model: str | None = None,
     desk_name: str | None = None,
+    automation: str | None = None,
 ) -> int:
     """Check every piece a chat needs, with real calls, before money depends on it. The
     web UI passes a quiet `check` and reads its lines. `reviewer_model` is `--reviewer`'s
     model, in place of risk.toml's [reviewer] one. `desk_name` (`--desk`) also checks the
-    desk's file and each of its roles' models."""
+    desk's file and each of its roles' models. `automation` (`--config`) is the file whose
+    [[notify]] destinations are checked, without sending them anything."""
     check = check or Checkup()
     check.note("opentrader doctor")
     limits = RiskLimits()
@@ -1339,6 +1370,8 @@ def doctor(
     elif reviewer:
         check.note(f"reviewer {reviewer} ({limits.reviewer_mode} mode)")
         _doctor_reviewer(reviewer, check, timeout=limits.reviewer_timeout_seconds)
+    if automation:
+        _doctor_notify(Path(automation).expanduser(), check)
     if check.failed:
         check.note(f"{check.failed} problem{'s' if check.failed > 1 else ''} found")
         return 1
@@ -1703,6 +1736,14 @@ def summarize(event: JournalEvent) -> str:
         if event.kind == "notice_closed":
             return f"message updated: {p.get('status', '?')}"
         return f"refused a tap from {p.get('sender', '?')} on {p.get('ref', '?')}"
+    if event.kind in ("notify_sent", "notify_failed"):
+        what = NOTIFY_WORDS.get(str(p.get("kind")), str(p.get("kind", "a message")))
+        many = f" ({p['combined']} in one message)" if p.get("combined") else ""
+        if event.kind == "notify_sent":
+            return f"{what} sent to {p.get('ref', '?')}{many}"
+        tries = f" (try {p['tries']})" if p.get("tries") else ""
+        error = str(p.get("error") or "")[:120]
+        return f"{what} to {p.get('ref', '?')} failed{tries}: {error}"
     if event.kind in ("brief_sent", "brief_failed"):
         if event.kind == "brief_sent":
             return f"morning brief sent to {p.get('ref', '?')}"
@@ -1735,6 +1776,17 @@ def summarize(event: JournalEvent) -> str:
         calls = ", ".join(c["name"] for c in p["tool_calls"])
         return f"called {calls}" if calls else (p.get("text") or "")[:80]
     return json.dumps(p, default=str)[:100]
+
+
+NOTIFY_WORDS = {
+    "tickets": "ticket alert",
+    "fills": "fill alert",
+    "exits": "stop or target alert",
+    "failures": "failure alert",
+    "halts": "halt alert",
+    "loss_limit": "loss limit alert",
+    "test": "test message",
+}
 
 
 def review_words(p: dict[str, Any]) -> str:
@@ -2524,21 +2576,33 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     automation = Automation(
         journal, config, make_agent, calendar=calendar, feeds=feeds, on_signal=call_arrived
     )
-    notifier = open_notifier(config, feeds)
-    if notifier is False:
+    destinations = open_destinations(config, feeds)
+    if destinations is None:
         return 2
     approvals = None
-    if notifier is not None and config.notify is not None:
+    telegram = next((d for d in destinations if d[0].takes_taps), None)
+    if telegram is not None:
         approvals = Approvals(
             journal,
             inbox,
-            notifier,
-            ref=config.notify.ref,
-            chat=config.notify.chat,
+            telegram[1],
+            ref=telegram[0].ref,
+            chat=telegram[0].chat,
             place=tap_placer(args, journal, inbox),
-            buttons=config.notify.approvals,
+            buttons=telegram[0].approvals,
             clock=lambda: datetime.now(UTC),
         )
+    outbox = None
+    if destinations:
+        outbox = Outbox(
+            journal,
+            inbox,
+            destinations,
+            clock=lambda: datetime.now(UTC),
+            halt_path=halt_path(),
+            ui_url=ui_inbox_url(),
+        )
+    sync = order_sync(args, journal, config)
     server = None
     if args.webhook is not None:
         server = start_webhook(journal_path or "", args.webhook)
@@ -2547,21 +2611,25 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     jobs = ", ".join(j.name for j in config.jobs) or "none"
     for source, _feed in feeds:
         print(f"reading {len(source.chats)} chat(s) from {source.ref}")
-    if approvals is not None and config.notify is not None:
+    if approvals is not None:
         how = "with Approve and Decline buttons" if approvals.buttons else "to read"
-        print(f"sending tickets to {config.notify.ref} {how}")
-        if config.notify.brief is not None:
-            b = config.notify.brief
-            print(f"morning brief at {b.at.strftime('%H:%M')} New York time, {b.days} days")
+        print(f"sending tickets to {approvals.ref} {how}")
+    for n, _notifier in destinations:
+        alerts = ", ".join(k for k in ALERT_KINDS if k in n.alerts) or "no alerts"
+        brief = ""
+        if n.brief is not None:
+            brief = f"; morning brief at {n.brief.at:%H:%M} New York, {n.brief.days} days"
+        print(f"alerts to {n.ref} ({n.where()}): {alerts}{brief}")
     print(f"opentrader run · signals and jobs ({jobs}) · tickets go to the inbox · Ctrl-C stops")
     waiting = len(automation.signals.unhandled())
     if waiting:
         print(f"{waiting} new signal{'s' if waiting > 1 else ''} to look at", flush=True)
     try:
         while True:
-            if approvals is not None:  # before the agent runs, which can be slow
-                notify_pass(args, journal, inbox, config, approvals, calendar)
-            for outcome in automation.run_once():
+            if outbox is not None:  # before the agent runs, which can be slow
+                notify_pass(args, journal, inbox, config, approvals, calendar, outbox, sync)
+            outcomes = automation.run_once()
+            for outcome in outcomes:
                 stamp = datetime.now().strftime("%H:%M:%S")
                 if outcome.error:
                     print(f"{stamp}  {outcome.origin}: failed, {outcome.error}")
@@ -2575,17 +2643,61 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
                         f"{stamp}  {outcome.origin}: no order, and the model gave no reason "
                         "(`opentrader journal --all` shows what it did)"
                     )
-            if approvals is not None:
-                notify_pass(args, journal, inbox, config, approvals, calendar)
+            if outbox is not None:
+                outbox.saw(outcomes)
+                notify_pass(args, journal, inbox, config, approvals, calendar, outbox, sync)
             if args.once:
                 return 0
             clock.sleep(max(args.every, 1))
     except KeyboardInterrupt:
         print("\nstopped; a signal cut off midway is looked at again on the next run")
         return 0
+    except Exception as exc:
+        # the loop itself broke: say so where the user will see it, then stop as before
+        if outbox is not None:
+            for line in outbox.loop_failed(f"{type(exc).__name__}: {exc}"):
+                print(line, flush=True)
+        raise
     finally:
         if server is not None:
             server.stop()
+
+
+UI_PORT_ENV = "OPENTRADER_UI_PORT"  # set by `opentrader ui` for the loop it starts
+SYNC_EVERY = 60.0  # seconds between order syncs, for fill alerts
+
+
+def ui_inbox_url() -> str | None:
+    """The web UI's inbox, when the UI started this loop and so its port is known. Never
+    the login key: the link opens the inbox in a browser that is already signed in."""
+    port = os.environ.get(UI_PORT_ENV, "")
+    return f"http://127.0.0.1:{port}/inbox" if port.isdigit() and port != "0" else None
+
+
+def order_sync(
+    args: argparse.Namespace, journal: Journal, config: AutomationConfig
+) -> Callable[[], None] | None:
+    """When a destination wants fills or exits: a call that asks the broker what filled
+    since the last call (stops and targets fill while nobody is watching), at most once a
+    minute. None when no destination wants them."""
+    if not any(n.alerts & {"fills", "exits"} for n in config.notifiers):
+        return None
+    gate: list[OrderGate | None] = []
+    last = [0.0]
+
+    def sync() -> None:
+        if clock.monotonic() - last[0] < SYNC_EVERY and last[0]:
+            return
+        last[0] = clock.monotonic()
+        if not gate:
+            data, broker = open_connectors(
+                args.data, args.data_dir, _path(args.paper_state), args.broker
+            )
+            gate.append(OrderGate(broker, data, journal) if broker and data else None)
+        if gate[0] is not None:
+            gate[0].sync()
+
+    return sync
 
 
 def notify_pass(
@@ -2593,37 +2705,39 @@ def notify_pass(
     journal: Journal,
     inbox: Inbox,
     config: AutomationConfig,
-    approvals: Approvals,
+    approvals: Approvals | None,
     calendar: MarketCalendar,
+    outbox: Outbox | None = None,
+    sync: Callable[[], None] | None = None,
 ) -> None:
-    """Send new tickets, act on taps, and send the morning brief when it is due."""
+    """Act on taps and send Telegram's tickets, send the other alerts, and the morning
+    brief where it is due. Nothing here may stop the run: each failure is a line."""
     stamp = datetime.now().strftime("%H:%M:%S")
+    if approvals is not None:
+        try:
+            for line in approvals.run_once():
+                print(f"{stamp}  {line}", flush=True)
+        except Exception as exc:  # the chat app being down must not stop the run
+            error = safe_error(f"{type(exc).__name__}: {exc}")
+            print(f"{stamp}  {approvals.ref}: failed, {error}", flush=True)
+    if outbox is None and approvals is not None and config.notify is not None:
+        # called with Telegram only (an older caller): its brief, as before
+        outbox = Outbox(journal, inbox, [(config.notify, approvals.notifier)], clock=journal.clock)
+    if outbox is None:
+        return
+    if sync is not None:
+        try:
+            sync()
+        except Exception as exc:  # the broker being down must not stop the alerts
+            error = safe_error(f"{type(exc).__name__}: {exc}")
+            print(f"{stamp}  couldn't check for fills: {error}", flush=True)
     try:
-        for line in approvals.run_once():
-            print(f"{stamp}  {line}", flush=True)
-    except Exception as exc:  # the chat app being down must not stop the run
-        print(f"{stamp}  {approvals.ref}: failed, {type(exc).__name__}: {exc}", flush=True)
-    brief = config.notify.brief if config.notify else None
-    if brief is None:
-        return
-    now = datetime.now(UTC)
-    sent = journal.events(kind="brief_sent", newest_first=True, limit=1)
-    if not brief.due(now, sent[0].ts if sent else None, calendar):
-        return
-    # a failed send is tried again on later passes while the start window lasts, 3 times
-    if journal.count("brief_failed", since=brief.scheduled_for(now, calendar)) >= 3:
-        return
-    try:
-        result = approvals.notifier.send(build_brief(args, journal, inbox))
-        error = result.error if not result.ok else None
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-    journal.record(
-        "brief_failed" if error else "brief_sent", {"ref": approvals.ref, "error": error}
-    )
-    print(
-        f"{stamp}  morning brief: " + (f"couldn't send, {error}" if error else "sent"), flush=True
-    )
+        lines = outbox.run_once()
+        lines += outbox.briefs(calendar, lambda: build_brief(args, journal, inbox))
+    except Exception as exc:  # a bug here must not stop the run either
+        lines = [f"alerts: failed, {safe_error(f'{type(exc).__name__}: {exc}')}"]
+    for line in lines:
+        print(f"{stamp}  {line}", flush=True)
 
 
 def list_jobs(config_path: str, journal_path: str | None) -> int:
@@ -2643,12 +2757,15 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
     for source in config.sources:
         who = f", only {', '.join(sorted(source.authors))}" if source.authors else ""
         print(f"  reads {', '.join(sorted(source.chats))} from {source.ref}{who}")
-    if config.notify is not None:
-        n = config.notify
-        how = "with Approve and Decline buttons" if n.approvals else "without buttons"
-        print(f"  sends tickets to chat {n.chat} on {n.ref} {how}")
+    for n in config.notifiers:
+        if n.takes_taps:
+            how = "with Approve and Decline buttons" if n.approvals else "without buttons"
+            print(f"  sends tickets to chat {n.chat} on {n.ref} {how}")
+        others = n.alerts - {"tickets"} if n.takes_taps else n.alerts
+        if others:
+            print(f"  sends {', '.join(k for k in ALERT_KINDS if k in others)} to {n.ref}")
         if n.brief is not None:
-            print(f"  morning brief: {n.brief.at:%H:%M} New York, {n.brief.days} days")
+            print(f"  morning brief to {n.ref}: {n.brief.at:%H:%M} New York, {n.brief.days} days")
     if not config.jobs:
         print("  no jobs")
         return 0
@@ -2785,24 +2902,33 @@ def open_feeds(config: AutomationConfig) -> list[tuple[Any, Any]] | None:
     return feeds
 
 
-def open_notifier(config: AutomationConfig, feeds: list[tuple[Any, Any]]) -> Any:
-    """The `[notify]` connector, or None when there is none. False when it can't open."""
-    notify = config.notify
-    if notify is None:
-        return None
-    notifier = next((feed for source, feed in feeds if source.ref == notify.ref), None)
+def open_destination(n: Notify, feeds: Sequence[tuple[Any, Any]] = ()) -> Notifier:
+    """The notifier for one [[notify]] destination. Telegram's bot is the source's own feed
+    when it also reads a group: one getUpdates stream carries both messages and taps."""
+    notifier = None
+    if n.connector == "telegram":
+        notifier = next((feed for source, feed in feeds if source.ref == n.ref), None)
     if notifier is None:
-        try:
-            notifier = _open(
-                connector_registry(), notify.ref, {}, chats=[], notify_chat=notify.chat
-            )
-        except Exception as exc:
-            print(f"error: can't open {notify.ref} for [notify]: {exc}", file=sys.stderr)
-            return False
+        notifier = _open(connector_registry(), n.ref, {}, chats=[], **n.context())
     if not isinstance(notifier, Notifier):
-        print(f"error: {notify.ref} can't send messages; [notify] needs a bot", file=sys.stderr)
-        return False
+        raise ConnectorError(f"{n.ref} can't send messages; [[notify]] needs a connector that can")
     return notifier
+
+
+def open_destinations(
+    config: AutomationConfig, feeds: Sequence[tuple[Any, Any]] = ()
+) -> list[tuple[Notify, Notifier]] | None:
+    """Every [[notify]] destination, opened. None (and an error) when one can't be: better
+    to stop at the start than to find out from a silent phone."""
+    out = []
+    for n in config.notifiers:
+        try:
+            out.append((n, open_destination(n, feeds)))
+        except Exception as exc:
+            error = safe_error(str(exc))
+            print(f"error: can't open {n.ref} for [[notify]]: {error}", file=sys.stderr)
+            return None
+    return out
 
 
 def build_brief(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Any:
@@ -2844,17 +2970,102 @@ def show_brief(args: argparse.Namespace, journal_path: str | None) -> int:
     config = _load_automation(Path(args.config).expanduser())
     if config is None:
         return 2
-    if config.notify is None:
-        print("error: --send needs a [notify] section in the automation file", file=sys.stderr)
+    wanted = [n for n in config.notifiers if n.brief is not None]
+    if not wanted:
+        print(
+            "error: --send needs a [[notify]] destination with a brief time in the automation file",
+            file=sys.stderr,
+        )
         return 2
-    notifier = open_notifier(config, [])
-    if not notifier:
+    status = 0
+    for n in wanted:
+        try:
+            notifier = open_destination(n)
+        except Exception as exc:
+            print(f"error: can't open {n.ref}: {safe_error(str(exc))}", file=sys.stderr)
+            status = 1
+            continue
+        error = send_safely(notifier, brief)
+        journal.record("brief_failed" if error else "brief_sent", {"ref": n.ref, "error": error})
+        if error:
+            print(f"error: couldn't send it to {n.ref}: {error}", file=sys.stderr)
+            status = 1
+        else:
+            print(f"sent to {n.ref}")
+    return status
+
+
+def notify_test_message(n: Notify) -> Any:
+    from .core.ports import Notification
+
+    brief = f" and the morning brief at {n.brief.at:%H:%M} New York time" if n.brief else ""
+    return Notification(
+        "Test from opentrader",
+        f"If you can read this, {n.ref} works. It gets {describe_alerts(n.alerts)}{brief}. "
+        "Nothing to do.",
+        link=ui_inbox_url(),
+    )
+
+
+def send_tests(
+    config: AutomationConfig, journal: Journal, ref: str | None = None
+) -> list[tuple[str, str | None]]:
+    """A test message to each destination, or to the one `ref` names: (ref, error or
+    None). Journaled like any alert, as kind "test"."""
+    results = []
+    for n in config.notifiers:
+        if ref is not None and n.ref != ref:
+            continue
+        try:
+            notifier = open_destination(n)
+        except Exception as exc:
+            error: str | None = safe_error(f"can't open it: {exc}")
+        else:
+            error = send_safely(notifier, notify_test_message(n))
+        payload = {"kind": "test", "ref": n.ref, "key": f"test:{journal.clock():%Y%m%d%H%M%S}"}
+        if error:
+            journal.record("notify_failed", payload | {"error": error})
+        else:
+            journal.record("notify_sent", payload | {"title": "Test from opentrader"})
+        results.append((n.ref, error))
+    return results
+
+
+def notify_command(args: argparse.Namespace, journal_path: str | None) -> int:
+    path = Path(args.config).expanduser()
+    config = _load_automation(path)
+    if config is None:
         return 2
-    sent = notifier.send(brief)
-    if not sent.ok:
-        print(f"error: couldn't send it: {sent.error}", file=sys.stderr)
-        return 1
-    print(f"sent to {config.notify.ref}")
+    if not config.notifiers:
+        print(f"no [[notify]] destinations in {path}; see the README's Notifications section")
+        return 0 if args.notify_command != "test" else 2
+    if args.notify_command == "test":
+        if args.ref and args.ref not in {n.ref for n in config.notifiers}:
+            print(f"error: no [[notify]] destination {args.ref} in {path}", file=sys.stderr)
+            return 2
+        journal = _need_journal(journal_path)
+        if journal is None:
+            return 2
+        status = 0
+        for ref, error in send_tests(config, journal, args.ref):
+            if error:
+                print(f"  {ref}: couldn't send: {error}")
+                status = 1
+            else:
+                print(f"  {ref}: sent a test message")
+        return status
+    print(f"notifications from {path}")
+    for n in config.notifiers:
+        print(f"  {n.ref}, to {n.where()}")
+        print(f"    gets {describe_alerts(n.alerts)}")
+        if n.connector == "telegram" and n.takes_taps:
+            how = "with Approve and Decline buttons" if n.approvals else "without buttons"
+            print(f"    tickets {how}")
+        elif "tickets" in n.alerts:
+            print("    tickets to read; approve them in the web UI or with `opentrader inbox`")
+        if n.brief is not None:
+            print(f"    morning brief at {n.brief.at:%H:%M} New York time, {n.brief.days} days")
+    print("send each a test with: opentrader notify test [REF]")
     return 0
 
 
@@ -3208,15 +3419,22 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
             paper_state=_path(args.paper_state),
             check=check,
             reviewer_model=args.reviewer,
+            automation=str(automation_file),
         )
         return check.lines
+
+    def notify_test(ref: str | None) -> list[tuple[str, str | None]]:
+        """The Notifications page's Send test: the file as it is now, opened afresh."""
+        config = AutomationConfig.load(automation_file)
+        # its own connection: pages run on their own threads
+        return send_tests(config, Journal(journal_path), ref)
 
     def keys() -> list[tuple[str, str, str]]:
         refs = [args.broker, args.data]
         try:
             config = AutomationConfig.load(automation_file)
             refs += [source.ref for source in config.sources]
-            refs += [config.notify.ref] if config.notify else []
+            refs += [n.ref for n in config.notifiers]
         except (ValueError, OSError):
             pass  # the Automation settings page says what's wrong with the file
         return key_status([r for r in refs if r])
@@ -3278,6 +3496,7 @@ def build_ui(args: argparse.Namespace, journal_path: str) -> Any:
         risk_path=Path(risk) if risk else None,
         on_risk_saved=risk_saved,
         doctor=run_doctor,
+        notify_test=notify_test,
         keys=keys,
         trading=trader,
         mcp=mcp_panel,
@@ -3304,6 +3523,8 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         return 2
     server.start()
     if app.runner is not None:
+        # so the loop's ticket alerts can link to this UI's inbox (never with the key)
+        app.runner.env = {**(app.runner.env or {}), UI_PORT_ENV: str(server.port)}
         app.runner.start()
         print("signal loop started: signals become inbox tickets (see Activity in the UI)")
     print(f"opentrader UI at {server.login_url}")
@@ -3490,6 +3711,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     doctor_cmd.add_argument("--reviewer", metavar="MODEL", help="reviewer model to test")
     doctor_cmd.add_argument("--desk", help="also check this desk and each of its roles' models")
+    doctor_cmd.add_argument(
+        "--config", default=str(automation_path()), help="automation TOML, for [[notify]]"
+    )
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
@@ -3643,7 +3867,21 @@ def main(argv: list[str] | None = None) -> int:
     desk_flags(brief_cmd)
     brief_cmd.add_argument("--journal", default=journal_default)
     brief_cmd.add_argument("--config", default=str(automation_path()), help="automation TOML")
-    brief_cmd.add_argument("--send", action="store_true", help="also send it to the [notify] chat")
+    brief_cmd.add_argument(
+        "--send", action="store_true", help="also send it to every [[notify]] with a brief time"
+    )
+    notify_cmd = sub.add_parser(
+        "notify", help="list where alerts go ([[notify]] in automation.toml), or send a test"
+    )
+    notify_cmd.add_argument("--config", default=str(automation_path()), help="automation TOML")
+    notify_cmd.add_argument("--journal", default=journal_default)
+    notify_sub = notify_cmd.add_subparsers(dest="notify_command")
+    notify_sub.add_parser("list", help="each destination and the alerts it gets")
+    notify_test = notify_sub.add_parser("test", help="send a test message to each, or to one")
+    notify_test.add_argument("ref", nargs="?", help="only this destination, such as slack:desk")
+    for cmd in notify_sub.choices.values():  # these also work after the action
+        cmd.add_argument("--config", default=argparse.SUPPRESS)
+        cmd.add_argument("--journal", default=argparse.SUPPRESS)
     jobs_cmd = sub.add_parser("jobs", help="list scheduled jobs from the automation file")
     jobs_cmd.add_argument("--config", default=str(automation_path()))
     jobs_cmd.add_argument("--journal", default=journal_default)
@@ -3725,6 +3963,7 @@ def main(argv: list[str] | None = None) -> int:
             str(Path(args.paper_state).expanduser()) if args.paper_state else None,
             reviewer_model=args.reviewer,
             desk_name=args.desk,
+            automation=args.config,
         )
     if args.command == "halt":
         return halt()
@@ -3751,8 +3990,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_backtest_cmd(args)
     if args.command == "parse":
         return show_parse(args.text)
-    if args.command in ("signal", "alerts", "run", "jobs", "inbox", "brief", "ui"):
+    if args.command in ("signal", "alerts", "run", "jobs", "inbox", "brief", "ui", "notify"):
         path = _path(args.journal)
+        if args.command == "notify":
+            return notify_command(args, path)
         if args.command == "ui":
             return serve_ui(args, path)
         if args.command == "brief":

@@ -20,6 +20,7 @@ from ..core.models import Account, Position, Quote
 from ..core.options import describe_contract, multiplier
 from ..core.ports import Action, Notification, Notifier, Reply, ReplyChannel
 from ..governance.calendar import MARKET_TZ, MarketCalendar
+from ..governance.live import is_live_ref
 from ..journal import Journal
 from ..journal.results import trade_results
 from .inbox import Inbox, InboxItem
@@ -30,6 +31,12 @@ SEND_TRIES = 3
 # (ticket, who approved) -> what happened, in a sentence the user reads in the chat
 # place(item, by, live_ok=False): live_ok says the user confirmed a live (real-money) order
 PlaceTicket = Callable[..., str]
+
+
+LIVE_NOTE = (
+    "Real money: this is a live order. Approve it in the terminal "
+    "(`opentrader inbox approve {ticket}`) or in the web UI with the Real money box ticked."
+)
 
 
 def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
@@ -52,6 +59,9 @@ def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
         lines.append(item.review.describe())
     expires = item.expires_at.astimezone(MARKET_TZ).strftime("%H:%M")
     lines.append(f"Expires at {expires} New York time. Approving checks it again first.")
+    if is_live_ref(i.account_ref):
+        # a tap never places a live order (see tap_placer); say so before anyone tries
+        lines.append(LIVE_NOTE.format(ticket=item.ticket_id))
     actions = (
         (
             Action("Approve", f"approve:{item.ticket_id}"),
@@ -61,6 +71,21 @@ def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
         else ()
     )
     return Notification(f"Ticket {item.ticket_id}", "\n".join(lines), "action", actions)
+
+
+def ticket_alert(item: InboxItem, ui_url: str | None = None) -> Notification:
+    """A ticket for a destination with no buttons (Discord, Slack, email): what it is, and
+    where to approve it. `ui_url` is the web UI's inbox, without the login key."""
+    notice = ticket_notice(item, buttons=False)
+    live = is_live_ref(item.intent.account_ref)
+    where = f"the web UI inbox ({ui_url})" if ui_url else "the web UI inbox (`opentrader ui`)"
+    how = (
+        ""
+        if live  # the body already says how, with the Real money box
+        else f"\nApprove or decline it in {where}, or with `opentrader inbox`."
+    )
+    title = f"Ticket {item.ticket_id} waiting" + (" (live, real money)" if live else "")
+    return Notification(title, notice.body + how, "action", link=ui_url)
 
 
 def drifted(queued: Decimal | None, now: Decimal | None) -> str | None:
