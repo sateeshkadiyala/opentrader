@@ -175,6 +175,22 @@ def test_parse_call_skips_unclear_crypto_calls(text, crypto):
 
 
 @pytest.mark.parametrize(
+    ("text", "crypto"),
+    [
+        ("SELL BTC/USD @ 105k", False),
+        ("BUY BTC/USD @ 105k sl 100K tp 110k/115k", False),
+        ("long BTC 104.5K stop 98.5k", True),
+        ("BUY NVDA 1.2k", False),
+    ],
+)
+def test_prices_written_in_thousands_are_not_read_as_dollars(text, crypto):
+    """"105k" is not a price of 105: a sell limit there would sell at once."""
+    call = parse_call(text, NOW, crypto=crypto)
+    assert call is not None
+    assert (call.entry, call.stop, call.targets) == (None, None, ())
+
+
+@pytest.mark.parametrize(
     ("text", "symbol", "entry"),
     [
         ("BUY $AAPL, up $5 today", "AAPL", None),  # $5 is a price, never a ticker

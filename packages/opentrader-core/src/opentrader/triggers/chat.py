@@ -54,7 +54,9 @@ def _amount(grouped: str) -> str:
 _AMOUNT = _amount(r"\d{1,2}(?:,\d{3})+(?:\.\d+)?|\d{3}(?:,\d{3}){2,}(?:\.\d+)?")
 # a coin's price is often six figures (105,000), so in a crypto call any grouping is one price
 _CRYPTO_AMOUNT = _amount(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?")
-_UNIT = r"\s?(?:%|x\b)"  # "stop 2%", "target 2x": not prices
+# "stop 2%", "target 2x": not prices. Nor is "105k": thousands, never read as 105 (a limit
+# 1,000 times off would sell at once)
+_UNIT = r"\s?(?:%|(?i:[xk])\b)"
 # what may sit between a keyword and its price: "stop below 208", "target: at 230"
 _LEAD = r"(?:\s*(?:(?:below|under|above|near|at|of)\b|[@:]))*\s*"
 
