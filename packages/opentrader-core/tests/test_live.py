@@ -13,7 +13,14 @@ import pytest
 from opentrader import cli
 from opentrader.builtin import PaperBroker
 from opentrader.core import Instrument, OrderIntent, OrderStatus, Quote, Side
-from opentrader.governance import LiveAccounts, OrderGate, StandingRules, is_live_ref, trade_tools
+from opentrader.governance import (
+    LiveAccounts,
+    OrderGate,
+    RiskLimits,
+    StandingRules,
+    is_live_ref,
+    trade_tools,
+)
 from opentrader.journal import Journal
 from opentrader.triggers.inbox import Inbox
 
@@ -90,7 +97,8 @@ def test_a_different_login_under_the_same_ref_is_refused():
 
 
 def test_the_accounts_caps_tighten_risk_toml_and_sizing():
-    gate, journal, _ = setup()
+    # no closed-market cushion: the sizes below are exact at any hour
+    gate, journal, _ = setup(limits=RiskLimits(market_gap_pct=D(0)))
     LiveAccounts(journal).enable(REF, "N1", max_order_notional=D(1000), max_orders_per_day=1)
     big = gate.propose(buy("20"))  # $2,000 against the account's $1,000 cap
     assert big.outcome == "blocked" and "$1,000.00 per-order limit" in big.message

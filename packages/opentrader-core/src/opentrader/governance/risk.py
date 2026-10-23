@@ -56,7 +56,11 @@ HARD_LIMITS: dict[str, Decimal] = {
     "max_options_pct": Decimal("100"),
     "option_price_band_pct": Decimal("50"),
     "max_crypto_pct": Decimal("100"),
+    "max_spread_pct": Decimal("50"),
 }
+# Limits where a higher value is the stricter one, so tightening keeps the higher.
+HIGHER_IS_STRICTER = frozenset({"market_gap_pct"})
+MAX_MARKET_GAP_PCT = Decimal("100")
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,11 @@ class RiskLimits:
     price_band_pct: Decimal = Decimal("5")  # limit price distance from the latest quote
     check_quote_age: bool = True  # while the market is open, refuse to price off an old quote
     max_quote_age_minutes: int = 15
+    # Market orders: refused when the bid/ask spread is wider than this (% of the midpoint),
+    # and, placed while the regular session is closed, checked as if the price had moved
+    # market_gap_pct against you by the open, where they fill.
+    max_spread_pct: Decimal = Decimal("2")
+    market_gap_pct: Decimal = Decimal("5")
     max_risk_per_trade_pct: Decimal = Decimal("2")  # of equity, lost if the stop-loss is hit
     require_stop_loss: bool = False  # refuse buys that come without a stop-loss
     # Options, once "option" is in asset_classes:
@@ -95,6 +104,8 @@ class RiskLimits:
         for name, cap in HARD_LIMITS.items():
             if getattr(self, name) > cap:
                 raise ValueError(f"{name} can be at most {cap} (a hard limit)")
+        if self.market_gap_pct > MAX_MARKET_GAP_PCT:
+            raise ValueError(f"market_gap_pct can be at most {MAX_MARKET_GAP_PCT}")
         if self.reviewer_mode not in REVIEWER_MODES:
             raise ValueError("reviewer mode must be advise or block")
         if self.reviewer_model and not REVIEWER_MODEL.match(self.reviewer_model):
@@ -187,6 +198,8 @@ class RiskLimits:
                 values[f.name] = mine and theirs
             elif isinstance(mine, bool):
                 values[f.name] = mine or theirs
+            elif f.name in HIGHER_IS_STRICTER:
+                values[f.name] = max(mine, theirs)
             elif isinstance(mine, Decimal | int):
                 values[f.name] = min(mine, theirs)
             elif f.name == "asset_classes":
@@ -279,6 +292,7 @@ class RiskContext:
     live: Any = None  # the account's LiveAccount when live trading is on for it
     leg_quotes: Sequence[Quote | None] = ()  # a spread: each leg's quote, as its legs
     broker_takes_spreads: bool = False  # the broker's `supports_spreads`
+    gap_pct: Decimal = Decimal(0)  # a market order's cushion while the session is closed
 
     @property
     def is_spread(self) -> bool:
@@ -313,9 +327,18 @@ class RiskContext:
 
     @property
     def order_price(self) -> Decimal | None:
+        """The price the checks size the order at: its limit, else the quote it would trade
+        at, a market buy's moved up by `gap_pct` when it waits for the open."""
         if self.intent.limit_price is not None:
             return self.intent.limit_price
-        return self.reference_price
+        ref = self.reference_price
+        if ref is None or not self.gap_pct or self.intent.side is not Side.BUY:
+            return ref
+        return ref * (1 + self.gap_pct / 100)
+
+    def market_order(self) -> bool:
+        i = self.intent
+        return i.order_type is OrderType.MARKET and i.limit_price is None
 
     @property
     def multiplier(self) -> int:
@@ -496,6 +519,8 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult("price", True, f"stop {i.stop_price}, quote {ref}")
     if ctx.is_option and (limit is None or i.order_type is not OrderType.LIMIT):
         return CheckResult("price", False, "options need a limit price; their spreads are wide")
+    if ctx.market_order():
+        return _market_price(ctx, limits, ref)
     if limit is None or ctx.intent.order_type is not OrderType.LIMIT:
         return CheckResult("price", True, f"quote {ref}")
     band = limits.price_band_pct
@@ -550,6 +575,53 @@ def _check_spread_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
             f"net {what} {limit} is {off:.1f}% from the legs' mid {mid} (band {band}%)",
         )
     return CheckResult("price", True, f"net {what} {limit} within {off:.1f}% of the mid {mid}")
+
+
+def _market_price(ctx: RiskContext, limits: RiskLimits, ref: Decimal) -> CheckResult:
+    """A market order trades at whatever the other side shows: refuse one into a wide spread,
+    and say what the checks priced it at."""
+    wide = _wide_spread(ctx, limits)
+    if wide:
+        return CheckResult("price", False, wide)
+    q = ctx.quote
+    buy = ctx.intent.side is Side.BUY
+    side = "ask" if buy else "bid"
+    there = q is not None and (q.ask if buy else q.bid)
+    detail = f"quote {ref}" if there else f"no {side}; priced on the last trade {ref}"
+    if ctx.gap_pct and buy:
+        detail += (
+            f"; the market is closed, so it fills at the open: checked at {ctx.order_price:.2f}, "
+            f"{ctx.gap_pct}% above"
+        )
+    return CheckResult("price", True, detail)
+
+
+def _wide_spread(ctx: RiskContext, limits: RiskLimits) -> str:
+    """Why a market order is refused for its spread, or "" when the spread is fine."""
+    q = ctx.quote
+    if not ctx.market_order() or q is None or not (q.bid and q.ask) or q.bid <= 0:
+        return ""
+    if q.ask < q.bid:
+        return ""
+    mid = (q.bid + q.ask) / 2
+    spread = (q.ask - q.bid) / mid * 100
+    if spread <= limits.max_spread_pct:
+        return ""
+    return (
+        f"the spread is {spread:.1f}% (bid {q.bid}, ask {q.ask}; the limit is "
+        f"{limits.max_spread_pct}%): a market order would pay it, so use a limit order"
+    )
+
+
+def market_gap(ctx: RiskContext, limits: RiskLimits) -> Decimal:
+    """`limits.market_gap_pct` for a stock market order placed while the regular session is
+    closed (it waits for the open, after a night's or a weekend's news), else 0. Crypto never
+    closes; options take limit orders only."""
+    if not ctx.market_order() or ctx.is_crypto or ctx.is_option:
+        return Decimal(0)
+    if MarketCalendar(limits.market_closed_dates).session(ctx.now).open:
+        return Decimal(0)
+    return limits.market_gap_pct
 
 
 def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
@@ -683,6 +755,10 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
     """The most whole shares a buy can be and still pass the sizing checks, priced exactly as
     the checks will price it. `ctx.intent` supplies the symbol, the limit price and the
     stop-loss; its quantity is ignored."""
+    wide = _wide_spread(ctx, limits)
+    if wide:
+        return {"error": wide}
+    ctx = replace(ctx, gap_pct=market_gap(ctx, limits))
     unit = ctx.order_price
     if unit is None or unit <= 0:
         return {"error": "no price for this symbol, so a buy can't be sized"}
@@ -728,7 +804,12 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
         key: shares[binding] if ctx.is_crypto else int(shares[binding]),
         "limited_by": binding,
         "priced_at": unit,
-        "priced_from": "your limit price" if ctx.intent.limit_price else "the live quote",
+        "priced_from": "your limit price"
+        if ctx.intent.limit_price
+        else f"the live quote plus {ctx.gap_pct}%, since the market is closed and it fills at "
+        "the open"
+        if ctx.gap_pct and ctx.intent.side is Side.BUY
+        else "the live quote",
     }
     if ctx.is_option:
         out["contract_multiplier"] = mult
@@ -1256,7 +1337,13 @@ class RiskEngine:
         self.limits = limits
         self.rules = (*BUILTIN_RULES, *extra_rules)
 
+    def priced(self, ctx: RiskContext) -> RiskContext:
+        """`ctx` with the market-order cushion these limits call for, so the checks and the
+        ticket size the order alike."""
+        return replace(ctx, gap_pct=market_gap(ctx, self.limits))
+
     def check(self, ctx: RiskContext) -> RiskReport:
+        ctx = self.priced(ctx)
         results = []
         for rule in self.rules:
             try:
