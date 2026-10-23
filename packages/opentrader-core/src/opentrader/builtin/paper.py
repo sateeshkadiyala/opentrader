@@ -17,6 +17,12 @@ Rules, kept deliberately simple for phase 0:
   past its expiry date settles in cash at its intrinsic value against the stock's price (an
   in-the-money call pays stock minus strike), as one closing order; real exercise and
   assignment deliver shares instead.
+- Spreads (verticals and iron condors, see `core.spreads`): one limit order at a net
+  price, filled whole or not at all once the legs' quotes reach it (legs bought at the ask,
+  sold at the bid), at the net limit. Each leg becomes a position of its own. A short leg a
+  long one covers needs neither shares nor its strike in cash: only what the pair can still
+  lose (the strikes' distance) is set aside, and the long leg can't be sold while that
+  would leave the short one bare.
 - Crypto (BTC/USD): market and limit orders around the clock, in fractions, with no
   brackets and no short selling.
 - No fees or slippage.
@@ -61,6 +67,7 @@ from ..core.models import (
 from ..core.options import multiplier, resolve_instrument
 from ..core.ports import MarketDataPort, Port
 from ..core.serialize import fill_from_json, order_from_json
+from ..core.spreads import analyze, leg_touch, net_natural, pair_shorts
 from ..governance.calendar import MARKET_TZ
 
 try:
@@ -73,6 +80,7 @@ DEFAULT_STARTING_CASH = Decimal("100000")
 
 class PaperBroker:
     mode: Literal["paper", "live"] = "paper"
+    supports_spreads = True  # multi-leg option orders (see core.spreads)
 
     def __init__(
         self,
@@ -118,7 +126,7 @@ class PaperBroker:
     def submit(self, order: ApprovedOrder) -> Order:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("PaperBroker.submit needs an ApprovedOrder from the governance layer")
-        with self._locked([order.intent.instrument]):
+        with self._locked(inst for inst, _, _ in order.intent.leg_orders()):
             return self._submit(order)
 
     def _submit(self, order: ApprovedOrder) -> Order:
@@ -180,9 +188,10 @@ class PaperBroker:
         """What working the resting orders will price: their contracts, and the stock under
         each expired contract held."""
         needs = {
-            o.intent.instrument.symbol: o.intent.instrument
+            inst.symbol: inst
             for o in self._orders.values()
             if o.status is OrderStatus.OPEN
+            for inst, _, _ in o.intent.leg_orders()
         }
         today = self._clock().astimezone(MARKET_TZ).date()
         for symbol in self._positions:
@@ -204,6 +213,8 @@ class PaperBroker:
     # -- simulation ------------------------------------------------------------------
     def _reject_reason(self, intent: Any) -> str | None:
         inst = intent.instrument
+        if intent.legs:
+            return self._spread_reason(intent)
         if inst.asset_class not in (AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO):
             return f"the paper broker doesn't trade {inst.asset_class.value}"
         if inst.asset_class is AssetClass.CRYPTO:
@@ -248,6 +259,8 @@ class PaperBroker:
                     f"cannot sell {qty}; {free} {unit} are free after open sell orders, "
                     "protective stops and covered calls included (no short selling)"
                 )
+            if inst.option is not None:  # a long contract may be what covers a short one
+                return self._fits_after([(inst, Side.SELL, qty, price or Decimal(0))], exclude)
             return None
         if inst.option is None:
             return f"cannot sell {qty}; holding none (no short selling)"
@@ -283,18 +296,25 @@ class PaperBroker:
             (
                 o.intent.limit_price * o.intent.quantity * multiplier(o.intent.instrument)
                 for o in self._open(Side.BUY, exclude)
-                if o.intent.limit_price is not None
+                if o.intent.limit_price is not None  # a debit spread's too: its debit
             ),
             Decimal(0),
         )
-        puts = Decimal(0)
-        for sym, (qty, _) in self._positions.items():
+        pairs, unpaired = pair_shorts({s: q for s, (q, _) in self._positions.items()})
+        puts = sum((p.collateral for p in pairs), Decimal(0))  # what covered shorts can lose
+        for sym, qty in unpaired.items():
             inst = resolve_instrument(sym)
-            if qty < 0 and inst.option is not None and inst.option.right.value == "put":
-                puts += inst.option.strike * multiplier(inst) * -qty
+            if inst.option is not None and inst.option.right.value == "put":
+                puts += inst.option.strike * multiplier(inst) * qty
         for o in self._open(Side.SELL, exclude):
             option = o.intent.instrument.option
-            if (
+            if o.intent.legs:  # a credit spread: what it can lose, unless it closes
+                if self._spread_opens(o.intent):
+                    try:
+                        puts += analyze(o.intent).max_loss
+                    except ValueError:
+                        pass
+            elif (
                 option is not None
                 and option.right.value == "put"
                 and self._held(o.intent.instrument.symbol) <= 0
@@ -308,9 +328,17 @@ class PaperBroker:
         its other leg."""
         groups: dict[str, Decimal] = {}
         covering = Decimal(0)
+        for o in self._orders.values():
+            if o.status is not OrderStatus.OPEN or not o.intent.legs:
+                continue
+            if exclude is not None and o.order_id == exclude.order_id:
+                continue
+            for inst, side, qty in o.intent.leg_orders():  # a resting spread's sold legs
+                if side is Side.SELL and inst.symbol == symbol:
+                    groups[o.order_id] = groups.get(o.order_id, Decimal(0)) + qty
         for o in self._open(Side.SELL):
             key = _group(o)
-            if exclude is not None and key == _group(exclude):
+            if (exclude is not None and key == _group(exclude)) or o.intent.legs:
                 continue
             option = o.intent.instrument.option
             if o.intent.instrument.symbol == symbol:
@@ -322,16 +350,135 @@ class PaperBroker:
                 and self._held(o.intent.instrument.symbol) <= 0
             ):
                 covering += o.intent.quantity * multiplier(o.intent.instrument)
-        for sym, (qty, _) in self._positions.items():
+        # short calls held that no long call covers
+        _, unpaired = pair_shorts({s: q for s, (q, _) in self._positions.items()})
+        for sym, qty in unpaired.items():
             inst = resolve_instrument(sym)
             option = inst.option
-            if qty < 0 and option is not None and option.underlying == symbol:
+            if option is not None and option.underlying == symbol:
                 if option.right.value == "call":
-                    covering += -qty * multiplier(inst)
+                    covering += qty * multiplier(inst)
         return sum(groups.values(), Decimal(0)) + covering
+
+    # -- spreads ---------------------------------------------------------------------
+    def _spread_opens(self, intent: OrderIntent) -> bool:
+        """Whether a spread opens its legs (any leg not against a position held)."""
+        for inst, side, _ in intent.leg_orders():
+            held = self._held(inst.symbol)
+            if held == 0 or (held > 0) == (side is Side.BUY):
+                return True
+        return False
+
+    def _spread_reason(self, intent: OrderIntent, exclude: Order | None = None) -> str | None:
+        """Why the account can't take this spread (None: it can): a shape that isn't a
+        vertical or an iron condor, legs that would open some positions and close others,
+        or more to close than is free."""
+        try:
+            shape = analyze(intent)
+        except ValueError as exc:
+            return str(exc)
+        legs = intent.leg_orders()
+        closes = [
+            self._held(inst.symbol) != 0 and (self._held(inst.symbol) > 0) != (side is Side.BUY)
+            for inst, side, _ in legs
+        ]
+        if any(closes) and not all(closes):
+            return "a spread opens every leg or closes every leg, not some of each"
+        if all(closes):
+            for inst, side, qty in legs:
+                held = abs(self._held(inst.symbol))
+                busy = (
+                    self._reserved_shares(inst.symbol, exclude=exclude) if side is Side.SELL else 0
+                )
+                if qty > held - busy:
+                    return (
+                        f"cannot {side.value} {qty} of {inst.symbol} to close; {held - busy} free"
+                    )
+        # what it needs in cash: a debit, or what an opening credit spread can lose
+        if intent.side is Side.BUY:
+            need = intent.limit_price * intent.quantity * shape.multiplier
+        else:
+            need = Decimal(0) if all(closes) else shape.max_loss
+        exclude_id = exclude.order_id if exclude is not None else None
+        available = self.cash - self._reserved_cash(exclude=exclude_id)
+        if need > available:
+            return f"insufficient cash: need {need}, have {available}"
+        return None
+
+    def _try_fill_spread(self, order: Order) -> Order:
+        """Fill every leg at once when the legs' quotes reach the net limit, or none."""
+        intent = order.intent
+        quotes = []
+        for leg in intent.legs:
+            try:
+                quotes.append(self._quote(leg.instrument))
+            except Exception:
+                return order  # a leg has no price right now; the order keeps resting
+        prices = [leg_touch(q, leg.side) for leg, q in zip(intent.legs, quotes, strict=True)]
+        natural = net_natural(intent, quotes)
+        limit = intent.limit_price
+        if natural is None or limit is None or any(p is None for p in prices):
+            return order
+        if (natural > limit) if intent.side is Side.BUY else (natural < limit):
+            return order  # not reachable at the quotes yet
+        # Filled at the net limit, as one-leg limits are: the room left goes to the first
+        # bought leg (paying a little more for it), so the legs add up to the limit exactly.
+        slack = (limit - natural) if intent.side is Side.BUY else (natural - limit)
+        leg_prices = [p for p in prices if p is not None]
+        first_buy = next(n for n, leg in enumerate(intent.legs) if leg.side is Side.BUY)
+        leg_prices[first_buy] += slack
+        fills = [
+            (inst, side, qty, price)
+            for (inst, side, qty), price in zip(intent.leg_orders(), leg_prices, strict=True)
+        ]
+        reason = self._spread_reason(intent, exclude=order) or self._fits_after(fills, order)
+        if reason:
+            return dataclasses.replace(
+                order, status=OrderStatus.REJECTED, broker_payload={"reason": reason}
+            )
+        for inst, side, qty, price in fills:
+            self._apply_fill(inst, side, qty, price)
+            self.fills.append(Fill(order.order_id, inst, side, qty, price, self._clock()))
+        return dataclasses.replace(
+            order,
+            status=OrderStatus.FILLED,
+            filled_quantity=intent.quantity,
+            avg_fill_price=limit,
+            leg_prices=tuple(leg_prices),
+        )
+
+    def _fits_after(
+        self, fills: list[tuple[Instrument, Side, Decimal, Decimal]], exclude: Order | None
+    ) -> str | None:
+        """Why the account couldn't carry these fills (None: it could): after them, the cash
+        set aside (debits, put strikes, what covered spreads can lose) must still be held,
+        and so must the shares behind every short call no long call covers."""
+        cash, positions = self.cash, dict(self._positions)
+        exclude_id = exclude.order_id if exclude is not None else None
+        try:
+            for inst, side, qty, price in fills:
+                self._apply_fill(inst, side, qty, price)
+            short = self._reserved_cash(exclude=exclude_id) - self.cash
+            if short > 0:
+                return (
+                    f"insufficient cash: {short} more is needed to cover what the options held "
+                    "could lose"
+                )
+            for underlying in {i.option.underlying for i, _, _, _ in fills if i.option}:
+                free = self._held(underlying) - self._reserved_shares(underlying, exclude=exclude)
+                if free < 0:
+                    return (
+                        f"it would leave short {underlying} calls without the shares or long "
+                        "calls that cover them (naked calls are not allowed)"
+                    )
+            return None
+        finally:
+            self.cash, self._positions = cash, positions
 
     def _try_fill(self, order: Order) -> Order:
         intent = order.intent
+        if intent.legs:
+            return self._try_fill_spread(order)
         try:
             quote = self._quote(intent.instrument)
         except Exception:
@@ -476,7 +623,8 @@ class PaperBroker:
                 (
                     o
                     for o in self._orders.values()
-                    if o.intent.instrument.symbol == symbol and o.status is OrderStatus.FILLED
+                    if o.status is OrderStatus.FILLED
+                    and any(i.symbol == symbol for i, _, _ in o.intent.leg_orders())
                 ),
                 key=lambda o: o.submitted_at or datetime.min.replace(tzinfo=UTC),
                 default=None,

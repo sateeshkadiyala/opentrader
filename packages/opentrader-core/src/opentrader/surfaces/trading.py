@@ -24,8 +24,9 @@ from datetime import UTC, date, datetime
 from decimal import ROUND_FLOOR, Decimal
 
 from ..core.models import AssetClass, Instrument, Order, OrderIntent, OrderStatus, Side
-from ..core.options import OptionQuote, OptionsDataPort, describe_contract
+from ..core.options import OptionQuote, OptionsDataPort
 from ..core.ports import MarketDataPort
+from ..core.spreads import describe_intent, limit_words
 from ..governance.calendar import MARKET_TZ
 from ..governance.gate import OrderGate, Ticket
 from ..governance.reviewer import Review
@@ -210,7 +211,7 @@ class UiTrader:
         gate.standing = None  # the user's own click, never a rule's
         gate.approver = approve
         gate.approved_by = "web:local"
-        symbol = describe_contract(intent.instrument)
+        symbol = describe_intent(intent)
         try:
             result = gate.propose(intent, replacing=cancel_first, reviewed=reviewed)
         except Exception as exc:
@@ -313,12 +314,12 @@ def _order_text(o: Order) -> str:
     how = (
         f"stop {i.stop_price}"
         if i.stop_price is not None
-        else f"limit {i.limit_price}"
+        else limit_words(i)
         if i.limit_price is not None
         else "market"
     )
     qty = f"{(i.quantity - o.filled_quantity).normalize():f}"
-    return f"{i.side.value} {qty} {describe_contract(i.instrument)} {how}"
+    return f"{i.side.value} {qty} {describe_intent(i)} {how}"
 
 
 def _words(name: str) -> str:

@@ -312,6 +312,40 @@ delayed). On Alpaca, your account's options level also applies, and Alpaca handl
 and assignment. The paper simulator settles a contract after its expiry date in cash, at its
 intrinsic value against the stock price. Real exercise and assignment deliver shares instead.
 
+### Spreads
+
+A vertical spread or an iron condor is one ticket: every leg fills together at one net price,
+or none does. Ask the agent things like "buy the AAPL Nov 190/200 call spread for 1.60" or
+"sell a 170/180/200/210 iron condor for at least 2.20"; it uses `propose_option_spread` with
+the contracts bought, the contracts sold, how many spreads and the net price.
+
+- A vertical is a call bought and a call sold (or two puts), same expiry, different strikes,
+  one contract each. Buying the dearer leg (the lower call, the higher put) is a debit spread,
+  which can lose the debit: 1.60 on a 190/200 call spread is $160 a spread. Otherwise it is a
+  credit spread, which can lose the width less the credit: 10 - 1.70 = $830 a spread.
+- An iron condor sells a put spread below a call spread for a credit. It can lose the wider
+  wing less the credit, since the price can end past one wing only.
+- To close one, propose the same contracts the other way round: a debit spread closes for a
+  credit, an iron condor as a reverse iron condor for a debit. A spread opens every leg or
+  closes every leg; one that would do some of each is refused.
+
+The checks treat a spread by what it can lose: its max loss counts against
+`max_risk_per_trade_pct`, `max_order_notional`, `max_position_pct`, buying power and, with
+spreads held or open, `max_options_pct`. The net limit is checked against the legs' mid
+prices netted, within `option_price_band_pct`. Each short leg is covered by the order's own
+long leg, so a spread needs no shares or cash-secured strike and `allow_covered_options` doesn't
+apply to it. Once filled, the legs are positions of their own, and a long leg that covers a
+short one can't be sold alone unless shares (for a call) or cash (for a put) would cover the
+short. Closing a spread skips the sizing checks, as any order that only reduces does.
+
+The ticket, the inbox and notifications show the legs, the net debit or credit, and the max
+loss and gain at expiry. Results score each leg as its own contract, so the legs' P&L add up
+to the spread's. The paper simulator fills a spread when the legs' quotes reach the net limit
+(legs bought at the ask, sold at the bid), at the limit, and sets aside only what a credit
+spread can lose. Alpaca takes spreads as one multi-leg order (it needs options level 3 on your
+account). The Schwab and Interactive Brokers connectors don't take spreads yet, so the checks
+block them there.
+
 ## Crypto
 
 Crypto is off until you allow it in `~/.opentrader/risk.toml`:

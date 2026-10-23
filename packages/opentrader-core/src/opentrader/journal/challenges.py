@@ -22,11 +22,13 @@ Challenges are for paper accounts only: callers refuse a live one.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
 from decimal import Decimal
 from typing import Any
 
+from ..core.serialize import intent_from_json
+from ..core.spreads import analyze, describe_intent
 from ..governance.calendar import MARKET_TZ
 from .results import ZERO, Summary, Trade, summarize, trade_results
 from .sqlite import Journal, JournalEvent
@@ -295,6 +297,38 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
         if filled <= 0:
             continue
         intent = order["intent"]
+        oid = fill.order_id or ""
+        if intent.get("legs"):  # a spread: its legs are held, its max loss is what it risks
+            opened_any = False
+            for leg in fill.payload.get("legs") or []:
+                sym, n = leg["symbol"], Decimal(str(leg["quantity"]))
+                before = held[sym]
+                held[sym] += n if leg["side"] == "buy" else -n
+                opened_any |= abs(held[sym]) > abs(before)
+            if fill.ts < c.started_at or not opened_any or oid in seen:
+                continue
+            seen.add(oid)
+            when = fill.ts.astimezone(MARKET_TZ)
+            day = f"{when:%b} {when.day}"
+            spread = intent_from_json(intent)
+            name = describe_intent(spread)
+            if c.playbook and playbooks.get(fill.ticket_id) != c.playbook:
+                used = playbooks.get(fill.ticket_id)
+                how = f"with the {used} playbook" if used else "with no playbook"
+                out.append(f"{day} {name}: opened {how}, not {c.playbook}")
+            try:
+                at_fill = replace(spread, limit_price=Decimal(fill.payload["price"]))
+                risk = analyze(at_fill).max_loss * filled / spread.quantity
+            except ValueError:
+                continue
+            if c.max_risk_pct is not None:
+                pct = risk / c.starting_equity * 100
+                if pct > c.max_risk_pct:
+                    out.append(
+                        f"{day} {name}: risked {pct:.1f}% of the account, over "
+                        f"{c.max_risk_pct.normalize():f}%"
+                    )
+            continue
         instrument = intent["instrument"]
         symbol = instrument["symbol"]
         option = instrument.get("option")

@@ -130,8 +130,22 @@ class Position:
 
 
 @dataclass(frozen=True)
+class OptionLeg:
+    """One contract of a multi-leg option order (a spread): bought or sold, `ratio` contracts
+    for each spread the order trades."""
+
+    instrument: Instrument
+    side: Side
+    ratio: int = 1
+
+
+@dataclass(frozen=True)
 class OrderIntent:
-    """What the agent proposes. It is not an order until governance approves it."""
+    """What the agent proposes. It is not an order until governance approves it.
+
+    A spread is one intent with `legs`: `quantity` counts spreads, `limit_price` is the net
+    price per share, `side` is buy for a net debit and sell for a net credit, and
+    `instrument` is the first leg's contract (see `core.spreads`)."""
 
     account_ref: str
     instrument: Instrument
@@ -147,10 +161,24 @@ class OrderIntent:
     # limit at `take_profit`, and when one of them fills it cancels the other.
     stop_loss: Decimal | None = None
     take_profit: Decimal | None = None
+    legs: tuple[OptionLeg, ...] = ()
 
     def __post_init__(self) -> None:
         if self.quantity <= 0:
             raise ValueError("quantity must be positive; use side for direction")
+        if self.legs:
+            if len(self.legs) < 2:
+                raise ValueError("a multi-leg order needs two legs or more")
+            if any(leg.instrument.option is None for leg in self.legs):
+                raise ValueError("every leg of a spread is an option contract")
+            if any(leg.ratio < 1 for leg in self.legs):
+                raise ValueError("leg ratios are whole numbers, 1 or more")
+            if self.instrument != self.legs[0].instrument:
+                raise ValueError("a spread's instrument is its first leg's contract")
+            if self.order_type is not OrderType.LIMIT or self.limit_price is None:
+                raise ValueError("a spread needs a net limit price")
+            if self.limit_price <= 0:
+                raise ValueError("a spread's net limit is positive; its side says debit or credit")
         needs_limit = self.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT)
         needs_stop = self.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
         if needs_limit != (self.limit_price is not None):
@@ -177,6 +205,17 @@ class OrderIntent:
     def bracketed(self) -> bool:
         return self.stop_loss is not None or self.take_profit is not None
 
+    @property
+    def is_spread(self) -> bool:
+        return bool(self.legs)
+
+    def leg_orders(self) -> tuple[tuple[Instrument, Side, Decimal], ...]:
+        """Each contract this order buys or sells, with how many: its legs for a spread,
+        else just its own instrument."""
+        if not self.legs:
+            return ((self.instrument, self.side, self.quantity),)
+        return tuple((leg.instrument, leg.side, self.quantity * leg.ratio) for leg in self.legs)
+
 
 @dataclass(frozen=True)
 class Order:
@@ -188,6 +227,7 @@ class Order:
     submitted_at: datetime | None = None
     broker_payload: dict[str, Any] = field(default_factory=dict, compare=False)
     parent_id: str | None = None  # set on the stop-loss and take-profit legs of a bracket
+    leg_prices: tuple[Decimal, ...] = ()  # a filled spread: each leg's price, as its legs
 
 
 @dataclass(frozen=True)

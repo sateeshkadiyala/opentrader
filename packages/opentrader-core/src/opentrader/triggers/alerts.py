@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from ..core.ports import Notification, Notifier
+from ..core.serialize import intent_from_json
+from ..core.spreads import describe_intent
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import is_live_ref
 from ..journal import Journal, JournalEvent
@@ -295,6 +297,11 @@ class Outbox:
         order = orders[0].payload.get("order", {}) if orders else {}
         intent = order.get("intent") or {}
         symbol = (intent.get("instrument") or {}).get("symbol", "?")
+        if intent.get("legs"):  # a spread: named by its legs, at its net price
+            try:
+                symbol = describe_intent(intent_from_json(intent))
+            except (KeyError, ValueError):
+                pass
         side = "Bought" if intent.get("side") == "buy" else "Sold"
         qty = e.payload.get("quantity", "?")
         price = e.payload.get("price", "?")

@@ -65,9 +65,10 @@ from .connectors.mcp import (
 )
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, OrderStatus, Side
-from .core.options import OptionsDataPort, describe_contract, resolve_instrument
+from .core.options import OptionsDataPort, resolve_instrument
 from .core.paths import home
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
+from .core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from .desks import Consult, Consults, DeskConfig, DeskError, DeskLibrary, lead_prompt, load_desks
 from .governance import (
     GATE_APPROVED,
@@ -302,7 +303,7 @@ def format_ticket(ticket: Ticket) -> str:
     if i.stop_price is not None:
         how = f"stop {i.stop_price}"
     elif i.limit_price is not None:
-        how = f"limit {i.limit_price}"
+        how = limit_words(i)
     else:
         how = "market"
     est = ""
@@ -313,8 +314,12 @@ def format_ticket(ticket: Ticket) -> str:
         where += f", {ticket.playbook} playbook"
     lines = [
         f"  Order ticket {ticket.ticket_id} ({where})",
-        f"    {i.side.value.upper()} {qty} {describe_contract(i.instrument)} {how}{est}",
+        f"    {i.side.value.upper()} {qty} {describe_intent(i)} {how}{est}",
     ]
+    if i.legs:
+        lines.append(f"    Legs: {describe_legs(i)}")
+        if risk_words(i):
+            lines.append(f"    At expiry: {risk_words(i)}")
     if i.bracketed:
         legs = []
         if i.stop_loss is not None:
@@ -356,7 +361,7 @@ def render(kind: str, data: Any) -> None:
         print(f"  · {data.name}({json.dumps(data.arguments)})", file=sys.stderr)
     elif kind == "tool_end" and isinstance(data, ToolRun) and not data.ok:
         print(f"  · {data.call.name} failed: {data.result}", file=sys.stderr)
-    elif kind == "tool_end" and isinstance(data, ToolRun) and data.call.name == "propose_order":
+    elif kind == "tool_end" and isinstance(data, ToolRun) and data.call.name in GATE_APPROVED:
         res = data.result
         if isinstance(res, dict) and res.get("outcome") != "submitted":
             print(f"  · ticket {res.get('ticket_id')} {res.get('message')}", file=sys.stderr)
@@ -2582,17 +2587,19 @@ def _need_journal(journal_path: str | None) -> Journal | None:
 def _describe(item: InboxItem, now: datetime) -> str:
     i = item.intent
     qty = f"{i.quantity.normalize():f}"
-    how = f"limit {i.limit_price}" if i.limit_price is not None else i.order_type.value
+    how = limit_words(i) if i.limit_price is not None else i.order_type.value
     est = f", about ${item.est_notional:,.2f}" if item.est_notional is not None else ""
     stops = []
     if i.stop_loss is not None:
         stops.append(f"stop-loss {i.stop_loss}")
     if i.take_profit is not None:
         stops.append(f"take-profit {i.take_profit}")
-    what = describe_contract(i.instrument)
+    what = describe_intent(i)
     line = f"{item.ticket_id}  {i.side.value.upper()} {qty} {what} {how}{est}"
     if stops:
         line += f" ({', '.join(stops)})"
+    if i.legs:
+        line += f"\n      {describe_legs(i)}" + (f"; {risk_words(i)}" if risk_words(i) else "")
     where = f"from {item.origin}" + (f", {item.playbook} playbook" if item.playbook else "")
     where += f", {item.desk} desk" if item.desk else ""
     if item.status == "pending":

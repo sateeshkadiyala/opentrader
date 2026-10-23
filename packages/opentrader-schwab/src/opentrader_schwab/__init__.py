@@ -580,6 +580,10 @@ class SchwabAdapter:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("SchwabAdapter.submit needs an ApprovedOrder from the governance layer")
         intent = order.intent
+        if intent.legs:
+            raise ValueError(
+                "the Schwab connector takes no spreads yet (Alpaca and paper accounts do)"
+            )
         spec = self.order_spec(intent)
         path = f"/trader/v1/accounts/{self._account_hash()}/orders"
         try:

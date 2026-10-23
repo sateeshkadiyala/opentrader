@@ -25,6 +25,7 @@ from typing import Any, Literal
 from ..core.approval import Approval, issue
 from ..core.models import AssetClass, Order, OrderIntent, OrderStatus
 from ..core.ports import BrokerPort, MarketDataPort
+from ..core.spreads import spread_fills
 from ..journal import Journal
 from .calendar import MARKET_TZ
 from .live import LiveAccounts
@@ -417,6 +418,15 @@ class OrderGate:
             quote = self.data.quote(intent.instrument)
         except Exception:
             quote = None  # the price check reports it
+        leg_quotes = []
+        for leg in intent.legs:  # a spread: every leg's quote (the first is `quote`)
+            if leg.instrument == intent.instrument:
+                leg_quotes.append(quote)
+                continue
+            try:
+                leg_quotes.append(self.data.quote(leg.instrument))
+            except Exception:
+                leg_quotes.append(None)
         account = self.broker.account()
         day_start = self._market_day_start(now)
         mode = self.broker.mode
@@ -442,6 +452,8 @@ class OrderGate:
             now=now,
             halted=bool(self.halt_path and self.halt_path.exists()),
             live=live,
+            leg_quotes=tuple(leg_quotes),
+            broker_takes_spreads=bool(getattr(self.broker, "supports_spreads", False)),
         )
 
     def _start_of_day_equity(self, account_ref: str, equity: Decimal, since: datetime) -> Decimal:
@@ -464,7 +476,12 @@ class OrderGate:
         the write are one transaction, so neither does a sync in another process at once."""
         records: list[tuple[str, dict[str, Any]]] = [("order", {"order": order})]
         if order.status is OrderStatus.FILLED:
-            fill = {"quantity": order.filled_quantity, "price": order.avg_fill_price}
+            fill: dict[str, Any] = {
+                "quantity": order.filled_quantity,
+                "price": order.avg_fill_price,
+            }
+            if order.intent.legs:  # a spread: what each leg filled at, for results
+                fill["legs"] = spread_fills(order)
             records.append(("fill", fill))
         return self.journal.record_order_if(
             order.order_id,

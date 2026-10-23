@@ -75,6 +75,7 @@ from ..core.options import (
 )
 from ..core.paths import home
 from ..core.serialize import order_from_json
+from ..core.spreads import describe_intent, describe_legs, limit_words
 from ..desks.loader import DeskLibrary, load_desks
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
@@ -4680,6 +4681,9 @@ def _card_body(c: dict[str, str]) -> str:
     facts = [
         ("Price", c.get("price")),
         ("Cost", c.get("est")),
+        ("Net", c.get("net")),
+        ("Max loss", c.get("max_loss")),
+        ("Max gain", c.get("max_gain")),
         ("Stop", c.get("stop")),
         ("Target", c.get("target")),
         ("At risk", c.get("risk")),
@@ -4690,13 +4694,15 @@ def _card_body(c: dict[str, str]) -> str:
     book = f" · {escape(c['playbook'])} playbook" if c.get("playbook") else ""
     why = f'<p class="why">{escape(c["why"])}</p>' if c.get("why") else ""
     symbol = escape(c["symbol"])
+    link = escape(quote(c["link"])) if c.get("link") else symbol  # a spread: its stock
+    legs = f'<p class="legs muted">Legs: {escape(c["legs"])}</p>' if c.get("legs") else ""
     return (
         f'<div class="head"><span>Order ticket · {escape(c["account"])}{book}</span>'
         f"<span>{escape(c['ticket'])}</span></div>"
         f'<div class="what"><span class="side-{side.lower()}">{escape(side)}</span> '
-        f'{escape(c["qty"])} <a class="sym" href="/symbol?s={symbol}">{symbol}</a> '
+        f'{escape(c["qty"])} <a class="sym" href="/symbol?s={link}">{symbol}</a> '
         f'<span class="muted">{escape(c["how"])}</span></div>'
-        f"<dl>{dl}</dl>{why}"
+        f"{legs}<dl>{dl}</dl>{why}"
         f'<div class="muted" style="margin:0 0 10px">{escape(c["checks"])}{pct}</div>'
         f"{_review_line(c)}"
     )
@@ -4906,11 +4912,11 @@ def _order_brief(o: Order) -> str:
     how = (
         f"stop {i.stop_price}"
         if i.stop_price is not None
-        else f"limit {i.limit_price}"
+        else limit_words(i)
         if i.limit_price is not None
         else "market"
     )
-    return f"{i.side.value} {_remaining(o).normalize():f} {describe_contract(i.instrument)} {how}"
+    return f"{i.side.value} {_remaining(o).normalize():f} {describe_intent(i)} {how}"
 
 
 def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -> str:
@@ -5991,17 +5997,15 @@ def _orders(orders: Sequence[Order], back: str, changes: dict[str, str] | None =
 
 def _order_text(item: InboxItem) -> str:
     i = item.intent
-    how = f"limit {i.limit_price}" if i.limit_price is not None else i.order_type.value
-    return (
-        f"{i.side.value.upper()} {i.quantity.normalize():f} {describe_contract(i.instrument)} {how}"
-    )
+    how = limit_words(i) if i.limit_price is not None else i.order_type.value
+    return f"{i.side.value.upper()} {i.quantity.normalize():f} {describe_intent(i)} {how}"
 
 
 def _order_row(o: Order) -> list[str]:
     i = o.intent
     kind = {
         OrderType.MARKET: "market",
-        OrderType.LIMIT: f"limit {i.limit_price}",
+        OrderType.LIMIT: limit_words(i),
         OrderType.STOP: f"stop {i.stop_price}",
         OrderType.STOP_LIMIT: f"stop {i.stop_price} limit {i.limit_price}",
     }.get(i.order_type, i.order_type.value)
@@ -6009,10 +6013,19 @@ def _order_row(o: Order) -> list[str]:
         f'<span class="muted">{escape(o.order_id)}</span>',
         escape(i.side.value),
         f"{(i.quantity - o.filled_quantity).normalize():f}",
-        _symbol_link(i.instrument.symbol),
+        _spread_link(i) if i.legs else _symbol_link(i.instrument.symbol),
         escape(kind),
         escape(o.status.value),
     ]
+
+
+def _spread_link(i: OrderIntent) -> str:
+    """A spread as a link to its stock's page, its legs in the hover text."""
+    page = quote(underlying_of(i.instrument))
+    return (
+        f'<a class="sym" href="/symbol?s={page}" title="{escape(describe_legs(i))}">'
+        f"{escape(describe_intent(i))}</a>"
+    )
 
 
 def _link_ticket(ticket_id: str | None) -> str:
@@ -6127,7 +6140,7 @@ def _order_sentence(o: Order) -> str:
     i = o.intent
     buy = i.side == Side.BUY
     qty = f"{i.quantity.normalize():f}"
-    what = f"{qty} {describe_contract(i.instrument)}"
+    what = f"{qty} {describe_intent(i)}"
     price = f"{o.avg_fill_price:,.2f}" if o.avg_fill_price is not None else None
     if o.status == OrderStatus.FILLED:
         at = f" at {price}" if price else ""
@@ -6138,7 +6151,7 @@ def _order_sentence(o: Order) -> str:
         verb = "Bought" if buy else "Sold"
         return f"{verb} {done} of {what} so far{at}; the rest is still open."
     how = {
-        OrderType.LIMIT: f" (limit {i.limit_price})",
+        OrderType.LIMIT: f" ({limit_words(i)})",
         OrderType.STOP: f" (stop {i.stop_price})",
         OrderType.STOP_LIMIT: f" (stop {i.stop_price} limit {i.limit_price})",
     }.get(i.order_type, "")

@@ -10,6 +10,11 @@ quotes come from the options data API; the free plan's feed is "indicative" (del
 derived), the paid one "opra". Alpaca's own options approval level still applies on top of
 opentrader's checks, and Alpaca, not opentrader, handles exercise and assignment.
 
+Spreads (verticals and iron condors) go as one multi-leg order (`order_class` "mleg"): the
+legs with their ratios and whether each opens or closes a position, at a net limit price
+that is positive for a debit and negative for a credit, as Alpaca writes them. Alpaca needs
+options level 3 for them, and it too refuses a short leg the order doesn't cover.
+
 Crypto: US dollar pairs such as BTC/USD, as GTC market or limit orders around the clock, from
 cash (Alpaca doesn't lend for crypto). Alpaca lists crypto positions as BTCUSD; they are read
 back as BTC/USD. Quotes and bars come from the crypto data API, which needs no paid plan.
@@ -36,6 +41,7 @@ from opentrader.core import (
     Bar,
     Instrument,
     OptionDetails,
+    OptionLeg,
     OptionQuote,
     Order,
     OrderIntent,
@@ -150,6 +156,7 @@ def _qty(value: Decimal) -> str:
 
 class AlpacaAdapter:
     mode: Literal["paper", "live"] = "paper"
+    supports_spreads = True  # as multi-leg ("mleg") orders
 
     def __init__(
         self,
@@ -249,7 +256,9 @@ class AlpacaAdapter:
             rows = rows + [row for row in opened if row.get("id") not in seen]
         orders = []
         for row in rows:
-            items = [(row, None)] + [(leg, row.get("id")) for leg in row.get("legs") or []]
+            items = [(row, None)]
+            if row.get("order_class") != "mleg":  # a spread's legs are part of it, not orders
+                items += [(leg, row.get("id")) for leg in row.get("legs") or []]
             for item, parent_id in items:
                 # One order this connector cannot describe (placed from Alpaca's own app, say)
                 # must not break the listing, which every proposal reads.
@@ -273,6 +282,8 @@ class AlpacaAdapter:
         if asset is not AssetClass.EQUITY and intent.bracketed:
             raise ValueError(f"Alpaca takes no stop-loss or take-profit on {asset.value}")
         client_id = f"ot-{uuid.uuid4().hex[:20]}"
+        if intent.legs:
+            return self._submit_spread(intent, client_id)
         body: dict[str, Any] = {
             "symbol": intent.instrument.symbol,
             "qty": _qty(intent.quantity),
@@ -304,6 +315,50 @@ class AlpacaAdapter:
                 raise
             # Alpaca refuses orders it will not accept (buying power, bad qty) with 403/422;
             # report them as rejected orders, the same way the paper broker does.
+            return Order(
+                client_id,
+                intent,
+                OrderStatus.REJECTED,
+                submitted_at=datetime.now(UTC),
+                broker_payload={"reason": str(exc)},
+            )
+        return self._order(row, intent)
+
+    def _submit_spread(self, intent: OrderIntent, client_id: str) -> Order:
+        """A spread as one multi-leg order. Each leg says whether it opens or closes, from
+        the positions held now."""
+        held = {p.instrument.symbol: p.quantity for p in self.positions()}
+        legs = []
+        for leg in intent.legs:
+            have = held.get(leg.instrument.symbol, Decimal(0))
+            if leg.side is Side.BUY:
+                position_intent = "buy_to_close" if have < 0 else "buy_to_open"
+            else:
+                position_intent = "sell_to_close" if have > 0 else "sell_to_open"
+            legs.append(
+                {
+                    "symbol": leg.instrument.symbol,
+                    "ratio_qty": str(leg.ratio),
+                    "side": leg.side.value,
+                    "position_intent": position_intent,
+                }
+            )
+        assert intent.limit_price is not None  # a spread intent always has one
+        net = intent.limit_price if intent.side is Side.BUY else -intent.limit_price
+        body: dict[str, Any] = {
+            "order_class": "mleg",
+            "qty": _qty(intent.quantity),
+            "type": "limit",
+            "limit_price": str(net),  # Alpaca: positive is a debit, negative a credit
+            "time_in_force": "day",
+            "client_order_id": client_id,
+            "legs": legs,
+        }
+        try:
+            row = self._request(self._trading, "POST", "/v2/orders", json=body)
+        except AlpacaError as exc:
+            if exc.status not in (403, 422):
+                raise
             return Order(
                 client_id,
                 intent,
@@ -530,6 +585,8 @@ class AlpacaAdapter:
         }
         if row.get("notional"):
             payload["notional"] = row["notional"]
+        if row.get("order_class") == "mleg":
+            return self._spread_order(row, payload, intent)
         if intent is None:
             intent = self._intent_from(row, alpaca_type)
         return Order(
@@ -540,6 +597,51 @@ class AlpacaAdapter:
             _dec(row.get("filled_avg_price")),
             _when(row.get("submitted_at")),
             payload,
+        )
+
+    def _spread_order(
+        self, row: Mapping[str, Any], payload: dict[str, Any], intent: OrderIntent | None
+    ) -> Order:
+        """A multi-leg order: one order for the spread, with each leg's fill price."""
+        rows = list(row.get("legs") or [])
+        if intent is None:
+            legs = tuple(
+                OptionLeg(
+                    self._instrument({**leg, "asset_class": "us_option"}),
+                    Side(leg["side"]),
+                    int(_dec(leg.get("ratio_qty")) or 1),
+                )
+                for leg in rows
+            )
+            net = _dec(row.get("limit_price"))
+            if net is None or not legs:
+                raise ValueError("a multi-leg order with no net limit price or no legs")
+            intent = OrderIntent(
+                self.account_ref,
+                legs[0].instrument,
+                Side.BUY if net > 0 else Side.SELL,
+                _dec(row.get("qty")) or Decimal(0),
+                OrderType.LIMIT,
+                limit_price=abs(net),
+                time_in_force=TimeInForce.DAY,
+                source="broker",
+                legs=legs,
+            )
+        by_symbol = {leg.get("symbol"): leg for leg in rows}
+        prices = [
+            _price((by_symbol.get(leg.instrument.symbol) or {}).get("filled_avg_price"))
+            for leg in intent.legs
+        ]
+        avg = _dec(row.get("filled_avg_price"))
+        return Order(
+            row["id"],
+            intent,
+            STATUSES.get(row.get("status", ""), OrderStatus.OPEN),
+            _dec(row.get("filled_qty")) or Decimal(0),
+            abs(avg) if avg is not None else None,  # Alpaca signs a credit negative
+            _when(row.get("submitted_at")),
+            payload,
+            leg_prices=tuple(prices) if all(p is not None for p in prices) else (),
         )
 
     def _intent_from(self, row: Mapping[str, Any], alpaca_type: str) -> OrderIntent:

@@ -23,10 +23,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ..core.models import OrderIntent
-from ..core.options import describe_contract
+from ..core.models import OrderIntent, Side
+from ..core.options import underlying_of
+from ..core.spreads import analyze, describe_intent, describe_legs, limit_words
 from ..desks import Consult
-from ..governance import Review, StandingRule, Ticket
+from ..governance import GATE_APPROVED, Review, StandingRule, Ticket
 from ..models.gateway import ToolCall
 from ..runtime.engine import ToolRun
 from ..tools import ToolSpec
@@ -344,14 +345,14 @@ def order_card(
     elif i.stop_price is not None:
         how = f"stop {i.stop_price}"
     elif i.limit_price is not None:
-        how = f"limit {i.limit_price}"
+        how = limit_words(i)
     else:
         how = "market"
     card = {
         "ticket": ticket_id,
         "side": i.side.value.upper(),
         "qty": f"{i.quantity.normalize():f}",
-        "symbol": describe_contract(i.instrument),
+        "symbol": describe_intent(i),
         "how": how,
         "account": f"{mode} account {i.account_ref}",
         "checks": (
@@ -373,6 +374,8 @@ def order_card(
             card["risk"] = f"${loss:,.2f}"
             if equity:
                 card["risk_pct"] = f"{loss / equity:.2%} of equity"
+    if i.legs:
+        _spread_card(card, i, est_notional, equity)
     if i.take_profit is not None:
         card["target"] = f"{i.take_profit}"
         if est_price is not None and i.stop_loss is not None:
@@ -389,6 +392,26 @@ def order_card(
         if review.blocks:
             card["review_blocks"] = "1"
     return card
+
+
+def _spread_card(
+    card: dict[str, str], i: OrderIntent, est_notional: Decimal | None, equity: Decimal | None
+) -> None:
+    """A spread's parts: its legs, the net debit or credit in dollars, and its max loss and
+    gain at expiry (the loss also as a share of equity)."""
+    card["legs"] = describe_legs(i)
+    card["link"] = underlying_of(i.instrument)  # the symbol page is the stock's
+    card.pop("est", None)
+    if est_notional is not None:
+        card["net"] = f"${est_notional:,.2f} {'debit' if i.side is Side.BUY else 'credit'}"
+    try:
+        shape = analyze(i)
+    except ValueError:
+        return
+    card["max_loss"] = f"${shape.max_loss:,.2f}"
+    card["max_gain"] = f"${shape.max_gain:,.2f}"
+    if equity:
+        card["risk_pct"] = f"max loss {shape.max_loss / equity:.2%} of equity"
 
 
 def consult_card(c: Consult) -> dict[str, str]:
@@ -687,7 +710,7 @@ class WebChat:
             line = ("tool", f"{data.name}({args if len(args) <= 160 else args[:157] + '...'})")
         elif kind == "tool_end" and isinstance(data, ToolRun) and not data.ok:
             line = ("error", f"{data.call.name} failed: {data.result}")
-        elif kind == "tool_end" and isinstance(data, ToolRun) and data.call.name == "propose_order":
+        elif kind == "tool_end" and isinstance(data, ToolRun) and data.call.name in GATE_APPROVED:
             res = data.result
             if isinstance(res, dict) and res.get("outcome") != "submitted":
                 line = ("note", f"Ticket {res.get('ticket_id')}: {res.get('message')}")
