@@ -1552,6 +1552,8 @@ def doctor(
             ts = quote.ts if quote.ts.tzinfo else quote.ts.replace(tzinfo=UTC)
             age = (datetime.now(UTC) - ts).total_seconds() / 60
             text = f"quote {symbol.upper()} {price}, {age:,.0f} minutes old"
+            if getattr(data, "delayed", False):  # a feed that knows its quote was delayed
+                text += " (delayed: no live market data subscription)"
             session = MarketCalendar(limits.market_closed_dates).session(datetime.now(UTC))
             if session.open and limits.check_quote_age and age > limits.max_quote_age_minutes:
                 check.warn(
@@ -4274,7 +4276,7 @@ def main(argv: list[str] | None = None) -> int:
     chat_cmd.add_argument(
         "--data",
         default=os.environ.get("OPENTRADER_DATA") or None,
-        help="market data connector: yfinance, csv or alpaca (env OPENTRADER_DATA; default: "
+        help="market data connector: yfinance, csv, alpaca or ibkr (env OPENTRADER_DATA; default: "
         "the broker's own data if it has any, else yfinance)",
     )
     chat_cmd.add_argument(
