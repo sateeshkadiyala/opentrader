@@ -832,7 +832,7 @@ again on fresh prices, and refuses when the price moved more than 2% from the ti
 ticket can't be placed twice, even if you approve it in the browser, the terminal and
 Telegram at once. The Halt button is the kill switch.
 
-Settings has six pages:
+Settings has seven pages, and a Get started card that opens the first-run checklist:
 
 - **Doctor** runs the checks `opentrader doctor` does (the risk file, the keychain, the
   journal, the broker's keys and account, a quote) when you press Run; the model check, a real
@@ -853,6 +853,9 @@ Settings has six pages:
   turned off here but not back on, and live trading itself is turned on only with
   `opentrader live enable` in the terminal; the page lists live accounts.
 
+- **Playbooks, skills and packs** lists every playbook, skill and desk and where each comes
+  from, checks a pack from a link before installing it, and removes installed packs (see
+  [Sharing them as packs](#sharing-them-as-packs)).
 - **MCP servers** lists the servers in mcp.toml: up, down or connecting (the page never
   waits on a slow server; it connects them in the background and looks again), each tool's
   tier and where it comes from, which tools are hidden and why, each `${NAME}` secret by name
@@ -911,6 +914,7 @@ checklist at `/start`. Each step is ticked off from what has really happened:
 6. You approved or declined a ticket.
 
 Hide puts the card away for good. The checklist stays under Settings.
+
 ## Run it on your own server
 
 > **This puts your trading desk on the internet.** Anyone who gets your password and your

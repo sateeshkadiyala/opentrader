@@ -1382,10 +1382,13 @@ class WebApp:
             f"{why}.</span>{switch}</div>"
         ]
         snap = self.snapshot()
-        if not self.journal.count("onboarding_hidden"):
+        if not (self.journal.count("onboarding_hidden") or self.journal.count("onboarding_done")):
             steps = self._onboarding(snap)
             done = sum(1 for st in steps if st.done)
-            if done < len(steps):
+            if done == len(steps):
+                # Once every step is done the card stays gone, even if a later check fails.
+                self.journal.record("onboarding_done", {})
+            else:
                 parts.append(
                     '<div class="card started"><strong>Get started</strong> <span '
                     f'class="muted">{done} of {len(steps)} done. Next: '
@@ -2087,14 +2090,14 @@ class WebApp:
             broker = Step(
                 "Connect a paper account",
                 False,
-                f"No account yet: {snap.error or 'no broker'}. Add Alpaca paper keys with "
+                f"No account yet: {escape(snap.error or 'no broker')}. Add Alpaca paper keys with "
                 "<code>opentrader connect alpaca:paper</code>, then start the UI with "
                 "<code>--broker alpaca:paper</code>.",
             )
-        elif mode == "live":
+        elif mode == "live" or is_live_ref(account.account_ref):
             broker = Step(
                 "Connect a paper account",
-                True,
+                False,
                 "This desk runs a real-money account. Practise on paper first: start the UI with "
                 "a paper broker, such as <code>--broker alpaca:paper</code>.",
             )
@@ -2141,24 +2144,7 @@ class WebApp:
             else 'Run the checks in <a href="/settings/doctor">Settings → Doctor</a>: the '
             "broker, market data, keychain, journal and risk file, with real calls.",
         )
-        has_file = self.risk_path is not None and self.risk_path.is_file()
-        limits = self.limits()
-        shown = ", ".join(
-            f"{k.replace('_', ' ')} {limits[k]}"
-            for k in ("max_order_notional", "max_position_pct", "max_daily_loss_pct")
-            if k in limits
-        )
-        risk = Step(
-            "Set your risk limits",
-            has_file,
-            (
-                "Your limits are saved in risk.toml"
-                if has_file
-                else "You're on the defaults" + (f" ({escape(shown)})" if shown else "")
-            )
-            + '. Every order is checked against them: <a href="/settings/risk">review them in '
-            "Settings → Risk limits</a>.",
-        )
+        risk = self._risk_step()
         idea = Step(
             "Ask for a first trade idea",
             bool(self.journal.count("proposal")),
@@ -2169,7 +2155,17 @@ class WebApp:
             if self.chat is not None
             else "",
         )
-        decided = bool(self.journal.count("approval") or self.journal.count("decline"))
+        decided = (
+            any(
+                not str(e.payload.get("approval", {}).get("approved_by", "")).startswith("rule:")
+                for e in self.journal.events(kind="approval")
+            )
+            or any(e.payload.get("by") != "system" for e in self.journal.events(kind="decline"))
+            or any(
+                e.payload.get("status") == "declined"
+                for e in self.journal.events(kind="inbox_resolved")
+            )
+        )
         decide = Step(
             "Approve or decline it",
             decided,
@@ -2178,6 +2174,45 @@ class WebApp:
             '/inbox">Inbox</a>.',
         )
         return [broker, ai, checks, risk, idea, decide]
+
+    def _risk_step(self) -> Step:
+        """Done once risk.toml holds limits the risk checks accept. A file that's empty or
+        that they refuse doesn't count, and a broken one never breaks the page."""
+        review = (
+            '. Every order is checked against them: <a href="/settings/risk">review them in '
+            "Settings → Risk limits</a>."
+        )
+        path = self.risk_path
+        if path is not None and path.is_file():
+            try:
+                saved = riskfile.read_file(path)
+                RiskLimits.from_mapping(saved)
+            except Exception as exc:  # noqa: BLE001 - shown to the user, the page still works
+                return Step(
+                    "Set your risk limits",
+                    False,
+                    f"Can't read risk.toml ({escape(_mask(str(exc)))}), so every order is "
+                    'refused until it\'s fixed: <a href="/settings/risk">fix it in Settings → '
+                    "Risk limits</a>.",
+                )
+            if saved:
+                return Step(
+                    "Set your risk limits", True, "Your limits are saved in risk.toml" + review
+                )
+        try:
+            limits = self.limits()
+        except Exception:  # noqa: BLE001 - the defaults just aren't listed
+            limits = {}
+        shown = ", ".join(
+            f"{k.replace('_', ' ')} {limits[k]}"
+            for k in ("max_order_notional", "max_position_pct", "max_daily_loss_pct")
+            if k in limits
+        )
+        return Step(
+            "Set your risk limits",
+            False,
+            "You're on the defaults" + (f" ({escape(shown)})" if shown else "") + review,
+        )
 
     def _start_page(self, query: dict[str, str]) -> tuple[str, str]:
         steps = self._onboarding(self.snapshot())
