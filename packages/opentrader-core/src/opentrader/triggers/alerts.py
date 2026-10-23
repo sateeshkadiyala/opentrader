@@ -1,5 +1,6 @@
 """Alerts to every destination in automation.toml's `[[notify]]`: tickets waiting, fills,
-stops and targets that filled, failures, halts and the daily loss limit.
+stops and targets that filled, options exercised, assigned or expired, failures, halts and
+the daily loss limit.
 
 `opentrader run` hands each pass to an `Outbox`. It reads what is new in the journal (fills,
 risk checks, failed signals and jobs), the inbox's pending tickets and the HALT file, turns
@@ -23,9 +24,11 @@ from collections import deque
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from ..core.options import EXPIRY_EVENTS, SETTLEMENT_SOURCES
 from ..core.ports import Notification, Notifier
 from ..core.serialize import intent_from_json
 from ..core.spreads import describe_intent
@@ -44,7 +47,7 @@ REPLAY = timedelta(hours=24)  # after a restart, unsent alerts from this far bac
 DIGEST_LINES = 12  # alerts listed one by one in a combined message
 ERROR_CHARS = 200
 WINDOW = timedelta(minutes=1)
-_WATCHED = ("fill", "risk_check", "signal_handled", "job_run", "halted", "resumed")
+_WATCHED = ("fill", "risk_check", "signal_handled", "job_run", "halted", "resumed", *EXPIRY_EVENTS)
 
 
 @dataclass(frozen=True)
@@ -238,6 +241,8 @@ class Outbox:
         p = e.payload
         if e.kind == "fill":
             return self._fill(e)
+        if e.kind in EXPIRY_EVENTS:
+            return [_expiry_alert(e)]
         if e.kind == "risk_check" and not p.get("passed", True):
             for check in p.get("checks") or ():
                 if check.get("name") == "daily_loss" and not check.get("passed", True):
@@ -296,6 +301,8 @@ class Outbox:
         orders = self.journal.events(kind="order", order_id=e.order_id, newest_first=True, limit=1)
         order = orders[0].payload.get("order", {}) if orders else {}
         intent = order.get("intent") or {}
+        if intent.get("source") in SETTLEMENT_SOURCES:
+            return []  # booked at expiry: its own event says what happened (`expiries`)
         symbol = (intent.get("instrument") or {}).get("symbol", "?")
         if intent.get("legs"):  # a spread: named by its legs, at its net price
             try:
@@ -529,6 +536,32 @@ def _exit_kind(order: dict[str, Any]) -> str | None:
     if str(intent.get("rationale") or "").startswith(("Added the target", "Changed the target")):
         return "take-profit"
     return None
+
+
+def _expiry_alert(e: JournalEvent) -> Alert:
+    """An option exercised, assigned or expired: "AAPL 190 call exercised: bought 100 AAPL
+    at 190". Shares moving is a warning; a contract expiring worthless is news only."""
+    p = e.payload
+    message = str(p.get("message") or f"{p.get('symbol', 'An option')} settled at expiry")
+    title, _, _ = message.partition(":")
+    account = e.account_ref or ""
+    money = " Real money (live account)." if is_live_ref(account) else ""
+    cash = p.get("cash")
+    moved = ""
+    if cash not in (None, "", "0") and Decimal(str(cash)):
+        amount = Decimal(str(cash))
+        moved = f" Cash {'+' if amount > 0 else '-'}${abs(amount):,.2f}."
+    return Alert(
+        "expiries",
+        f"{e.kind}:{e.order_id}",
+        Notification(
+            title.split(" (")[0],
+            f"{message}.{moved}{money}",
+            "warning" if p.get("settled") in ("shares", "cash") else "info",
+        ),
+        e.ticket_id,
+        e.id,
+    )
 
 
 def _word(halted: bool) -> str:

@@ -309,8 +309,42 @@ standing rules never approve them. On top of the usual checks:
 
 Chains come from Yahoo Finance or from Alpaca's options data (the free plan's feed is
 delayed). On Alpaca, your account's options level also applies, and Alpaca handles exercise
-and assignment. The paper simulator settles a contract after its expiry date in cash, at its
-intrinsic value against the stock price. Real exercise and assignment deliver shares instead.
+and assignment.
+
+### At expiry
+
+On the paper simulator, a contract you still hold after the close on its expiry date (4 p.m.
+New York time, 1 p.m. on an early-close day) is settled the next time the account is read,
+against the stock's close that day (its daily bar; the last price when the feed has none).
+It follows OCC's rule: a contract $0.01 or more in the money is exercised, anything less
+expires worthless. There is no setting to stop it, so close a contract before the bell if
+you don't want the shares.
+
+| Held at expiry, in the money | What happens |
+| --- | --- |
+| a call you bought | exercised: 100 shares a contract bought at the strike |
+| a put you bought | exercised: 100 shares a contract sold at the strike |
+| a call you wrote (covered) | assigned: the shares are called away at the strike |
+| a put you wrote (cash-secured) | assigned: 100 shares a contract bought at the strike |
+
+Each leg of a spread settles on its own, shares bought first, so a vertical that ends in the
+money on both legs nets out: a 190/200 call spread with the stock at 205 buys 100 at 190 and
+delivers them at 200. The paper broker never sells short, so a put exercised without the
+shares, or a written call whose shares aren't there (a spread's short leg left uncovered when
+the long one ended out of the money), settles in cash at its intrinsic value instead; so does
+everything on a stock whose shares the cash can't pay for. Each contract settled is journaled
+as `option_exercise`, `option_assignment` or `option_expired`, with the fills, and shown on
+the desk and in the journal ("AAPL 190 call exercised: bought 100 AAPL at 190"); the
+`expiries` alert sends it. Results score an exercised or assigned contract at its intrinsic
+value at expiry (its premium included) and start the shares from the stock's price then, so
+the two trades add up to the cash that moved and a challenge sees no loss on the day.
+
+A real broker may differ. Brokers can exercise or let a contract lapse on their own terms
+(a "do not exercise" request, a long call your account can't pay for, an early assignment
+before expiry, a short call that leaves you short the stock), and settle the next business
+day. On Alpaca, exercise and assignment happen at Alpaca: they arrive as account activities,
+which opentrader doesn't read yet, so the journal, results and alerts don't show them. The
+broker's positions and cash are always right; check them after an expiry.
 
 ### Spreads
 
@@ -718,6 +752,7 @@ table, as above, still works). Each one picks its own alerts and its own brief t
 | `tickets` | a ticket is waiting in the inbox |
 | `fills` | an order filled (off by default: you placed it) |
 | `exits` | a stop-loss or take-profit filled, a bracket's or one you set in the web UI |
+| `expiries` | an option was exercised, assigned or expired on the paper broker (see [At expiry](#at-expiry)) |
 | `failures` | a signal failed for good, a job failed, a chat source can't be read, or the loop stopped |
 | `halts` | trading was halted or resumed (`opentrader halt`, or Halt in the web UI) |
 | `loss_limit` | the daily loss limit blocked a buy; new buys stop for the day |
@@ -792,8 +827,9 @@ only. Alerts still waiting when `opentrader run` stops go out when it starts aga
 are less than a day old. The Discord bot never reads its own messages, and a channel it reads
 trade calls from can't be a `[[notify]]` channel.
 
-To see fills and exits while nobody is at the terminal, `opentrader run` asks the broker for
-order updates about once a minute when a destination wants them.
+To see fills, exits and expiries while nobody is at the terminal, `opentrader run` asks the
+broker for order updates about once a minute when a destination wants them. The web UI
+journals the paper broker's own fills and expiries each time a page reads the account.
 
 ## Web UI
 

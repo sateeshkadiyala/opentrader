@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, tzinfo
 from decimal import Decimal
 from typing import Any
 
+from ..core.options import SETTLEMENT_SOURCES
 from ..core.serialize import intent_from_json
 from ..core.spreads import analyze, describe_intent
 from ..governance.calendar import MARKET_TZ
@@ -346,7 +347,7 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
         closed[oid] += filled - opened
         if fill.ts < c.started_at or opened <= 0 or oid in seen:
             continue
-        if intent.get("source") == "expiry" or not (buying or option):
+        if intent.get("source") in SETTLEMENT_SOURCES or not (buying or option):
             continue  # a stock sale past what's held isn't scored
         seen.add(oid)
         qty = Decimal(str(intent["quantity"])) - closed[oid]  # what the order set out to risk

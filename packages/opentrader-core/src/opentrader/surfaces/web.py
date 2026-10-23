@@ -66,6 +66,7 @@ from ..core.models import (
     TimeInForce,
 )
 from ..core.options import (
+    EXPIRY_EVENTS,
     OptionQuote,
     describe_contract,
     is_option_symbol,
@@ -129,6 +130,7 @@ _SECRET = re.compile(
     r"|(?i:(?:api[_-]?key|token|secret|password|passwd)\s*[=:]\s*)\S+"
 )
 QUIET_KINDS = {"model_turn", "tool_run", "session_start", "equity_snapshot"}
+EXPIRY_DAYS, EXPIRY_ROWS = 7, 8  # the Desk lists options settled this recently, this many
 # what the broker hooks say about an order, to put in words from the journal's record of it
 _ORDER_IS = re.compile(r"(?:Placed: |Closing \S+: )?[Oo]rder (\S+) is ([a-z_]+)\.")
 _ORDER_DONE = re.compile(r"^(?:Bought|Sold|Order to|Cancelled the order|The broker rejected)")
@@ -1417,6 +1419,7 @@ class WebApp:
             if snap.open_orders:
                 parts.append("<h2>Open orders</h2>")
                 parts.append(_orders(snap.open_orders, "/", _changeable(snap) if trade else {}))
+        parts.append(self._expiries())
         waiting = self._waiting(now)
         if waiting:
             parts.append(
@@ -1430,6 +1433,37 @@ class WebApp:
             f'{_signed(month.pnl)}. <a href="/report">Results</a></p>'
         )
         return "Desk", "\n".join(parts)
+
+    def _expiries(self) -> str:
+        """Options exercised, assigned or expired in the last week, newest first ("" when
+        none): what moved shares and cash without an order of yours."""
+        since = self.journal.clock() - timedelta(days=EXPIRY_DAYS)
+        events = sorted(
+            (e for kind in EXPIRY_EVENTS for e in self.journal.events(kind=kind, since=since)),
+            key=lambda e: e.id,
+            reverse=True,
+        )[:EXPIRY_ROWS]
+        if not events:
+            return ""
+        rows = []
+        for e in events:
+            p = e.payload
+            cash = p.get("cash")
+            moved = _signed(Decimal(str(cash))) if cash not in (None, "") else ""
+            rows.append(
+                [
+                    _when(e.ts),
+                    escape(str(p.get("message") or p.get("symbol") or e.kind)),
+                    escape(moved),
+                ]
+            )
+        return (
+            "<h2>At expiry</h2>"
+            + _table(["When", "What happened", "Cash"], rows, num=(2,))
+            + '<p class="muted">Options held past the close on their expiry day are exercised '
+            "or assigned when a cent or more in the money, and expire worthless otherwise. "
+            '<a href="/journal">Journal</a></p>'
+        )
 
     def _tiles(self, snap: Snapshot, now: datetime) -> str:
         a = snap.account

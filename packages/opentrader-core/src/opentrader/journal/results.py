@@ -10,6 +10,12 @@ stop-loss its result is also given in R: the P&L divided by what the stop put at
 Options count per contract (100 shares). A bought option is risked in full, so its R is the
 P&L over the premium paid. An option sold with no long to close (a covered call, a
 cash-secured put) opens a short lot, which a later buy or the contract's expiry closes.
+At expiry a contract closes as `expiry` (worthless, or settled in cash), `exercise` or
+`assignment`. An exercise or assignment is booked at its value then: the contract at its
+intrinsic value and the shares at the stock's price (the strike plus or minus that), the
+fill's `book_price`, though the shares changed hands at the strike. The two come to the same
+cash, so the contract's trade scores what it made at expiry (its premium included) and the
+shares' trade what they made after, with no paper loss on the day it was exercised.
 A spread's fill is booked leg by leg, each at its own price, so its legs open and close lots
 like any other contract and their P&L add up to the spread's; a leg alone has no R.
 """
@@ -23,6 +29,7 @@ from datetime import date, datetime, tzinfo
 from decimal import Decimal
 from typing import Any
 
+from ..core.options import SETTLEMENT_SOURCES
 from .sqlite import Journal
 
 ZERO = Decimal(0)
@@ -40,7 +47,7 @@ class Trade:
     opened_at: datetime
     closed_at: datetime
     playbook: str | None
-    exit: str  # stop, target, sell, expiry (or buy, closing a short)
+    exit: str  # stop, target, sell, expiry, exercise, assignment (or buy, closing a short)
     risk: Decimal | None = None  # dollars between the entry and the stop-loss, if one was set
     multiplier: int = 1  # shares per unit: 100 for an option contract
     short: bool = False  # sold first (a written option), bought back later
@@ -189,7 +196,9 @@ def _leg_fills(
                     price = Decimal(str(filled["price"]))
                     yield fill, order, leg["instrument"], buying, qty, price, None
             continue
-        qty, price = Decimal(fill.payload["quantity"]), Decimal(fill.payload["price"])
+        qty = Decimal(fill.payload["quantity"])
+        # an exercise or assignment is booked at its value then (see the module docstring)
+        price = Decimal(str(fill.payload.get("book_price") or fill.payload["price"]))
         if qty > 0:
             buying = intent["side"] == "buy"
             yield (
@@ -240,6 +249,7 @@ def trade_results(
             continue
         book = lots[key]
         exit_kind = _exit_kind(order) if not buying else "buy"
+        source = intent.get("source")
         # A buy first closes short lots, a sell long ones; what is left opens a lot.
         while qty > 0 and book and book[0].short == buying:
             lot = book[0]
@@ -260,7 +270,7 @@ def trade_results(
                     opened_at=lot.opened_at,
                     closed_at=fill.ts,
                     playbook=lot.playbook,
-                    exit="expiry" if order["intent"].get("source") == "expiry" else exit_kind,
+                    exit=source if source in SETTLEMENT_SOURCES else exit_kind,
                     risk=risk,
                     multiplier=mult,
                     short=lot.short,

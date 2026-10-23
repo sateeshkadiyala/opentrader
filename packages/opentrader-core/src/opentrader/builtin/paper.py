@@ -13,10 +13,20 @@ Rules, kept deliberately simple for phase 0:
   open sells reserve shares. Both are checked again when a resting order fills.
 - Options (OCC symbols): market and limit orders at the contract's quote, times 100 shares a
   contract. Selling to open is allowed only covered: a call needs 100 free shares a contract
-  (held back from sale while it is open), a put sets aside strike x 100 of cash. A contract
-  past its expiry date settles in cash at its intrinsic value against the stock's price (an
-  in-the-money call pays stock minus strike), as one closing order; real exercise and
-  assignment deliver shares instead.
+  (held back from sale while it is open), a put sets aside strike x 100 of cash.
+- Expiry: after the close on its expiry date (New York time), a contract still held is
+  settled on the next read, against the stock's close that day (its daily bar, else its last
+  price). One $0.01 or more in the money is exercised (held long) or assigned (written), as
+  OCC does: a call buys 100 shares a contract at the strike, a put sells them; assigned, a
+  call delivers the shares and a put buys them. Shares come in first (calls exercised, puts
+  assigned), then go out, so both legs of a spread trade through. Shares can't go short,
+  so a put exercised or a call assigned without the shares settles in cash at its intrinsic
+  value instead, as does everything on an underlying whose shares the cash can't pay for.
+  Out of the money, a contract expires worthless. Each is booked as filled orders (the
+  contract closed, the shares bought or sold at the strike) linked to the last order on the
+  contract, with an `option_event` in the closing order's broker_payload for the journal.
+  Settled contracts leave the state file in the same write, so a restart never settles one
+  twice.
 - Spreads (verticals and iron condors, see `core.spreads`): one limit order at a net
   price, filled whole or not at all once the legs' quotes reach it (legs bought at the ask,
   sold at the bid), at the net limit. Each leg becomes a position of its own. A short leg a
@@ -41,9 +51,10 @@ import json
 import os
 import threading
 import uuid
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -55,6 +66,7 @@ from ..core.models import (
     AssetClass,
     Fill,
     Instrument,
+    OptionDetails,
     Order,
     OrderIntent,
     OrderStatus,
@@ -62,13 +74,14 @@ from ..core.models import (
     Position,
     Quote,
     Side,
+    Timeframe,
     TimeInForce,
 )
-from ..core.options import multiplier, resolve_instrument
+from ..core.options import SETTLEMENT_SOURCES, multiplier, resolve_instrument
 from ..core.ports import MarketDataPort, Port
 from ..core.serialize import fill_from_json, order_from_json
 from ..core.spreads import analyze, leg_touch, net_natural, pair_shorts
-from ..governance.calendar import MARKET_TZ
+from ..governance.calendar import MARKET_TZ, MarketCalendar
 
 try:
     import fcntl
@@ -76,6 +89,20 @@ except ImportError:  # Windows: no file lock (see the module docstring)
     fcntl = None  # type: ignore[assignment]
 
 DEFAULT_STARTING_CASH = Decimal("100000")
+CENT = Decimal("0.01")  # in the money by this much or more: exercised (OCC's rule)
+_CALENDAR = MarketCalendar()
+
+
+@dataclasses.dataclass(frozen=True)
+class _Settlement:
+    """What happens to (part of) an expired contract held: `contracts` signed (long is
+    positive), in shares or else in cash at `intrinsic` (worthless when it is under a cent)."""
+
+    inst: Instrument
+    contracts: Decimal
+    intrinsic: Decimal
+    shares: bool = False
+    note: str = ""
 
 
 class PaperBroker:
@@ -102,6 +129,8 @@ class PaperBroker:
         self._stamp: tuple[int, int, int] | None = None  # the file as last read or written
         self._mutex = threading.Lock()  # threads of this process; the file lock covers others
         self._quotes: dict[str, Quote | None] | None = None  # fetched for the locked section
+        # the stocks' closes on the expiry days of the contracts to settle, fetched with them
+        self._closes: dict[tuple[str, date], Decimal | None] = {}
         self._refresh()
 
     # -- BrokerPort ------------------------------------------------------------------
@@ -164,25 +193,28 @@ class PaperBroker:
         orders are worked (and expired contracts settled) inside it. Quotes for those, and for
         `instruments`, are fetched first, outside the lock."""
         wanted = {i.symbol: i for i in instruments}
+        closing: set[tuple[str, date]] = set()
         if work:
             with self._mutex:  # a quick read of what to price; no network under it
                 self._refresh()
                 wanted.update(self._quote_needs())
+                closing = self._close_needs()
         quotes: dict[str, Quote | None] = {}
         for symbol, inst in wanted.items():
             try:
                 quotes[symbol] = self._data.quote(inst)
             except Exception:
                 quotes[symbol] = None  # no price right now; read as such under the lock
+        closes = {(symbol, day): self._fetch_close(symbol, day) for symbol, day in closing}
         with self._mutex, _file_lock(self._path):
             self._refresh(force=True)
-            self._quotes = quotes
+            self._quotes, self._closes = quotes, closes
             try:
                 if work:
                     self._work_resting_orders()
                 yield
             finally:
-                self._quotes = None
+                self._quotes, self._closes = None, {}
 
     def _quote_needs(self) -> dict[str, Instrument]:
         """What working the resting orders will price: their contracts, and the stock under
@@ -193,12 +225,42 @@ class PaperBroker:
             if o.status is OrderStatus.OPEN
             for inst, _, _ in o.intent.leg_orders()
         }
-        today = self._clock().astimezone(MARKET_TZ).date()
-        for symbol in self._positions:
-            option = resolve_instrument(symbol).option
-            if option is not None and option.expiry.date() < today:
-                needs[option.underlying] = Instrument(option.underlying)
+        for symbol, _ in self._close_needs():
+            needs[symbol] = Instrument(symbol)
         return needs
+
+    def _close_needs(self) -> set[tuple[str, date]]:
+        """The stock and the expiry day of each expired contract held."""
+        return {
+            (option.underlying, option.expiry.date())
+            for option in (resolve_instrument(s).option for s in self._positions)
+            if option is not None and self._expired(option)
+        }
+
+    def _expired(self, option: OptionDetails) -> bool:
+        """Past the close on its expiry date: no more trading, and exercise is decided."""
+        day = option.expiry.date()
+        return self._clock() >= datetime.combine(day, _CALENDAR.close_time(day), MARKET_TZ)
+
+    def _fetch_close(self, symbol: str, day: date) -> Decimal | None:
+        """The stock's close on `day` from its daily bar, or None when the feed has none."""
+        start = datetime.combine(day, time(0), MARKET_TZ)
+        try:
+            bars = self._data.bars(
+                Instrument(symbol),
+                Timeframe.D1,
+                start.astimezone(UTC),
+                (start + timedelta(days=1)).astimezone(UTC),
+            )
+        except Exception:
+            return None
+        closes = [
+            b.close
+            for b in bars
+            if day in (b.ts.astimezone(MARKET_TZ).date(), b.ts.astimezone(UTC).date())
+            and _usable(b.close)
+        ]
+        return closes[-1] if closes else None
 
     def _quote(self, inst: Instrument) -> Quote:
         """A quote fetched before the lock was taken, else (an order another process added
@@ -594,65 +656,236 @@ class PaperBroker:
         return self._mark(symbol, avg) * qty * multiplier(resolve_instrument(symbol))
 
     def _settle_expired(self) -> bool:
-        """Close contracts past their expiry at intrinsic value, as one filled order each,
-        linked to the last order on the contract so the journal can follow it."""
-        today = self._clock().astimezone(MARKET_TZ).date()
+        """Exercise, assign or expire each contract held past the close on its expiry date
+        (see the module docstring), underlying by underlying; open orders on it expire."""
         changed = False
         for oid, o in list(self._orders.items()):  # held or not, a dead contract's orders end
             option = o.intent.instrument.option
-            if o.status is OrderStatus.OPEN and option and option.expiry.date() < today:
+            if o.status is OrderStatus.OPEN and option and self._expired(option):
                 self._orders[oid] = dataclasses.replace(o, status=OrderStatus.EXPIRED)
                 changed = True
-        for symbol in list(self._positions):
-            inst = resolve_instrument(symbol)
-            option = inst.option
-            if option is None or option.expiry.date() >= today:
-                continue
-            try:
-                q = self._quote(Instrument(option.underlying))
-                spot = next(p for p in (q.last, q.bid, q.ask) if _usable(p))
-            except Exception:
+        groups: dict[tuple[str, date], list[str]] = defaultdict(list)
+        for symbol in sorted(self._positions):
+            option = resolve_instrument(symbol).option
+            if option is not None and self._expired(option):
+                groups[(option.underlying, option.expiry.date())].append(symbol)
+        for (underlying, day), symbols in sorted(groups.items()):
+            price = self._settlement_price(underlying, day)
+            if price is None:
                 continue  # no stock price: try again on the next read
-            if option.right.value == "call":
-                intrinsic = max(spot - option.strike, Decimal(0))
-            else:
-                intrinsic = max(option.strike - spot, Decimal(0))
-            qty = self._positions[symbol][0]
-            side = Side.SELL if qty > 0 else Side.BUY
-            last = max(
-                (
-                    o
-                    for o in self._orders.values()
-                    if o.status is OrderStatus.FILLED
-                    and any(i.symbol == symbol for i, _, _ in o.intent.leg_orders())
-                ),
-                key=lambda o: o.submitted_at or datetime.min.replace(tzinfo=UTC),
-                default=None,
-            )
-            intent = OrderIntent(
-                self._ref,
-                inst,
-                side,
-                abs(qty),
-                OrderType.LIMIT,
-                limit_price=intrinsic.quantize(Decimal("0.01")) if intrinsic else Decimal("0.01"),
-                rationale=f"expired {option.expiry.date()}, settled at intrinsic {intrinsic}",
-                source="expiry",
-            )
-            order = Order(
-                f"paper-{uuid.uuid4().hex[:12]}",
-                intent,
-                OrderStatus.FILLED,
-                abs(qty),
-                intrinsic,
-                self._clock(),
-                parent_id=last.order_id if last is not None else None,
-            )
-            self._apply_fill(inst, side, abs(qty), intrinsic)
-            self._orders[order.order_id] = order
-            self.fills.append(Fill(order.order_id, inst, side, abs(qty), intrinsic, self._clock()))
+            for step in self._expiry_plan(underlying, symbols, price):
+                self._settle(step, price)
             changed = True
         return changed
+
+    def _settlement_price(self, underlying: str, day: date) -> Decimal | None:
+        """The stock's close on the expiry day, else its last price now."""
+        close = self._closes.get((underlying, day))
+        if close is not None:
+            return close
+        try:
+            q = self._quote(Instrument(underlying))
+        except Exception:
+            return None
+        return next((p for p in (q.last, q.bid, q.ask) if _usable(p)), None)
+
+    def _expiry_plan(
+        self, underlying: str, symbols: list[str], price: Decimal
+    ) -> list[_Settlement]:
+        """How each expired contract on `underlying` settles at `price`, in the order to book
+        it: shares bought (calls exercised, puts assigned), then shares sold (calls assigned,
+        then puts exercised, the highest strike first), then what expired worthless."""
+        mult = Decimal(multiplier(resolve_instrument(symbols[0])))
+        buys: list[_Settlement] = []
+        sells: list[tuple[int, Decimal, _Settlement]] = []
+        worthless: list[_Settlement] = []
+        for symbol in symbols:
+            inst = resolve_instrument(symbol)
+            option = inst.option
+            assert option is not None
+            call = option.right.value == "call"
+            moneyness = (price - option.strike) if call else (option.strike - price)
+            intrinsic = max(moneyness, Decimal(0))
+            step = _Settlement(inst, self._held(symbol), intrinsic)
+            long = step.contracts > 0
+            if intrinsic < CENT:
+                worthless.append(dataclasses.replace(step, intrinsic=Decimal(0)))
+            elif call == long:
+                buys.append(dataclasses.replace(step, shares=True))
+            else:  # a written call before a bought put: the obligation is met first
+                sells.append((0 if call else 1, -option.strike, step))
+        shares, cash = self._held(underlying), self.cash
+        for step in buys:
+            assert step.inst.option is not None
+            shares += abs(step.contracts) * mult
+            cash -= abs(step.contracts) * mult * step.inst.option.strike
+        # shares that calls written on later expiries need: a put can't sell those
+        others = {s: q for s, (q, _) in self._positions.items() if s not in symbols}
+        _, unpaired = pair_shorts(others)
+        kept = sum(
+            (
+                q * multiplier(resolve_instrument(s))
+                for s, q in unpaired.items()
+                if (o := resolve_instrument(s).option) is not None
+                and o.underlying == underlying
+                and o.right.value == "call"
+            ),
+            Decimal(0),
+        )
+        sold: list[_Settlement] = []
+        for _, _, step in sorted(sells, key=lambda s: (s[0], s[1])):
+            assert step.inst.option is not None
+            long, n = step.contracts > 0, abs(step.contracts)
+            free = shares - (kept if long else 0)
+            whole = max(min(n, free // mult), Decimal(0))
+            sign = 1 if long else -1
+            if whole:
+                sold.append(dataclasses.replace(step, contracts=sign * whole, shares=True))
+                shares -= whole * mult
+                cash += whole * mult * step.inst.option.strike
+            if n - whole:
+                what = "sell" if long else "deliver"
+                note = f"no {underlying} shares to {what}, and the paper broker doesn't sell short"
+                sold.append(dataclasses.replace(step, contracts=sign * (n - whole), note=note))
+                cash += sign * (n - whole) * mult * step.intrinsic
+        plan = buys + sold
+        if cash < 0:  # the shares can't be paid for: everything here settles in cash
+            note = f"not enough cash to take the {underlying} shares"
+            plan = [
+                dataclasses.replace(s, contracts=self._held(s.inst.symbol), shares=False, note=note)
+                for s in buys + [s for _, _, s in sells]
+            ]
+        return plan + worthless
+
+    def _settle(self, step: _Settlement, price: Decimal) -> None:
+        """Book one settlement: the contract closed (at nothing when it goes into shares or
+        expires worthless, at its intrinsic value when settled in cash) and the shares bought
+        or sold at the strike, as filled orders linked to the last order on the contract.
+        Results book an exercise at its value at expiry: the contract at its intrinsic value
+        and the shares at the stock's price (`book_price`), which adds up to the same cash."""
+        inst, option = step.inst, step.inst.option
+        assert option is not None
+        long, n, mult = step.contracts > 0, abs(step.contracts), multiplier(inst)
+        call = option.right.value == "call"
+        itm = step.intrinsic >= CENT
+        kind, source, verb = (
+            ("option_expired", "expiry", "expired")
+            if not itm
+            else ("option_exercise", "exercise", "exercised")
+            if long
+            else ("option_assignment", "assignment", "assigned")
+        )
+        last = max(
+            (
+                o
+                for o in self._orders.values()
+                if o.status is OrderStatus.FILLED
+                and o.intent.source not in SETTLEMENT_SOURCES  # one booked a moment ago
+                and any(i.symbol == inst.symbol for i, _, _ in o.intent.leg_orders())
+            ),
+            key=lambda o: o.submitted_at or datetime.min.replace(tzinfo=UTC),
+            default=None,
+        )
+        parent = last.order_id if last is not None else None
+        strike, stock = _num(option.strike), option.underlying
+        name = f"{option.underlying} {strike} {option.right.value}"
+        name = f"{_num(n)} {name}s" if n != 1 else name
+        received = Decimal(0)  # shares, signed
+        if not itm:
+            message = f"{name} expired worthless ({stock} closed at {_num(price)})"
+            settled = "worthless"
+        elif step.shares:
+            buying = call == long
+            received = n * mult if buying else -n * mult
+            did = "bought" if buying else ("sold" if long else "delivered")
+            message = f"{name} {verb}: {did} {_num(abs(received))} {stock} at {strike}"
+            settled = "shares"
+        else:
+            message = (
+                f"{name} {verb}, settled in cash at {_num(step.intrinsic)} a share ({step.note})"
+            )
+            settled = "cash"
+        cash_before = self.cash
+        close_id, stock_id = f"paper-{uuid.uuid4().hex[:12]}", None
+        paid = step.intrinsic if settled == "cash" else Decimal(0)
+        close_payload: dict[str, Any] = {}
+        if settled == "shares":
+            stock_id = f"paper-{uuid.uuid4().hex[:12]}"
+            close_payload["book_price"] = str(step.intrinsic)
+        rationale = f"{option.expiry.date()} expiry: {message}"
+        side = Side.SELL if long else Side.BUY
+        self._book(close_id, inst, side, n, paid, source, rationale, parent)
+        if stock_id is not None:
+            self._book(
+                stock_id,
+                Instrument(stock),
+                Side.BUY if received > 0 else Side.SELL,
+                abs(received),
+                option.strike,
+                source,
+                rationale,
+                parent,
+                {"book_price": str(price)},
+            )
+        close_payload["option_event"] = {
+            "kind": kind,
+            "symbol": inst.symbol,
+            "underlying": stock,
+            "right": option.right.value,
+            "strike": str(option.strike),
+            "expiry": option.expiry.date().isoformat(),
+            "position": "long" if long else "short",
+            "quantity": str(n),
+            "shares": str(received),
+            "settlement_price": str(price),
+            "intrinsic": str(step.intrinsic),
+            "settled": settled,
+            "cash": str(self.cash - cash_before),
+            "stock_order_id": stock_id,
+            "note": step.note,
+            "message": message,
+        }
+        self._orders[close_id] = dataclasses.replace(
+            self._orders[close_id], broker_payload=close_payload
+        )
+
+    def _book(
+        self,
+        order_id: str,
+        inst: Instrument,
+        side: Side,
+        qty: Decimal,
+        price: Decimal,
+        source: str,
+        rationale: str,
+        parent: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        """A filled order the broker made itself (no ticket), with its fill applied."""
+        intent = OrderIntent(
+            self._ref,
+            inst,
+            side,
+            qty,
+            OrderType.LIMIT,
+            limit_price=price.quantize(CENT) if price >= CENT else CENT,
+            rationale=rationale,
+            source=source,
+        )
+        now = self._clock()
+        order = Order(
+            order_id,
+            intent,
+            OrderStatus.FILLED,
+            qty,
+            price,
+            now,
+            parent_id=parent,
+            broker_payload=payload or {},
+        )
+        self._apply_fill(inst, side, qty, price)
+        self._orders[order_id] = order
+        self.fills.append(Fill(order_id, inst, side, qty, price, now))
 
     # -- persistence -----------------------------------------------------------------
     def _save(self) -> None:
@@ -724,6 +957,11 @@ def _stamp(path: Path) -> tuple[int, int, int] | None:
 
 def _group(order: Order) -> str:
     return order.parent_id or order.order_id
+
+
+def _num(value: Decimal) -> str:
+    """A number as people write it: 190, not 190.00 or 1.9E+2."""
+    return f"{value.normalize():f}"
 
 
 def _usable(price: Decimal | None) -> bool:

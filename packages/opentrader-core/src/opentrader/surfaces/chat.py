@@ -27,7 +27,7 @@ from ..core.models import OrderIntent, Side
 from ..core.options import underlying_of
 from ..core.spreads import analyze, describe_intent, describe_legs, limit_words
 from ..desks import Consult
-from ..governance import GATE_APPROVED, Review, StandingRule, Ticket
+from ..governance import GATE_APPROVED, Review, StandingRule, Ticket, sync_note
 from ..models.gateway import ToolCall
 from ..runtime.engine import ToolRun
 from ..tools import ToolSpec
@@ -765,7 +765,9 @@ class WebChat:
             changed = desk.gate.sync() if desk.gate is not None else []
             with self._lock:
                 for order in changed:
-                    self._add("note", f"Order {order.order_id} is now {order.status.value}.")
+                    note = sync_note(order)
+                    if note:
+                        self._add("note", f"{note[0].upper()}{note[1:]}.")
                 self._add("agent", result.text or "(no answer)")
                 if result.stop_reason == "token_budget":
                     self._ended = True

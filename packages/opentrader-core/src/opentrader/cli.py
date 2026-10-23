@@ -65,7 +65,7 @@ from .connectors.mcp import (
 )
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, OrderStatus, Side
-from .core.options import OptionsDataPort, resolve_instrument
+from .core.options import EXPIRY_EVENTS, OptionsDataPort, resolve_instrument
 from .core.paths import home
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .core.spreads import describe_intent, describe_legs, limit_words, risk_words
@@ -85,6 +85,7 @@ from .governance import (
     StandingRules,
     Ticket,
     is_live_ref,
+    sync_note,
     trade_tools,
 )
 from .governance.calendar import MARKET_TZ
@@ -672,7 +673,9 @@ def chat(
             continue
         if gate is not None:
             for order in gate.sync():
-                print(f"  · order {order.order_id} is now {order.status.value}", file=sys.stderr)
+                note = sync_note(order)
+                if note:
+                    print(f"  · {note}", file=sys.stderr)
         print(f"\nopentrader> {result.text}")
         if result.stop_reason == "token_budget":
             return 0
@@ -2002,6 +2005,8 @@ def summarize(event: JournalEvent) -> str:
         return consult_words(p)
     if event.kind == "fill":
         return f"{p['quantity']} at {p['price']}"
+    if event.kind in EXPIRY_EVENTS:  # "AAPL 190 call exercised: bought 100 AAPL at 190"
+        return str(p.get("message") or f"{p.get('symbol', '?')} {p.get('settled', 'settled')}")
     if event.kind == "tool_run":
         return f"{p['name']} {'ok' if p['ok'] else 'failed: ' + str(p['error'])}"
     if event.kind == "signal":
@@ -2088,6 +2093,7 @@ NOTIFY_WORDS = {
     "tickets": "ticket alert",
     "fills": "fill alert",
     "exits": "stop or target alert",
+    "expiries": "expiry alert",
     "failures": "failure alert",
     "halts": "halt alert",
     "loss_limit": "loss limit alert",
@@ -3139,10 +3145,10 @@ def ui_inbox_url() -> str | None:
 def order_sync(
     args: argparse.Namespace, journal: Journal, config: AutomationConfig
 ) -> Callable[[], None] | None:
-    """When a destination wants fills or exits: a call that asks the broker what filled
-    since the last call (stops and targets fill while nobody is watching), at most once a
-    minute. None when no destination wants them."""
-    if not any(n.alerts & {"fills", "exits"} for n in config.notifiers):
+    """When a destination wants fills, exits or expiries: a call that asks the broker what
+    filled since the last call (stops and targets fill, and options expire, while nobody is
+    watching), at most once a minute. None when no destination wants them."""
+    if not any(n.alerts & {"fills", "exits", "expiries"} for n in config.notifiers):
         return None
     gate: list[OrderGate] = []
     last = [0.0]
@@ -3613,9 +3619,14 @@ class UiConnectors:
         return getattr(pair[1], "mode", None) if pair[1] is not None else None
 
 
-def ui_snapshot(args: argparse.Namespace, connectors: UiConnectors | None = None) -> Any:
+def ui_snapshot(
+    args: argparse.Namespace, connectors: UiConnectors | None = None, journal: Journal | None = None
+) -> Any:
     """The account, positions, quotes and open orders, read fresh for each page: `opentrader
-    run` may be trading in another process."""
+    run` may be trading in another process. With `journal`, the paper broker's own changes
+    (resting orders filled, options exercised or expired) are journaled first, so the desk
+    shows them without a chat or the signal loop running."""
+    from .builtin.paper import PaperBroker
     from .surfaces.web import Snapshot
 
     connectors = connectors or UiConnectors(args)
@@ -3624,6 +3635,11 @@ def ui_snapshot(args: argparse.Namespace, connectors: UiConnectors | None = None
         why = connectors.problem or f"{args.broker} could not be opened"
         return Snapshot(error=f"{why}. Restart `opentrader ui` once it's fixed.")
     with connectors.use:
+        if journal is not None and data is not None and isinstance(broker, PaperBroker):
+            try:
+                OrderGate(broker, data, journal).sync()
+            except Exception:
+                pass  # the page still shows the account; the next sync journals it
         return _read_snapshot(data, broker)
 
 
@@ -3941,7 +3957,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
 
     return WebApp(
         journal,
-        snapshot=lambda: ui_snapshot(args, desk_connectors),
+        snapshot=lambda: ui_snapshot(args, desk_connectors, journal),
         broker_mode=desk_connectors.mode,
         place=tap_placer(args, journal, inbox),
         halt_path=halt_path(),
