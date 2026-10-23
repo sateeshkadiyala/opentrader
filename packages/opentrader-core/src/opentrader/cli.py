@@ -102,6 +102,15 @@ from .journal.challenges import (
 from .journal.results import Summary, review_summary
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
+from .playbooks.packs import (
+    PackError,
+    export_pack,
+    fetch_pack,
+    install_pack,
+    installed_packs,
+    read_pack,
+    remove_pack,
+)
 from .runtime.engine import (
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_TOKEN_BUDGET,
@@ -1818,6 +1827,65 @@ def list_skills() -> int:
     for skill in sorted(lib.skills.values(), key=lambda s: s.name):
         print(f"  {skill.name:<{width}}  {skill.description}  [{skill.source}]")
     print(f"add your own in {home() / 'skills'}/<name>/SKILL.md")
+    return 0
+
+
+def pack_command(args: argparse.Namespace) -> int:
+    what = args.pack_command or "list"
+    where = home()
+    try:
+        if what == "list":
+            return list_packs(where)
+        if what == "remove":
+            removed = remove_pack(args.name, where)
+            print(f"removed {args.name}: " + (", ".join(removed) or "nothing was left to remove"))
+            return 0
+        if what == "export":
+            data = export_pack(
+                library(),
+                desk_library(),
+                name=args.name,
+                description=args.description or "",
+                playbooks=args.playbook or (),
+                skills=args.skill or (),
+                desk_names=args.desk or (),
+            )
+            out = Path(args.output or f"{args.name}.zip").expanduser()
+            if out.exists() and not args.force:
+                print(f"error: {out} exists; --force writes over it", file=sys.stderr)
+                return 2
+            out.write_bytes(data)
+            with read_pack(data, Library(), label=str(out)) as pack:  # as others will see it
+                print("\n".join(pack.describe()))
+            print(f"wrote {out}; anyone can check it with `opentrader pack show {out.name}`")
+            return 0
+        source = args.source
+        data = fetch_pack(source) if "://" in source else Path(source).expanduser().read_bytes()
+        with read_pack(data, library(), desk_library(), label=source) as pack:
+            print("\n".join(pack.describe()))
+            if what == "show":
+                return 0
+            if not args.yes and not _confirm(f"install {pack.name}? [y/N] "):
+                print("nothing installed")
+                return 1
+            paths = install_pack(pack, where, source=source, replace=args.replace)
+    except (PackError, OSError) as exc:
+        print(f"error: {safe_error(str(exc))}", file=sys.stderr)
+        return 2
+    print(f"installed {pack.name} into {where}: {', '.join(paths)}")
+    print("`opentrader pack remove " + pack.name + "` takes it out again")
+    return 0
+
+
+def list_packs(where: Path) -> int:
+    packs = installed_packs(where)
+    if not packs:
+        print("no packs installed; `opentrader pack install FILE_OR_LINK` adds one")
+        return 0
+    for name, e in sorted(packs.items()):
+        print(f"  {name}  {e.get('description', '')}")
+        print(f"    from {e.get('source', '?')} on {str(e.get('installed_at', ''))[:10]}")
+        print(f"    {', '.join(e.get('paths', [])) or '(nothing left)'}")
     return 0
 
 
@@ -4236,6 +4304,27 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("playbooks", help="list installed playbooks (desk personas)")
     sub.add_parser("skills", help="list installed skills")
+    pack_cmd = sub.add_parser("pack", help="share playbooks, skills and desks as a .zip")
+    pack_sub = pack_cmd.add_subparsers(dest="pack_command")
+    pack_export = pack_sub.add_parser("export", help="write installed items into a pack")
+    pack_export.add_argument("name", help="the pack's name, such as my-swing")
+    pack_export.add_argument("--playbook", action="append", help="a playbook (repeatable)")
+    pack_export.add_argument("--skill", action="append", help="a skill (repeatable)")
+    pack_export.add_argument("--desk", action="append", help="a desk (repeatable)")
+    pack_export.add_argument("--description", help="one line on what it's for")
+    pack_export.add_argument("-o", "--output", help="the .zip to write (default NAME.zip)")
+    pack_export.add_argument("--force", action="store_true", help="write over the file")
+    pack_show = pack_sub.add_parser("show", help="what a pack holds, without installing it")
+    pack_show.add_argument("source", help="a .zip file or an https link")
+    pack_install = pack_sub.add_parser("install", help="check a pack, then install it")
+    pack_install.add_argument("source", help="a .zip file or an https link")
+    pack_install.add_argument("--yes", action="store_true", help="don't ask before installing")
+    pack_install.add_argument(
+        "--replace", action="store_true", help="install over items you already have"
+    )
+    pack_sub.add_parser("list", help="installed packs")
+    pack_remove = pack_sub.add_parser("remove", help="take out what a pack installed")
+    pack_remove.add_argument("name")
     sub.add_parser("desks", help="list desks: a lead trader and the specialists it can ask")
 
     doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
@@ -4590,6 +4679,8 @@ def main(argv: list[str] | None = None) -> int:
         return list_playbooks()
     if args.command == "skills":
         return list_skills()
+    if args.command == "pack":
+        return pack_command(args)
     if args.command == "desks":
         return list_desks()
     if args.command == "doctor":

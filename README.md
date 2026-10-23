@@ -401,6 +401,38 @@ You help a dividend investor. Buy in small pieces, never chase a price ...
 
 A standing rule can be limited to one playbook with `opentrader rules add --playbook swing`.
 
+### Sharing them as packs
+
+A pack is a .zip of playbooks, skills and desks, so a trader can hand theirs to someone else:
+
+```bash
+opentrader pack export my-swing --desk swing-desk --playbook breakout -o my-swing.zip
+opentrader pack show https://example.com/my-swing.zip     # what it holds; installs nothing
+opentrader pack install my-swing.zip                      # shows it again, then asks
+opentrader pack list
+opentrader pack remove my-swing
+```
+
+A desk brings its playbook, and a playbook the skills it names (built-in ones stay out:
+everyone has them). Nothing in a pack runs as code. A playbook's risk limits can only
+tighten yours, a skill is text the agent reads, and a desk's specialists only get read-only
+tools. Words can still steer the agent, so `show` lays out each item (risk limits, tools,
+models, files) and lists lines worth reading first: links, and anything that tries to
+override instructions or asks for keys.
+
+Before anything is written, a pack is checked:
+- It may hold only `pack.toml`, `playbooks/`, `skills/` and `desks/`.
+- Only text files (Markdown, text, CSV, JSON, TOML, YAML), with no links, hidden files or
+  paths that climb out.
+- At most 200 files and 2 MB.
+- Every item must load the way opentrader loads it.
+
+Links must be https. Installing never overwrites a playbook, skill or desk of yours unless
+you pass `--replace`; one with a built-in's name shadows it without touching it.
+`~/.opentrader/packs.toml` records what each pack put in, so `remove` takes out exactly
+that. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
+link to check a pack, install it, or remove one.
+
 ## Desks
 
 A **desk** is a small team of agents. You talk to its **lead trader**, the only one that can
@@ -1130,6 +1162,7 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | `opentrader notify` | Lists the `[[notify]]` destinations and what each gets; `test [REF]` sends a test message |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader desks` | Lists installed desks with their roles, models and tools |
+| `opentrader pack` | Share playbooks, skills and desks: `export`, `show`, `install`, `list`, `remove` |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader challenge` | Paper challenges: `start NAME`, `status`, `stop NAME`, `list` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |

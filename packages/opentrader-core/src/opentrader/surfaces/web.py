@@ -75,6 +75,7 @@ from ..core.options import (
 )
 from ..core.paths import home
 from ..core.serialize import order_from_json
+from ..desks.loader import DeskLibrary, load_desks
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import LiveAccounts, is_live_ref
@@ -84,6 +85,15 @@ from ..governance.tools import option_intent, stock_intent
 from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
 from ..journal.challenges import Score as ChallengeScore
 from ..journal.challenges import challenges, score, start_challenge, stop_challenge
+from ..playbooks import Library, load_library
+from ..playbooks.packs import (
+    PackError,
+    fetch_pack,
+    install_pack,
+    installed_packs,
+    read_pack,
+    remove_pack,
+)
 from ..tools.registry import Tier
 from ..triggers.config import ALERT_KINDS, AutomationConfig, Notify
 from ..triggers.inbox import Inbox, InboxItem
@@ -715,6 +725,7 @@ class WebApp:
             "/settings/notify": self._notify_page,
             "/settings/risk": self._risk,
             "/settings/mcp": self._mcp_page,
+            "/settings/library": self._library_page,
         }
 
     def _safe_back(self, back: str) -> str:
@@ -1067,6 +1078,15 @@ class WebApp:
         return _back("/signals", text)
 
     def _post_settings(self, path: str, form: dict[str, str]) -> Response:
+        if path == "/settings/library/install":
+            return self._install_pack(form)
+        if path == "/settings/library/remove":
+            back = "/settings/library"
+            try:
+                removed = remove_pack(form.get("name", "")[:64], home())
+            except PackError as exc:
+                return _back(back, f"Nothing removed: {exc}.")
+            return _back(back, f"Removed {len(removed)} item{'s' * (len(removed) != 1)}.")
         if path == "/settings/doctor/run":
             return self._run_doctor(form.get("model") == "1")
         if path == "/settings/notify/test":
@@ -2198,6 +2218,123 @@ class WebApp:
             )
         return "Get started", "\n".join(parts)
 
+    def _library_page(self, query: dict[str, str]) -> tuple[str, str]:
+        where = home()
+        lib = load_library(where)
+        desks = load_desks(where)
+        parts = [
+            '<p class="muted">A pack is a .zip of playbooks, skills and desks someone shares. '
+            "Nothing in it runs as code, and a playbook can only tighten your risk limits, but "
+            "its words steer the agent: check it before you install it. Make one with "
+            "<code>opentrader pack export</code>.</p>"
+        ]
+        url = query.get("url", "").strip()[:500]
+        parts.append(
+            '<form method="get" action="/settings/library" class="grid">'
+            f'<label>Pack link <input name="url" type="url" value="{escape(url)}" '
+            'placeholder="https://.../my-pack.zip" required></label>'
+            "<button>Check it</button></form>"
+        )
+        if url:
+            parts.append(self._pack_preview(url, lib, desks))
+        packs = installed_packs_safe(where)
+        if packs:
+            parts.append("<h2>Installed packs</h2>")
+            rows = [
+                [
+                    escape(name),
+                    escape(str(e.get("description", ""))),
+                    escape(", ".join(e.get("paths", [])) or "(nothing left)"),
+                    '<form method="post" action="/settings/library/remove">'
+                    f'<input type="hidden" name="name" value="{escape(name)}">'
+                    "<button>Remove</button></form>",
+                ]
+                for name, e in sorted(packs.items())
+            ]
+            parts.append(_table(["Pack", "What it's for", "Installed", ""], rows))
+        for title, found in (
+            ("Playbooks", lib.playbooks),
+            ("Skills", lib.skills),
+            ("Desks", desks.desks),
+        ):
+            parts.append(f"<h2>{title}</h2>")
+            parts.append(
+                _table(
+                    ["Name", "What it does", "From"],
+                    [
+                        [escape(n), escape(x.description), escape(x.source)]
+                        for n, x in sorted(found.items())
+                    ],
+                )
+            )
+        return "Playbooks, skills and packs", "\n".join(parts)
+
+    def _pack_preview(self, url: str, lib: Library, desks: DeskLibrary) -> str:
+        try:
+            data = fetch_pack(url)
+            with read_pack(data, lib, desks, label=url) as pack:
+                items = "".join(
+                    f"<li><strong>{escape(i.kind)} {escape(i.name)}</strong>"
+                    + (
+                        f' <span class="warn">replaces '
+                        f"{'the built-in one' if i.replaces == 'builtin' else 'yours'}</span>"
+                        if i.replaces
+                        else ""
+                    )
+                    + f": {escape(i.description)}"
+                    + "".join(f'<br><span class="muted">{escape(d)}</span>' for d in i.details)
+                    + "</li>"
+                    for i in pack.items
+                )
+                flags = "".join(
+                    f"<li><code>{escape(f.where)}:{f.line}</code> ({escape(f.why)}) "
+                    f"{escape(f.text)}</li>"
+                    for f in pack.flags
+                )
+                yours = any(i.replaces == "yours" for i in pack.items)
+                replace = (
+                    '<label class="check"><input type="checkbox" name="replace" value="1"> '
+                    "Install over the ones I have</label>"
+                    if yours
+                    else ""
+                )
+                return (
+                    f'<section class="card pack"><h2>{escape(pack.name)}</h2>'
+                    + (f"<p>{escape(pack.description)}</p>" if pack.description else "")
+                    + f"<ul>{items}</ul>"
+                    + (
+                        f'<p class="warn">Read these lines before you trust it:</p><ul>{flags}</ul>'
+                        if flags
+                        else ""
+                    )
+                    + '<form method="post" action="/settings/library/install">'
+                    f'<input type="hidden" name="url" value="{escape(url)}">'
+                    f'<input type="hidden" name="sha256" value="{pack.sha256}">'
+                    f'{replace}<button class="primary">Install {escape(pack.name)}</button>'
+                    f'</form><p class="muted sha">sha256 {pack.sha256}</p></section>'
+                )
+        except PackError as exc:
+            return f'<p class="bad">Can\'t use that pack: {escape(str(exc))}.</p>'
+
+    def _install_pack(self, form: dict[str, str]) -> Response:
+        url = form.get("url", "").strip()[:500]
+        back = f"/settings/library?url={quote(url)}"
+        where = home()
+        try:
+            data = fetch_pack(url)
+            with read_pack(data, load_library(where), load_desks(where), label=url) as pack:
+                if pack.sha256 != form.get("sha256", ""):
+                    return _back(back, "The pack changed since you checked it. Check it again.")
+                paths = install_pack(pack, where, source=url, replace=form.get("replace") == "1")
+        except PackError as exc:
+            return _back(back, f"Not installed: {exc}.")
+        self.journal.record("pack_installed", {"name": pack.name, "source": url, "paths": paths})
+        return _back(
+            "/settings/library",
+            f"Installed {pack.name}: {', '.join(paths)}. Restart the UI to pick its playbooks "
+            "and desks in the chat menu.",
+        )
+
     def _challenges(self, query: dict[str, str]) -> tuple[str, str]:
         now = datetime.now(UTC)
         every = challenges(self.journal)
@@ -2448,6 +2585,8 @@ sell after this many days.</li></ul></details>"""
             "Change them here.",
             "/settings/mcp": "The MCP servers in mcp.toml: up or down, each tool's tier, "
             "sign-in, and making a tool stricter.",
+            "/settings/library": "The playbooks, skills and desks you have, and packs: "
+            "check one from a link before you install it, or take one out.",
         }
         cards = "".join(
             f'<div class="card"><a href="{href}"><strong>{name}</strong></a>'
@@ -3417,6 +3556,8 @@ a.btn:hover { border-color: var(--accent); color: var(--accent); }
 ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
 .step p { margin: 0 0 6px; } .step.done { opacity: .75; }
 
+.pack h2 { margin-top: 0; } .sha { overflow-wrap: anywhere; }
+
 .meter { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden;
   margin: 8px 0; }
 .meter span { display: block; height: 100%; background: var(--accent); }
@@ -3595,6 +3736,7 @@ _SETTINGS = [
     ("/settings/notify", "Notifications"),
     ("/settings/risk", "Risk limits"),
     ("/settings/mcp", "MCP servers"),
+    ("/settings/library", "Playbooks, skills and packs"),
 ]
 
 # Our one script: send chat messages and answers in the background, poll the chat while the
@@ -5606,6 +5748,13 @@ def _remember(store: dict[str, Any], value: Any, keep: int = 20) -> str:
 def _mask(text: str) -> str:
     """`text` with anything that looks like a key or token blanked out."""
     return _SECRET.sub("••••••", str(text))
+
+
+def installed_packs_safe(where: Path) -> dict[str, dict[str, Any]]:
+    try:
+        return installed_packs(where)
+    except PackError:
+        return {}
 
 
 _CHALLENGE_WORDS = {
