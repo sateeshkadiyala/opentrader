@@ -348,6 +348,12 @@ class RiskContext:
             return ref
         return ref * (1 + self.gap_pct / 100)
 
+    @property
+    def price_now(self) -> Decimal | None:
+        """`order_price` without the market-order cushion: what the order would trade at now."""
+        limit = self.intent.limit_price
+        return limit if limit is not None else self.reference_price
+
     def market_order(self) -> bool:
         i = self.intent
         return i.order_type is OrderType.MARKET and i.limit_price is None
@@ -648,6 +654,16 @@ def market_gap(ctx: RiskContext, limits: RiskLimits) -> Decimal:
     return limits.market_gap_pct
 
 
+def _open_buy_price(ctx: RiskContext, limits: RiskLimits, order: Order) -> Decimal | None:
+    """An open buy in the order's symbol, per share: its limit, else the live price, a stock
+    market buy's cushioned while it waits for the open, as a new one is."""
+    if order.intent.limit_price is not None:
+        return order.intent.limit_price
+    ref = ctx.reference_price
+    gap = market_gap(replace(ctx, intent=order.intent), limits)
+    return ref if ref is None or not gap else ref * (1 + gap / 100)
+
+
 def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     """An old quote makes every price-based check wrong (a gap since then, a halt), and
     delayed feeds are common. Outside the regular session quotes are old by nature, so the
@@ -668,7 +684,7 @@ def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     oldest = min((q for q in quotes if q is not None), key=lambda q: _aware(q.ts))
     ts = _aware(oldest.ts)
     minutes = (ctx.now - ts).total_seconds() / 60
-    if minutes > limits.max_quote_age_minutes:
+    if minutes >= limits.max_quote_age_minutes:  # a 15-minute delayed feed is too old
         return CheckResult(
             "quote_age",
             False,
@@ -728,17 +744,20 @@ def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
                 f"is {limits.max_risk_per_trade_pct}%",
             )
         return CheckResult("risk_at_stop", True, f"premium at risk {_money(risk)} ({pct:.2f}%)")
-    if i.take_profit is not None and i.take_profit <= entry:
+    # The target and the stop must sit either side of the price now; the risk is measured
+    # from the entry, a market buy's cushioned one while it waits for the open.
+    now = ctx.price_now or entry
+    if i.take_profit is not None and i.take_profit <= now:
         return CheckResult(
-            "risk_at_stop", False, f"take-profit {i.take_profit} is not above the entry {entry}"
+            "risk_at_stop", False, f"take-profit {i.take_profit} is not above the entry {now}"
         )
     if i.stop_loss is None:
         if limits.require_stop_loss:
             return CheckResult("risk_at_stop", False, "buys need a stop-loss on this account")
         return CheckResult("risk_at_stop", True, "no stop-loss; not measured")
-    if i.stop_loss >= entry:
+    if i.stop_loss >= now:
         return CheckResult(
-            "risk_at_stop", False, f"stop-loss {i.stop_loss} is not below the entry {entry}"
+            "risk_at_stop", False, f"stop-loss {i.stop_loss} is not below the entry {now}"
         )
     equity = ctx.account.equity
     if equity <= 0:
@@ -805,10 +824,8 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
     held = ctx.held(symbol)
     current = _value(held) if held else Decimal(0)
     pending = sum(
-        # valued as check_position_size values them: an open market buy at the live price
-        (o.intent.limit_price or ctx.reference_price or unit)
-        * (o.intent.quantity - o.filled_quantity)
-        * mult
+        # valued as check_position_size values them
+        (_open_buy_price(ctx, limits, o) or unit) * (o.intent.quantity - o.filled_quantity) * mult
         for o in ctx.open_buys(symbol)
     )
     caps = {
@@ -828,8 +845,9 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
                 equity * limits.max_crypto_pct / 100 - _crypto_exposure(ctx)
             ) / price
         if stop is not None:
-            if stop >= unit:
-                return {"error": f"stop-loss {stop} is not below the price {unit}"}
+            now = ctx.price_now or unit
+            if stop >= now:
+                return {"error": f"stop-loss {stop} is not below the price {now}"}
             per_unit = unit - protective_exit(ctx, limits)
             caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / per_unit
     if ctx.is_crypto:  # coins trade in fractions
@@ -948,7 +966,7 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     # add up to a position far over the limit once they fill.
     pending = Decimal(0)
     for order in ctx.open_buys(symbol):
-        price = order.intent.limit_price or ctx.reference_price
+        price = _open_buy_price(ctx, limits, order)
         if price is None:
             return CheckResult("position_size", False, "cannot value open orders without a price")
         pending += price * (order.intent.quantity - order.filled_quantity) * ctx.multiplier
@@ -963,7 +981,10 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def _spread_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
-    """A spread's max loss, as a share of equity."""
+    """A spread's max loss, as a share of equity, with what is already at stake in its
+    contracts: long legs held at their value, what the shorts held can still lose, and open
+    spreads on them at their max loss. Otherwise the same spread placed again and again
+    could add up to a position far over the limit."""
     if ctx.reduces():
         return CheckResult("position_size", True, "closes a spread")
     risk, equity = ctx.max_loss, ctx.account.equity
@@ -971,14 +992,34 @@ def _spread_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult("position_size", False, "cannot value the spread")
     if equity <= 0:
         return CheckResult("position_size", False, "cannot size against zero equity")
-    pct = risk / equity * 100
+    legs = {inst.symbol for inst, _, _ in ctx.intent.leg_orders()}
+    current = sum(
+        (_value(p) for p in ctx.positions if p.instrument.symbol in legs and p.quantity > 0),
+        Decimal(0),
+    )
+    pairs, _ = pair_shorts(_holdings(ctx))
+    current += sum((p.collateral for p in pairs if p.short.symbol in legs), Decimal(0))
+    for o in ctx.open_spreads():
+        theirs = o.intent.leg_orders()
+        if not legs & {inst.symbol for inst, _, _ in theirs}:
+            continue
+        if all(not ctx.leg_opens(inst.symbol, side) for inst, side, _ in theirs):
+            continue  # closing a spread
+        try:
+            shape = analyze(o.intent)
+        except ValueError:
+            continue
+        current += shape.max_loss * (o.intent.quantity - o.filled_quantity) / o.intent.quantity
+    pct = (current + risk) / equity * 100
+    also = f", with {_money(current)} already at stake in its contracts" if current else ""
     if pct > limits.max_position_pct:
         return CheckResult(
             "position_size",
             False,
-            f"its max loss would be {pct:.1f}% of equity; the limit is {limits.max_position_pct}%",
+            f"its max loss would be {pct:.1f}% of equity{also}; the limit is "
+            f"{limits.max_position_pct}%",
         )
-    return CheckResult("position_size", True, f"max loss {pct:.1f}% of equity")
+    return CheckResult("position_size", True, f"max loss {pct:.1f}% of equity{also}")
 
 
 def check_open_positions(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
@@ -1149,8 +1190,19 @@ def _check_spread(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     )
 
 
-def _holdings(ctx: RiskContext) -> dict[str, Decimal]:
-    return {p.instrument.symbol: p.quantity for p in ctx.positions if p.quantity}
+def _holdings(ctx: RiskContext, *, selling: bool = False) -> dict[str, Decimal]:
+    """Positions held, signed. With `selling`, each long contract less what open one-leg
+    sells of it would take: a long on its way out can't be counted on to cover a short."""
+    held = {p.instrument.symbol: p.quantity for p in ctx.positions if p.quantity}
+    if selling:
+        for o in ctx.open_orders:
+            i = o.intent
+            symbol = i.instrument.symbol
+            if not i.legs and i.side is Side.SELL and i.instrument.option is not None:
+                if held.get(symbol, Decimal(0)) > 0:
+                    left = i.quantity - o.filled_quantity
+                    held[symbol] = max(held[symbol] - left, Decimal(0))
+    return held
 
 
 def _needs(holdings: dict[str, Decimal]) -> tuple[dict[str, Decimal], Decimal]:
@@ -1174,8 +1226,9 @@ def _needs(holdings: dict[str, Decimal]) -> tuple[dict[str, Decimal], Decimal]:
 def _uncovers(ctx: RiskContext) -> CheckResult | None:
     """A failed check when selling a long contract (alone or as a spread's leg) would leave
     a short contract held with nothing behind it: no long one, and too few shares (a call)
-    or too little cash (a put). None when it leaves nothing worse covered than before."""
-    before = _holdings(ctx)
+    or too little cash (a put). None when it leaves nothing worse covered than before.
+    Longs already on open sells count as gone."""
+    before = _holdings(ctx, selling=True)
     after = dict(before)
     for inst, side, qty in ctx.intent.leg_orders():
         after[inst.symbol] = after.get(inst.symbol, Decimal(0)) + (
@@ -1218,9 +1271,10 @@ def _written(
 ) -> list[tuple[Instrument, Decimal]]:
     """The calls or puts on `underlying` written: short contracts held that no long
     contract held covers, and open one-leg sells of contracts not held (sells to open), with
-    how many of each. A spread's short legs are covered by its long legs."""
+    how many of each. A spread's short legs are covered by its long legs, unless an open
+    sell would take the long away."""
     out: list[tuple[Instrument, Decimal]] = []
-    _, unpaired = pair_shorts(_holdings(ctx))
+    _, unpaired = pair_shorts(_holdings(ctx, selling=True))
     for symbol, n in unpaired.items():
         inst = resolve_instrument(symbol)
         o = inst.option

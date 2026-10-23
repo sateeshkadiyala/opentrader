@@ -214,7 +214,7 @@ max_open_positions = 10
 max_orders_per_day = 20
 max_daily_loss_pct = 3          # of start-of-day equity; blocks new buys, sells still allowed
 price_band_pct = 5              # how far a limit price may sit from the latest quote
-check_quote_age = true          # while the market is open, refuse quotes older than the next line
+check_quote_age = true          # while the market is open, refuse quotes at least as old as the next line
 max_quote_age_minutes = 15
 max_spread_pct = 2              # refuse a market order when the bid/ask spread is wider (% of mid)
 market_gap_pct = 5              # while closed, check a market buy this far above the quote
@@ -234,8 +234,10 @@ A market order buys at the ask and sells at the bid. One into a spread wider tha
 `max_spread_pct` is refused: use a limit order. A stock market order placed while the
 regular session is closed waits for the open, after a night's or a weekend's news, so a
 market buy is checked as if the price were `market_gap_pct` higher (order value, position
-size, risk at the stop, buying power), and the agent's sizing tool uses the same price.
-Limit orders, sells and crypto aren't cushioned. A playbook can raise the cushion but not
+size, risk at the stop, buying power), and the agent's sizing tool, the ticket and standing
+rules use the same price; market buys already waiting for the open count at it too. Its
+stop-loss and take-profit must still sit either side of the price now. Limit orders, sells
+and crypto aren't cushioned. A playbook can raise the cushion but not
 lower it.
 
 Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,
@@ -337,7 +339,7 @@ New York time, 1 p.m. on an early-close day) is settled the next time the accoun
 against the stock's close that day (its daily bar; the last price when the feed has none).
 It follows OCC's rule: a contract $0.01 or more in the money is exercised, anything less
 expires worthless. There is no setting to stop it, so close a contract before the bell if
-you don't want the shares.
+you don't want the shares: after it, the paper broker takes no orders on the contract.
 
 | Held at expiry, in the money | What happens |
 | --- | --- |
@@ -351,7 +353,8 @@ money on both legs nets out: a 190/200 call spread with the stock at 205 buys 10
 delivers them at 200. The paper broker never sells short, so a put exercised without the
 shares, or a written call whose shares aren't there (a spread's short leg left uncovered when
 the long one ended out of the money), settles in cash at its intrinsic value instead; so does
-everything on a stock whose shares the cash can't pay for. Each contract settled is journaled
+everything on a stock whose shares the cash can't pay for (cash set aside for puts and spreads
+you still hold doesn't count). Each contract settled is journaled
 as `option_exercise`, `option_assignment` or `option_expired`, with the fills, and shown on
 the desk and in the journal ("AAPL 190 call exercised: bought 100 AAPL at 190"); the
 `expiries` alert sends it. Results score an exercised or assigned contract at its intrinsic
@@ -436,7 +439,9 @@ price comes back. A wider gap fills more often but can sell lower.
 - **On a buy**: give it a stop-loss, in the chat or on the pair's order ticket. The buy goes
   first, alone. Once it has filled, opentrader places the stop-limit sell for the coins it
   bought, linked to the buy in the journal, with no second approval: you approved the buy
-  with its stop. A partly filled buy waits until it is done filling. The stop is placed once,
+  with its stop. A partly filled buy waits until it is done filling. A buy that rests (a
+  limit) gets its stop when opentrader next sees it filled: `opentrader run` checks each
+  minute while a stop waits, and a chat checks after every turn. The stop is placed once,
   even across restarts. If it can't be placed (the broker refuses it or can't be reached),
   the journal says so, the Desk shows "has no stop" with an Add stop button, and destinations
   in `[[notify]]` that take `failures` get an alert. It is never tried again on its own, so it
@@ -769,7 +774,8 @@ model. The parser is plain pattern matching, so a message can't talk its way pas
 | `long ETH 3,450 sl 3,300 tp 3,700` | ETH/USD in a source with `crypto = true`; skipped elsewhere |
 
 An option needs its expiry. A date without a year (11/20, Nov 20) is the next one on or after
-the day the message was sent, in New York; a contract with no expiry at all (`BUY AAPL 190C`)
+the day the message was sent, in New York (one that passed in the last 90 days counts as
+expired, not as next year's); a contract with no expiry at all (`BUY AAPL 190C`)
 is skipped rather than guessed at or read as the stock, and so are spreads (190C/200C) and
 contracts already expired or more than three years out. A contract with no side is read only
 when it isn't a question. A pair must be quoted in US dollars: BTC/USDT and ETH/BTC calls are

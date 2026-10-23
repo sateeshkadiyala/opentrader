@@ -229,6 +229,13 @@ def test_old_quotes_block_while_the_market_is_open():
     )
 
 
+def test_a_quote_exactly_at_the_age_limit_is_too_old():
+    # IBKR stamps a delayed quote exactly 15 minutes old; that must not pass the 15 limit
+    delayed = Quote(AAPL, D(100), D(100), D(100), datetime(2026, 10, 15, 15, 45, tzinfo=UTC))
+    assert "15 minutes old" in failures(ctx(quote=delayed))["quote_age"]
+    assert "quote_age" not in failures(ctx(quote=delayed), max_quote_age_minutes=16)
+
+
 def test_quote_age_tightens_and_has_a_hard_cap():
     with pytest.raises(ValueError, match="hard limit"):
         RiskLimits(max_quote_age_minutes=600)
@@ -467,3 +474,39 @@ def test_a_playbook_can_only_raise_the_cushion_and_narrow_the_spread():
         RiskLimits.from_mapping({"market_gap_pct": 101})
     with pytest.raises(ValueError, match="max_spread_pct can be at most 50"):
         RiskLimits.from_mapping({"max_spread_pct": 51})
+
+
+def test_a_closed_market_buys_stop_and_target_are_checked_against_the_price_now():
+    from opentrader.governance.risk import max_buy_shares
+
+    def weekend(stop=None, target=None):
+        i = dataclasses.replace(
+            intent(qty="5"),
+            stop_loss=D(stop) if stop else None,
+            take_profit=D(target) if target else None,
+        )
+        return ctx(i, now=SATURDAY, quote=Quote(AAPL, D(100), D(100), D(100), SATURDAY))
+
+    # a stop above today's $100 would sell at once; the cushion (checked at $105) hid it
+    assert "stop-loss 102 is not below the entry 100" in failures(weekend("102"))["risk_at_stop"]
+    assert max_buy_shares(weekend("102"), RiskLimits())["error"].startswith("stop-loss 102")
+    # a target above today's price is fine, though under the cushioned $105
+    assert "risk_at_stop" not in failures(weekend("95", "104"))
+    # the risk at the stop is still measured from the cushioned entry: 5 x ($105 - $95)
+    assert detail(weekend("95"), "risk_at_stop").detail.startswith("risks $50.00")
+
+
+def test_an_open_market_buy_waiting_for_the_open_counts_at_the_cushioned_price():
+    from opentrader.governance.risk import max_buy_shares
+
+    waiting = Order("o1", intent(qty="120"), OrderStatus.OPEN)  # placed last night
+    weekend = ctx(
+        intent(qty="120"),
+        now=SATURDAY,
+        quote=Quote(AAPL, D(100), D(100), D(100), SATURDAY),
+        open_orders=[waiting],
+    )
+    # two buys of 120 at $105 are 25.2% of equity, as one buy of 240 would be
+    assert "would be 25.2% of equity" in failures(weekend)["position_size"]
+    out = max_buy_shares(weekend, RiskLimits(max_order_notional=D(100000)))
+    assert out["max_shares"] == 118 and out["limited_by"] == "max_position_value"

@@ -402,3 +402,27 @@ def test_an_order_that_replaces_exits_is_checked_without_them_and_sent_once_they
     gate.approver = lambda ticket: gate.cancel(stop_id).status is OrderStatus.CANCELED
     res = gate.propose(close, replacing=[stop_id])
     assert res.outcome == "submitted" and broker.positions() == []
+
+
+def test_a_market_buy_while_closed_is_ticketed_and_ruled_at_its_cushioned_value():
+    from opentrader.governance import StandingRules
+
+    saturday = datetime(2026, 10, 17, 16, 0, tzinfo=UTC)
+    data = Prices(AAPL=100)
+    journal = Journal(clock=lambda: saturday)
+    approver = Approver()
+    gate = OrderGate(
+        PaperBroker(data, clock=lambda: saturday),
+        data,
+        journal,
+        None,
+        approver,
+        clock=lambda: saturday,
+    )
+    # 10 at $100 is $1,000 now, but it is checked at $1,050 since it fills at Monday's open
+    ticket = gate.check(buy())
+    assert ticket.est_price == D("105") and ticket.est_notional == D("1050")
+    gate.standing = StandingRules(journal, clock=lambda: saturday)
+    gate.standing.add(D(1020))
+    res = gate.propose(buy())
+    assert res.approved_by == "user:local" and approver.tickets[-1].est_notional == D("1050")

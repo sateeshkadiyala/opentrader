@@ -73,6 +73,22 @@ PLACING_TIMEOUT = timedelta(minutes=2)
 FREE_WAIT = timedelta(minutes=10)
 
 
+def _same_price(price: Decimal | None, journaled: Any) -> bool:
+    try:
+        return price is not None and price == Decimal(str(journaled))
+    except ArithmeticError:
+        return False
+
+
+def stops_waiting(journal: Journal) -> bool:
+    """Whether a crypto buy's stop-loss is still to be placed: its buy not done filling, or
+    the stop being sent. Only a `sync` that sees the fill places it."""
+    latest: dict[str, Any] = {}
+    for event in journal.events(kind="protective_stop"):
+        latest[event.order_id or ""] = event.payload.get("state")
+    return any(state in ("waiting", "placing") for state in latest.values())
+
+
 def sync_note(order: Order) -> str | None:
     """An order `sync` journaled, in words: what happened to an option at expiry ("AAPL 190
     call exercised: bought 100 AAPL at 190"), else its new status. None for the share order
@@ -188,7 +204,9 @@ class OrderGate:
         )
 
         ctx = self._context(intent, replacing)
-        report = self._engine(ctx).check(ctx)
+        engine = self._engine(ctx)
+        ctx = engine.priced(ctx)  # the ticket and standing rules see what the checks priced
+        report = engine.check(ctx)
         self.journal.record(
             "risk_check",
             {"passed": report.passed, "checks": report.checks},
@@ -342,7 +360,7 @@ class OrderGate:
                 ticket_id=ticket_id,
                 order_id=order.order_id,
             )
-            self._protect([order])
+            self._protect([order], only=order.order_id)
             message += self._protection_words(order.order_id)
         return ProposalResult(ticket_id, "submitted", report, order, message, approved_by, review)
 
@@ -399,7 +417,9 @@ class OrderGate:
         review to use that verdict again."""
         intent = self._shape(intent)
         ctx = self._context(intent, replacing)
-        report = self._engine(ctx).check(ctx)
+        engine = self._engine(ctx)
+        ctx = engine.priced(ctx)
+        report = engine.check(ctx)
         ticket = Ticket(
             "preview",
             intent,
@@ -448,12 +468,16 @@ class OrderGate:
             latest[event.order_id or ""] = event
         return latest
 
-    def _protect(self, orders: Sequence[Order]) -> list[Order]:
+    def _protect(self, orders: Sequence[Order], only: str | None = None) -> list[Order]:
         """Place the stop-loss of each crypto buy in `orders` that is done filling (a partial
-        fill waits for the rest), for the coins it bought. Returns the stops placed."""
+        fill waits for the rest), for the coins it bought. Returns the stops placed. `only`:
+        the one buy `orders` is about, when they are not the broker's whole listing, so no
+        other buy's stop is judged missing from them."""
         placed = []
         listed = {o.order_id: o for o in orders}
         for buy_id, event in self._protection_plans().items():
+            if only is not None and buy_id != only:
+                continue
             state = event.payload.get("state")
             if state == "placing":
                 if self.journal.clock() - event.ts > PLACING_TIMEOUT:
@@ -557,8 +581,9 @@ class OrderGate:
                 if o.intent.instrument.symbol == p.get("symbol")
                 and o.intent.side is Side.SELL
                 and o.intent.order_type is OrderType.STOP_LIMIT
-                and str(o.intent.stop_price) == str(p.get("stop_price"))
-                and str(o.intent.limit_price) == str(p.get("limit_price"))
+                # as numbers: a broker may list 55860.00 as 55860
+                and _same_price(o.intent.stop_price, p.get("stop_price"))
+                and _same_price(o.intent.limit_price, p.get("limit_price"))
                 and not self.journal.events(kind="order", order_id=o.order_id, limit=1)
             ),
             None,

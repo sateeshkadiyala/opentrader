@@ -219,10 +219,11 @@ def _what(signal: Signal, allowed: frozenset[AssetClass] | None) -> str:
                 "sold short. "
             )
         return head + (
-            "If it is worth a trade, call get_risk_limits with the pair (and the limit price if "
-            "you will use a limit order), and propose one buy with propose_order, at most its "
-            "max_quantity. Crypto takes market and limit orders only, with no stop-loss or "
-            "take-profit, so put the signal's stop and targets in the rationale. "
+            "If it is worth a trade, call get_risk_limits with the pair, your stop-loss and the "
+            "limit price if you will use a limit order, and propose one buy with propose_order "
+            "with that stop-loss, at most its max_quantity. A crypto buy's stop-loss is placed "
+            "as a stop-limit sell once the buy fills; crypto takes no take-profit, so put the "
+            "signal's targets in the rationale. "
         )
     if signal.side is Side.SELL:
         return (

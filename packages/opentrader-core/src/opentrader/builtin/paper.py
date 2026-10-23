@@ -17,15 +17,16 @@ Rules, kept deliberately simple for phase 0:
 - Options (OCC symbols): market and limit orders at the contract's quote, times 100 shares a
   contract. Selling to open is allowed only covered: a call needs 100 free shares a contract
   (held back from sale while it is open), a put sets aside strike x 100 of cash.
-- Expiry: after the close on its expiry date (New York time), a contract still held is
-  settled on the next read, against the stock's close that day (its daily bar, else its last
-  price). One $0.01 or more in the money is exercised (held long) or assigned (written), as
-  OCC does: a call buys 100 shares a contract at the strike, a put sells them; assigned, a
-  call delivers the shares and a put buys them. Shares come in first (calls exercised, puts
-  assigned), then go out, so both legs of a spread trade through. Shares can't go short,
-  so a put exercised or a call assigned without the shares settles in cash at its intrinsic
-  value instead, as does everything on an underlying whose shares the cash can't pay for.
-  Out of the money, a contract expires worthless. Each is booked as filled orders (the
+- Expiry: after the close on its expiry date (New York time), a contract takes no new
+  orders, and one still held is settled on the next read, against the stock's close that day
+  (its daily bar, else its last price, to the cent). One $0.01 or more in the money is
+  exercised (held long) or assigned (written), as OCC does: a call buys 100 shares a contract
+  at the strike, a put sells them; assigned, a call delivers the shares and a put buys them.
+  Shares come in first (calls exercised, puts assigned), then go out, so both legs of a
+  spread trade through. Shares can't go short, so a put exercised or a call assigned without
+  the shares settles in cash at its intrinsic value instead, as does everything on an
+  underlying whose shares the cash can't pay for (leaving what the options still held set
+  aside). Out of the money, a contract expires worthless. Each is booked as filled orders (the
   contract closed, the shares bought or sold at the strike) linked to the last order on the
   contract, with an `option_event` in the closing order's broker_payload for the journal.
   Settled contracts leave the state file in the same write, so a restart never settles one
@@ -59,7 +60,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -84,7 +85,7 @@ from ..core.models import (
 from ..core.options import SETTLEMENT_SOURCES, multiplier, resolve_instrument
 from ..core.ports import MarketDataPort, Port
 from ..core.serialize import fill_from_json, order_from_json
-from ..core.spreads import analyze, leg_touch, net_natural, pair_shorts
+from ..core.spreads import analyze, collateral, leg_touch, net_natural, pair_shorts
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 
 try:
@@ -247,23 +248,19 @@ class PaperBroker:
         return self._clock() >= datetime.combine(day, _CALENDAR.close_time(day), MARKET_TZ)
 
     def _fetch_close(self, symbol: str, day: date) -> Decimal | None:
-        """The stock's close on `day` from its daily bar, or None when the feed has none."""
-        start = datetime.combine(day, time(0), MARKET_TZ)
+        """The stock's close on `day` from its daily bar, or None when the feed has none.
+        Feeds stamp a daily bar at midnight New York time or (CSV files) midnight UTC, so the
+        window opens at the earlier of the two, and the next day's bar is left out."""
         try:
             bars = self._data.bars(
                 Instrument(symbol),
                 Timeframe.D1,
-                start.astimezone(UTC),
-                (start + timedelta(days=1)).astimezone(UTC),
+                datetime.combine(day, time(0), UTC),
+                datetime.combine(day + timedelta(days=1), time(0), MARKET_TZ).astimezone(UTC),
             )
         except Exception:
             return None
-        closes = [
-            b.close
-            for b in bars
-            if day in (b.ts.astimezone(MARKET_TZ).date(), b.ts.astimezone(UTC).date())
-            and _usable(b.close)
-        ]
+        closes = [b.close for b in bars if _bar_day(b.ts) == day and _usable(b.close)]
         return closes[-1] if closes else None
 
     def _quote(self, inst: Instrument) -> Quote:
@@ -279,6 +276,9 @@ class PaperBroker:
     # -- simulation ------------------------------------------------------------------
     def _reject_reason(self, intent: Any) -> str | None:
         inst = intent.instrument
+        for leg, _, _ in intent.leg_orders():  # its quote is the close's: no more trading
+            if leg.option is not None and self._expired(leg.option):
+                return f"{leg.symbol} stopped trading at the close on its expiry date"
         if intent.legs:
             return self._spread_reason(intent)
         if inst.asset_class not in (AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO):
@@ -365,12 +365,7 @@ class PaperBroker:
             ),
             Decimal(0),
         )
-        pairs, unpaired = pair_shorts({s: q for s, (q, _) in self._positions.items()})
-        puts = sum((p.collateral for p in pairs), Decimal(0))  # what covered shorts can lose
-        for sym, qty in unpaired.items():
-            inst = resolve_instrument(sym)
-            if inst.option is not None and inst.option.right.value == "put":
-                puts += inst.option.strike * multiplier(inst) * qty
+        puts = _collateral({s: q for s, (q, _) in self._positions.items()})
         for o in self._open(Side.SELL, exclude):
             option = o.intent.instrument.option
             if o.intent.legs:  # a credit spread: what it can lose, unless it closes
@@ -693,15 +688,19 @@ class PaperBroker:
         return changed
 
     def _settlement_price(self, underlying: str, day: date) -> Decimal | None:
-        """The stock's close on the expiry day, else its last price now."""
-        close = self._closes.get((underlying, day))
-        if close is not None:
-            return close
-        try:
-            q = self._quote(Instrument(underlying))
-        except Exception:
+        """The stock's close on the expiry day, else its last price now, to the cent (a
+        feed's float noise, 190.009995 for a 190.01 close, must not decide the cent rule)."""
+        price = self._closes.get((underlying, day))
+        if price is None:
+            try:
+                q = self._quote(Instrument(underlying))
+            except Exception:
+                return None
+            price = next((p for p in (q.last, q.bid, q.ask) if _usable(p)), None)
+        if price is None:
             return None
-        return next((p for p in (q.last, q.bid, q.ask) if _usable(p)), None)
+        tick = CENT if price >= 1 else Decimal("0.0001")  # sub-dollar stocks trade finer
+        return price if price == price.quantize(tick) else price.quantize(tick, ROUND_HALF_UP)
 
     def _expiry_plan(
         self, underlying: str, symbols: list[str], price: Decimal
@@ -733,8 +732,10 @@ class PaperBroker:
             assert step.inst.option is not None
             shares += abs(step.contracts) * mult
             cash -= abs(step.contracts) * mult * step.inst.option.strike
-        # shares that calls written on later expiries need: a put can't sell those
+        # shares that calls written on later expiries need: a put can't sell those; and the
+        # cash their puts and spreads set aside, which can't pay for shares either
         others = {s: q for s, (q, _) in self._positions.items() if s not in symbols}
+        held_back = _collateral(others)
         _, unpaired = pair_shorts(others)
         kept = sum(
             (
@@ -763,7 +764,7 @@ class PaperBroker:
                 sold.append(dataclasses.replace(step, contracts=sign * (n - whole), note=note))
                 cash += sign * (n - whole) * mult * step.intrinsic
         plan = buys + sold
-        if cash < 0:  # the shares can't be paid for: everything here settles in cash
+        if cash < held_back:  # the shares can't be paid for: everything here settles in cash
             note = f"not enough cash to take the {underlying} shares"
             plan = [
                 dataclasses.replace(s, contracts=self._held(s.inst.symbol), shares=False, note=note)
@@ -969,6 +970,19 @@ def _stamp(path: Path) -> tuple[int, int, int] | None:
     return st.st_ino, st.st_mtime_ns, st.st_size
 
 
+def _collateral(holdings: Mapping[str, Decimal]) -> Decimal:
+    """Cash the written options in `holdings` (symbol -> signed contracts) set aside: what
+    covered shorts can lose (an iron condor one wing), and the strike of each put no long
+    one covers."""
+    pairs, unpaired = pair_shorts(holdings)
+    cash = collateral(pairs)
+    for sym, qty in unpaired.items():
+        inst = resolve_instrument(sym)
+        if inst.option is not None and inst.option.right.value == "put":
+            cash += inst.option.strike * multiplier(inst) * qty
+    return cash
+
+
 def _group(order: Order) -> str:
     return order.parent_id or order.order_id
 
@@ -976,6 +990,13 @@ def _group(order: Order) -> str:
 def _num(value: Decimal) -> str:
     """A number as people write it: 190, not 190.00 or 1.9E+2."""
     return f"{value.normalize():f}"
+
+
+def _bar_day(ts: datetime) -> date:
+    """The trading day a daily bar stands for: its date in UTC when stamped at midnight UTC
+    (that is the evening before in New York), else its date in New York."""
+    utc = ts.astimezone(UTC)
+    return utc.date() if utc.time() == time(0) else ts.astimezone(MARKET_TZ).date()
 
 
 def _usable(price: Decimal | None) -> bool:

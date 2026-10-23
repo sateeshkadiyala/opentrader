@@ -31,6 +31,7 @@ from opentrader.core.serialize import intent_from_json, order_from_json
 from opentrader.core.spreads import (
     analyze,
     closing,
+    collateral,
     describe_intent,
     net_mid,
     net_natural,
@@ -198,6 +199,8 @@ def test_a_spread_intent_needs_its_first_leg_and_a_net_limit():
         )
     with pytest.raises(ValueError, match="net limit"):
         OrderIntent("a", legs[0].instrument, Side.BUY, D(1), legs=legs)
+    with pytest.raises(ValueError, match="no stop-loss"):  # paper would stop the first leg alone
+        dataclasses.replace(debit(), stop_loss=D("0.5"))
 
 
 # -- risk checks -----------------------------------------------------------------------------
@@ -290,6 +293,25 @@ def test_live_caps_and_buying_power_apply():
     )
 
 
+def test_the_same_spread_again_counts_toward_the_position_limit():
+    # one credit spread risks $830, under 1% of $100,000; a second on the same contracts,
+    # resting or held, would put $1,660 at stake
+    tight = {"max_position_pct": D(1)}
+    assert "position_size" not in failures(context(credit()), **tight)
+    resting = [Order("o1", credit("1.75"), OrderStatus.OPEN)]
+    assert (
+        "already at stake"
+        in failures(context(credit(), open_orders=resting), **tight)["position_size"]
+    )
+    held = [position(P180, -1, "2.95"), position(P170, 1, "1.25")]  # $1,000 wide plus the long
+    assert (
+        "already at stake" in failures(context(credit(), positions=held), **tight)["position_size"]
+    )
+    # a spread on other contracts is a position of its own
+    other = [Order("o1", spread([C210], [C200], "0.50"), OrderStatus.OPEN)]
+    assert "position_size" not in failures(context(credit(), open_orders=other), **tight)
+
+
 def test_a_spread_opens_every_leg_or_closes_every_leg():
     held = [position(C190, 1, "2.00")]  # the 190 call alone
     closes_one = spread([C200], [C190], "1.40")  # sells the 190 call held, opens a short 200
@@ -318,6 +340,25 @@ def test_selling_the_long_leg_alone_would_leave_the_short_bare():
         sell_long, instrument=resolve_instrument(P170), limit_price=D(1.2)
     )
     assert "naked puts" in failures(context(sell_put, positions=put_held, cash="10000"))["option"]
+
+
+def test_a_long_leg_on_an_open_sell_no_longer_covers_the_short():
+    held = [position(C190, 2), position(C200, -2, "1.00"), position("AAPL", 100, "150")]
+    sell_one = OrderIntent(
+        "paper:main", resolve_instrument(C190), Side.SELL, D(1), OrderType.LIMIT, limit_price=D(3)
+    )
+    assert failures(context(sell_one, positions=held)) == {}  # the 100 shares cover one short
+    resting = [Order("o1", sell_one, OrderStatus.OPEN)]
+    # with that sale resting, the shares hold the short call it uncovers: they can't be sold
+    sell_shares = OrderIntent("paper:main", Instrument("AAPL"), Side.SELL, D(100))
+    assert (
+        "cover written calls"
+        in failures(context(sell_shares, positions=held, open_orders=resting))["option"]
+    )
+    # nor can the other long go too, which would leave two short calls on 100 shares
+    assert (
+        "naked calls" in failures(context(sell_one, positions=held, open_orders=resting))["option"]
+    )
 
 
 def test_a_short_call_a_long_call_covers_doesnt_hold_the_shares():
@@ -403,6 +444,26 @@ def test_paper_iron_condor_and_its_close():
     done = submit(broker, close)
     assert done.status is OrderStatus.FILLED and held(broker) == {}
     assert broker.cash == D(100000) + D(220) - D(20)
+
+
+def test_paper_iron_condor_sets_aside_one_wing():
+    # it can lose $1,000 less the $220 credit, so $1,500 carries it: the price ends past one
+    # wing only, and the paper broker must not set aside both wings once it fills
+    broker, _ = paper()
+    broker.cash = D(1500)
+    o = submit(broker, condor("2.20"))
+    assert o.status is OrderStatus.FILLED, o.broker_payload
+    assert broker.account().buying_power == D(1720) - D(1000)
+    # and one that rests until the quotes reach it isn't refused when they do
+    broker, data = paper()
+    broker.cash = D(1500)
+    assert submit(broker, condor("3.50")).status is OrderStatus.OPEN
+    data.prices[P180] = D(5)
+    (order,) = broker.orders()
+    assert order.status is OrderStatus.FILLED, order.broker_payload
+    # pairs on different expiries can each lose their own width
+    pairs, _ = pair_shorts({P180: D(-1), P170: D(1), C200_DEC: D(-1), "AAPL261218C00210000": D(1)})
+    assert collateral(pairs) == D(2000)
 
 
 def test_paper_refuses_what_it_cant_carry():
