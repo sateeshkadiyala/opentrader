@@ -350,6 +350,53 @@ def test_a_stop_cut_short_while_placing_is_never_sent_again():
     assert protective(journal)[-1] == "failed" and stops(broker) == []
 
 
+def test_a_new_buy_doesnt_mark_another_buys_stop_failed():
+    """A stop another process was placing is looked for in the broker's whole listing, never
+    in just the order a proposal sent: there it is missing, and was marked failed while it
+    rested at the broker (the Desk said "has no stop", and a second one could be added)."""
+    gate, broker, data, journal = setup(broker_cls=Late)
+    first = gate.propose(intent(stop_loss=D(57000)))
+    (waiting,) = journal.events(kind="protective_stop")
+    journal.record(
+        "protective_stop",
+        {**waiting.payload, "state": "placing"},
+        account_ref="paper:main",
+        ticket_id=first.ticket_id,
+        order_id=first.order.order_id,
+    )
+    broker.late = False
+    # the other process sent the stop, then stopped before journaling it
+    sent = OrderIntent(
+        "paper:main",
+        BTC,
+        Side.SELL,
+        D("0.1"),
+        OrderType.STOP_LIMIT,
+        limit_price=D("55860.00"),
+        stop_price=D(57000),
+        time_in_force=TimeInForce.GTC,
+    )
+    resting = submit(broker, sent)
+    later = NOW + PLACING_TIMEOUT + timedelta(seconds=1)
+
+    def approve(ticket):  # the user takes a while to answer
+        journal._clock = journal.clock = lambda: later
+        return True
+
+    gate = OrderGate(broker, data, journal, CRYPTO, approve, clock=lambda: NOW)
+    second = gate.propose(intent("buy", "0.01", stop_loss=D(57000)))
+    assert second.outcome == "submitted"
+    plans = {e.order_id: e.payload for e in journal.events(kind="protective_stop")}
+    assert plans[first.order.order_id]["state"] == "placing"
+    assert plans[second.order.order_id]["state"] == "placed"
+    gate.sync()  # the whole listing: the stop is found
+    last = journal.events(
+        kind="protective_stop", order_id=first.order.order_id, newest_first=True, limit=1
+    )[0]
+    assert last.payload["state"] == "placed"
+    assert last.payload["stop_order_id"] == resting.order_id
+
+
 # -- challenges ------------------------------------------------------------------------------
 
 

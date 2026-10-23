@@ -344,7 +344,7 @@ class OrderGate:
                 ticket_id=ticket_id,
                 order_id=order.order_id,
             )
-            self._protect([order])
+            self._protect([order], only=order.order_id)
             message += self._protection_words(order.order_id)
         return ProposalResult(ticket_id, "submitted", report, order, message, approved_by, review)
 
@@ -452,12 +452,16 @@ class OrderGate:
             latest[event.order_id or ""] = event
         return latest
 
-    def _protect(self, orders: Sequence[Order]) -> list[Order]:
+    def _protect(self, orders: Sequence[Order], only: str | None = None) -> list[Order]:
         """Place the stop-loss of each crypto buy in `orders` that is done filling (a partial
-        fill waits for the rest), for the coins it bought. Returns the stops placed."""
+        fill waits for the rest), for the coins it bought. Returns the stops placed. `only`:
+        the one buy `orders` is about, when they are not the broker's whole listing, so no
+        other buy's stop is judged missing from them."""
         placed = []
         listed = {o.order_id: o for o in orders}
         for buy_id, event in self._protection_plans().items():
+            if only is not None and buy_id != only:
+                continue
             state = event.payload.get("state")
             if state == "placing":
                 if self.journal.clock() - event.ts > PLACING_TIMEOUT:
