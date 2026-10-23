@@ -179,6 +179,8 @@ class OrderIntent:
                 raise ValueError("a spread needs a net limit price")
             if self.limit_price <= 0:
                 raise ValueError("a spread's net limit is positive; its side says debit or credit")
+            if self.stop_loss is not None or self.take_profit is not None:
+                raise ValueError("a spread takes no stop-loss or take-profit")
         needs_limit = self.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT)
         needs_stop = self.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
         if needs_limit != (self.limit_price is not None):

@@ -199,6 +199,8 @@ def test_a_spread_intent_needs_its_first_leg_and_a_net_limit():
         )
     with pytest.raises(ValueError, match="net limit"):
         OrderIntent("a", legs[0].instrument, Side.BUY, D(1), legs=legs)
+    with pytest.raises(ValueError, match="no stop-loss"):  # paper would stop the first leg alone
+        dataclasses.replace(debit(), stop_loss=D("0.5"))
 
 
 # -- risk checks -----------------------------------------------------------------------------
