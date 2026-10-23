@@ -84,7 +84,7 @@ from ..core.models import (
 from ..core.options import SETTLEMENT_SOURCES, multiplier, resolve_instrument
 from ..core.ports import MarketDataPort, Port
 from ..core.serialize import fill_from_json, order_from_json
-from ..core.spreads import analyze, leg_touch, net_natural, pair_shorts
+from ..core.spreads import analyze, collateral, leg_touch, net_natural, pair_shorts
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 
 try:
@@ -366,7 +366,7 @@ class PaperBroker:
             Decimal(0),
         )
         pairs, unpaired = pair_shorts({s: q for s, (q, _) in self._positions.items()})
-        puts = sum((p.collateral for p in pairs), Decimal(0))  # what covered shorts can lose
+        puts = collateral(pairs)  # what covered shorts can lose, an iron condor one wing
         for sym, qty in unpaired.items():
             inst = resolve_instrument(sym)
             if inst.option is not None and inst.option.right.value == "put":

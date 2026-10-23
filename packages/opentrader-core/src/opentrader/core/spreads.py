@@ -370,6 +370,37 @@ def pair_shorts(
     return pairs, unpaired
 
 
+def collateral(pairs: Sequence[Pair]) -> Decimal:
+    """What `pairs` can lose together at expiry, in dollars: at most the sum of their
+    `collateral`, less where they can't all lose at once. A put pair loses only below its
+    short strike and a call pair only above its own, so an iron condor held can lose its wider
+    wing, not both. Pairs are taken together by underlying and the short's expiry, each
+    priced at the stock's price then (a long expiring later is worth its intrinsic value at
+    least); their losses change slope only at strikes, so the worst is at one of those."""
+    groups: dict[tuple[str, date], list[Pair]] = {}
+    for p in pairs:
+        so = _option(p.short)
+        groups.setdefault((so.underlying, so.expiry.date()), []).append(p)
+    total = ZERO
+    for group in groups.values():
+        prices = {ZERO}
+        for p in group:
+            prices |= {_option(p.short).strike, _option(p.long).strike}
+        total += max(sum((_pair_loss(p, s) for p in group), ZERO) for s in prices)
+    return total
+
+
+def _pair_loss(p: Pair, price: Decimal) -> Decimal:
+    """What a pair loses with the stock at `price` at the short's expiry, in dollars."""
+    so, lo = _option(p.short), _option(p.long)
+
+    def worth(o: OptionDetails) -> Decimal:
+        gap = price - o.strike if o.right is OptionRight.CALL else o.strike - price
+        return max(gap, ZERO)
+
+    return max(worth(so) - worth(lo), ZERO) * so.multiplier * p.quantity
+
+
 def spread_fills(order: Order) -> list[dict[str, Any]]:
     """A filled spread's legs as the journal keeps them: each contract, its side, how many
     and at what price (None when the broker gave no price for a leg)."""

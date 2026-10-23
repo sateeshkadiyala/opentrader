@@ -31,6 +31,7 @@ from opentrader.core.serialize import intent_from_json, order_from_json
 from opentrader.core.spreads import (
     analyze,
     closing,
+    collateral,
     describe_intent,
     net_mid,
     net_natural,
@@ -422,6 +423,26 @@ def test_paper_iron_condor_and_its_close():
     done = submit(broker, close)
     assert done.status is OrderStatus.FILLED and held(broker) == {}
     assert broker.cash == D(100000) + D(220) - D(20)
+
+
+def test_paper_iron_condor_sets_aside_one_wing():
+    # it can lose $1,000 less the $220 credit, so $1,500 carries it: the price ends past one
+    # wing only, and the paper broker must not set aside both wings once it fills
+    broker, _ = paper()
+    broker.cash = D(1500)
+    o = submit(broker, condor("2.20"))
+    assert o.status is OrderStatus.FILLED, o.broker_payload
+    assert broker.account().buying_power == D(1720) - D(1000)
+    # and one that rests until the quotes reach it isn't refused when they do
+    broker, data = paper()
+    broker.cash = D(1500)
+    assert submit(broker, condor("3.50")).status is OrderStatus.OPEN
+    data.prices[P180] = D(5)
+    (order,) = broker.orders()
+    assert order.status is OrderStatus.FILLED, order.broker_payload
+    # pairs on different expiries can each lose their own width
+    pairs, _ = pair_shorts({P180: D(-1), P170: D(1), C200_DEC: D(-1), "AAPL261218C00210000": D(1)})
+    assert collateral(pairs) == D(2000)
 
 
 def test_paper_refuses_what_it_cant_carry():
