@@ -12,6 +12,14 @@ Like TWS, it reports a portfolio only for the account subscribed with reqAccount
 (ib_async subscribes on connect only when the login manages a single account or `account=`
 is passed), and lists only this client id's orders until reqAllOpenOrders fetches the open
 orders of every client.
+
+Market data: snapshots quote each price with a bid 0.05 below and an ask 0.05 above it, stamped
+`now` (a fixed time for tests; the real time when None). With `live_data` off the login has no
+subscription: a request for delayed data (type 3 or 4) gets delayed tickers, as IBKR sends
+them, unless `delayed_data` is off too; anything else gets IBKR's "not subscribed" error.
+`data_errors` makes IBKR answer a symbol's snapshots (or, under "history", every historical
+request) with an error instead. Bars are whatever `history` holds for a symbol, and option
+chains are the option symbols among the prices.
 """
 
 from __future__ import annotations
@@ -22,9 +30,38 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from ib_async import AccountValue, OrderStatus, PortfolioItem, Trade, TradeLogEntry
+from ib_async import (
+    AccountValue,
+    BarData,
+    Contract,
+    ContractDetails,
+    Event,
+    OptionChain,
+    OrderStatus,
+    PortfolioItem,
+    Ticker,
+    Trade,
+    TradeLogEntry,
+)
+from ib_async.objects import OptionComputation
 
-from opentrader.core import is_option_symbol
+from opentrader.core import is_option_symbol, resolve_instrument
+
+SPREAD = Decimal("0.05")
+NOT_SUBSCRIBED = (354, "Requested market data is not subscribed.")
+DELAYED_OFF = (
+    10168,
+    "Requested market data is not subscribed. Delayed market data is not enabled.",
+)
+DELAYED_NOTICE = (
+    10167,
+    "Requested market data is not subscribed. Displaying delayed market data.",
+)
+PACING = (
+    162,
+    "Historical Market Data Service error message:API historical data query cancelled: "
+    "Historical data request pacing violation",
+)
 
 
 def _mult(symbol: str) -> int:
@@ -69,6 +106,17 @@ class FakeIB:
         self._perm = itertools.count(900001)
         self.subscribed = ""  # the account reqAccountUpdates streams portfolio items for
         self._shared: set[int] = set()  # other clients' trades fetched by reqAllOpenOrders
+        # market data
+        self.errorEvent = Event("errorEvent")
+        self.now: datetime | None = None  # when ticks arrive; None: the real time
+        self.live_data = True  # the login has a market data subscription
+        self.delayed_data = True  # delayed data is on (TWS's default)
+        self.data_type = 1  # what reqMarketDataType last asked for
+        self.data_errors: dict[str, tuple[int, str]] = {}  # symbol or "history" -> error
+        self.history: dict[str, list[BarData]] = {}  # symbol -> its bars
+        self.history_requests: list[dict[str, Any]] = []
+        self.greeks: dict[str, tuple[float, float]] = {}  # option symbol -> (iv, delta)
+        self.snapshots = 0
 
     # -- connection ----------------------------------------------------------------------
     async def connectAsync(  # noqa: N802
@@ -202,6 +250,121 @@ class FakeIB:
                 for child in self._children(t):
                     if child.orderStatus.status not in OrderStatus.DoneStates:
                         self._set(child, "Cancelled")
+
+    # -- market data ---------------------------------------------------------------------
+    def reqMarketDataType(self, marketDataType: int) -> None:  # noqa: N802
+        self.data_type = marketDataType
+
+    async def reqTickersAsync(  # noqa: N802
+        self, *contracts: Any, regulatorySnapshot: bool = False
+    ) -> list[Ticker]:
+        await asyncio.sleep(0)
+        out = []
+        for c in contracts:
+            ticker = Ticker(contract=c)
+            out.append(ticker)
+            req_id = next(self._ids)
+            key = _key(c)
+            problem = self.data_errors.get(key)
+            if problem is None and not self.live_data:
+                problem = NOT_SUBSCRIBED if self.data_type < 3 else None
+                if self.data_type >= 3 and not self.delayed_data:
+                    problem = DELAYED_OFF
+            if problem is not None:
+                self.errorEvent.emit(req_id, *problem, c)
+                continue
+            if not self.live_data:
+                self.errorEvent.emit(req_id, *DELAYED_NOTICE, c)
+            ticker.marketDataType = 1 if self.live_data else 3
+            price = self.prices[key]
+            ticker.bid, ticker.ask = float(price - SPREAD), float(price + SPREAD)
+            ticker.last, ticker.volume = float(price), 1200.0
+            ticker.time = self.now or datetime.now(UTC)
+            if key in self.greeks:
+                iv, delta = self.greeks[key]
+                ticker.modelGreeks = OptionComputation(0, impliedVol=iv, delta=delta)
+            self.snapshots += 1
+        return out
+
+    async def reqHistoricalDataAsync(  # noqa: N802
+        self,
+        contract: Any,
+        endDateTime: Any,
+        durationStr: str,
+        barSizeSetting: str,
+        whatToShow: str,
+        useRTH: bool,
+        formatDate: int = 1,
+        keepUpToDate: bool = False,
+        chartOptions: Any = (),
+        timeout: float = 60,
+    ) -> list[BarData]:
+        await asyncio.sleep(0)
+        self.history_requests.append(
+            {
+                "symbol": _key(contract),
+                "end": endDateTime,
+                "duration": durationStr,
+                "bar_size": barSizeSetting,
+                "what": whatToShow,
+                "rth": useRTH,
+            }
+        )
+        problem = self.data_errors.get("history")
+        if problem is None and not self.live_data:  # IBKR serves no delayed history
+            problem = (
+                162,
+                "Historical Market Data Service error message:No market data "
+                "permissions for NASDAQ STK",
+            )
+        if problem is not None:
+            self.errorEvent.emit(next(self._ids), *problem, contract)
+            return []
+        return list(self.history.get(_key(contract), []))
+
+    def _options_of(self, underlying: str) -> list[Any]:
+        out = []
+        for symbol in sorted(self.prices):
+            if not is_option_symbol(symbol):
+                continue
+            option = resolve_instrument(symbol).option
+            if option is None or option.underlying != underlying:
+                continue
+            out.append(
+                Contract(
+                    secType="OPT",
+                    conId=abs(hash(symbol)) % 10**8,
+                    symbol=underlying,
+                    lastTradeDateOrContractMonth=option.expiry.strftime("%Y%m%d"),
+                    strike=float(option.strike),
+                    right="C" if option.right.value == "call" else "P",
+                    multiplier="100",
+                    exchange="SMART",
+                    currency="USD",
+                    localSymbol=f"{underlying:<6}{symbol[len(underlying) :]}",
+                    tradingClass=underlying,
+                )
+            )
+        return out
+
+    async def reqSecDefOptParamsAsync(  # noqa: N802
+        self, underlyingSymbol: str, futFopExchange: str, underlyingSecType: str, conId: int
+    ) -> list[OptionChain]:
+        await asyncio.sleep(0)
+        options = self._options_of(underlyingSymbol)
+        if not options:
+            return []
+        expiries = sorted({c.lastTradeDateOrContractMonth for c in options})
+        strikes = sorted({c.strike for c in options})
+        return [OptionChain("SMART", conId, underlyingSymbol, "100", expiries, strikes)]
+
+    async def reqContractDetailsAsync(self, contract: Any) -> list[ContractDetails]:  # noqa: N802
+        await asyncio.sleep(0)
+        return [
+            ContractDetails(contract=c)
+            for c in self._options_of(contract.symbol)
+            if c.lastTradeDateOrContractMonth == contract.lastTradeDateOrContractMonth
+        ]
 
     # -- simulation ----------------------------------------------------------------------
     @staticmethod

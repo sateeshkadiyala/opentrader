@@ -1,11 +1,18 @@
 """Interactive Brokers for opentrader: a paper or live account through TWS or IB Gateway.
 
 The connector speaks the TWS API through ib_async to a TWS or IB Gateway the user runs and
-logs in to themselves, so opentrader never sees an IBKR password. It serves the broker port
-only (quotes and bars come from the data feed, Yahoo Finance by default), for US stocks and
-options. `ibkr:paper` refuses to open unless every account the login manages is a paper
-account (ids starting DU or DF); `ibkr:live` refuses unless none is, and its orders stay
-blocked until live trading is turned on for it (`opentrader live enable ibkr:live`).
+logs in to themselves, so opentrader never sees an IBKR password. One adapter serves the
+broker and market data ports, for US stocks and options. `ibkr:paper` refuses to open unless
+every account the login manages is a paper account (ids starting DU or DF); `ibkr:live`
+refuses unless none is, and its orders stay blocked until live trading is turned on for it
+(`opentrader live enable ibkr:live`).
+
+Market data: quotes are snapshots, bars come from IBKR's historical data, and option chains
+from its contract details. IBKR sends live data where the login has a market data
+subscription and delayed data (15 minutes behind) where it hasn't. A delayed quote is
+stamped 15 minutes before it arrived, so the quote-age risk check sees how old it is, and
+`delayed` says the last quote was one. Without a subscription or delayed data a call fails
+with a plain message, as it does when IBKR paces (throttles) data requests.
 
 ib_async runs on asyncio. Every call goes to one private event loop thread, where the IB
 connection lives, so the terminal chat, the web UI and the signal loop can all use it.
@@ -22,23 +29,28 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import TimeoutError as FutureTimeout
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from opentrader.connectors import AuthField, ConnectorDescriptor, Mode, ValidationResult
 from opentrader.core import (
     Account,
     ApprovedOrder,
     AssetClass,
+    Bar,
     Instrument,
+    OptionQuote,
     Order,
     OrderIntent,
     OrderStatus,
     OrderType,
     Port,
     Position,
+    Quote,
     Side,
+    Timeframe,
     TimeInForce,
     is_option_symbol,
     multiplier,
@@ -74,9 +86,97 @@ IB_TYPES = {v: k for k, v in ORDER_TYPES.items()}
 LEG_SUFFIXES = ("/stop", "/target")
 DONE_STATES = ("Filled", "Cancelled", "ApiCancelled", "Inactive")
 
+# Market data. Type 4 asks for live data where the login is subscribed and delayed data where
+# it isn't, and for the last values ("frozen") once the market has closed.
+MARKET_DATA_TYPE = 4
+DELAYED_TYPES = (3, 4)  # how IBKR marks a delayed ticker
+DELAY = timedelta(minutes=15)  # how far behind IBKR's delayed US data is
+HISTORY_TIMEOUT = 45.0  # seconds IBKR may take over one historical data request
+CHAIN_TIMEOUT = 90.0  # a chain is many snapshots
+SNAPSHOT_BATCH = 40  # snapshots asked for at once; IBKR allows about 100 lines of data
+CHAIN_STRIKES = 40  # strikes nearest the price quoted on a chain (the chain tool asks <= 40)
+MARKET_TZ = ZoneInfo("America/New_York")
+BAR_SIZES = {
+    Timeframe.M1: "1 min",
+    Timeframe.M5: "5 mins",
+    Timeframe.M15: "15 mins",
+    Timeframe.H1: "1 hour",
+    Timeframe.D1: "1 day",
+    Timeframe.W1: "1 week",
+}
+# IBKR's codes for data the login isn't subscribed to, or delayed data that is turned off
+NO_SUBSCRIPTION = frozenset({354, 10089, 10090, 10091, 10168})
+COMPETING_SESSION = 10197  # the login's data goes to another session (TWS, the mobile app)
+NOTICES = frozenset({10167})  # "displaying delayed market data": the ticker says so as well
+
 
 class IbkrError(RuntimeError):
     pass
+
+
+def _data_error(symbol: str, code: int, message: str) -> Exception:
+    """A plain message for an IBKR market data error. IBKR's text names the contract and the
+    exchange, not the login; only a short piece of it is ever kept."""
+    text = message.lower()
+    if code in (100, 420) or "pacing" in text:
+        return IbkrError(
+            "IBKR is pacing market data requests (too many in a short time); wait a minute "
+            "and try again"
+        )
+    if code == COMPETING_SESSION:
+        return IbkrError(
+            "IBKR is sending this login's market data to another session logged in with the "
+            "same username (TWS or the mobile app); log out there, or log IB Gateway in "
+            "as a second user, to get data here"
+        )
+    if code in NO_SUBSCRIPTION or "not subscribed" in text or "permission" in text:
+        return IbkrError(
+            f"this IBKR login has no market data subscription for {symbol} (and no delayed "
+            "data for it); subscribe in IBKR's Client Portal under Settings > Market Data "
+            "Subscriptions, or choose another feed with --data"
+        )
+    if code == 200 or "no data" in text or "no security definition" in text:
+        return LookupError(f"no IBKR data for {symbol}")
+    return IbkrError(f"IBKR couldn't serve data for {symbol} (error {code}: {message[:160]})")
+
+
+def _aware(when: datetime) -> datetime:
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def _duration(start: datetime, end: datetime) -> str:
+    """IBKR's duration string for a window: seconds up to a day, then days, then years."""
+    seconds = max(int((end - start).total_seconds()), 60)
+    if seconds <= 86400:
+        return f"{seconds} S"
+    days = -(-seconds // 86400)
+    if days <= 365:
+        return f"{days} D"
+    return f"{-(-days // 365)} Y"
+
+
+def _problem(symbol: str, errors: list[tuple[int, str]], otherwise: Exception) -> Exception:
+    return _data_error(symbol, *errors[-1]) if errors else otherwise
+
+
+def _bar_time(value: Any) -> datetime | None:
+    """A bar's time: intraday bars come as UTC datetimes, daily and weekly ones as dates,
+    stamped here at midnight New York time as the other feeds stamp them."""
+    if isinstance(value, datetime):
+        return _aware(value)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=MARKET_TZ)
+    return None
+
+
+def _reference(ticker: Any) -> float | None:
+    """A ticker's price to centre a chain on: the last trade, else the middle of the quote."""
+    last, bid, ask = _price(ticker.last), _price(ticker.bid), _price(ticker.ask)
+    if last is not None:
+        return float(last)
+    if bid is not None and ask is not None:
+        return float((bid + ask) / 2)
+    return float(bid or ask) if (bid or ask) else None
 
 
 def _dec(value: Any) -> Decimal | None:
@@ -194,8 +294,12 @@ class IbkrAdapter:
         ib_factory: Callable[[], Any] = _default_ib,
         timeout: float = CALL_TIMEOUT,
         submit_wait: float = SUBMIT_WAIT,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._loop = _shared_loop()
+        self._clock = clock
+        self.delayed = False  # whether the last quote IBKR sent was delayed
+        self._qualified: dict[str, Any] = {}  # symbol -> its qualified contract
         self._host, self._port, self._client_id = host, port, client_id
         self._timeout, self._submit_wait = timeout, submit_wait
         self.account_ref = f"ibkr:{account_label}"
@@ -455,6 +559,211 @@ class IbkrAdapter:
             self._call(cancel, self._timeout + self._submit_wait)
         return self._order(trade, by_ib_id)
 
+    # -- MarketDataPort ------------------------------------------------------------------
+    def quote(self, instrument: Instrument) -> Quote:
+        symbol = instrument.symbol
+        contract = contract_for(instrument)
+
+        async def fetch() -> Any:
+            qualified = await self._qualify(contract)
+            if qualified is None:
+                return None
+            (ticker,) = await self._snapshots([qualified])
+            return ticker
+
+        ticker, errors = self._data(fetch)
+        if ticker is None:
+            raise _problem(symbol, errors, LookupError(f"IBKR doesn't know {symbol}"))
+        bid, ask, last = _price(ticker.bid), _price(ticker.ask), _price(ticker.last)
+        if bid is None and ask is None and last is None:
+            raise _problem(symbol, errors, LookupError(f"no price for {symbol} from IBKR"))
+        ts, self.delayed = self._stamp(ticker)
+        return Quote(instrument, bid=bid, ask=ask, last=last, ts=ts)
+
+    def bars(
+        self, instrument: Instrument, timeframe: Timeframe, start: datetime, end: datetime
+    ) -> list[Bar]:
+        symbol = instrument.symbol
+        contract = contract_for(instrument)
+        start, end = _aware(start), _aware(end)
+        now = self._clock()
+        # IBKR counts the window back from its end; an end still to come is "now" ("").
+        until: datetime | str = "" if end >= now else end.astimezone(UTC)
+        duration = _duration(start, min(end, now))
+
+        async def fetch() -> Any:
+            qualified = await self._qualify(contract)
+            if qualified is None:
+                return None
+            return await self._ib.reqHistoricalDataAsync(
+                qualified,
+                until,
+                duration,
+                BAR_SIZES[timeframe],
+                "TRADES",
+                True,  # regular trading hours only, as the other feeds' bars are
+                2,  # intraday bar times as UTC datetimes
+                timeout=HISTORY_TIMEOUT,
+            )
+
+        rows, errors = self._data(fetch, HISTORY_TIMEOUT + 5)
+        if rows is None:
+            raise _problem(symbol, errors, LookupError(f"IBKR doesn't know {symbol}"))
+        daily = timeframe in (Timeframe.D1, Timeframe.W1)
+        first, last = start.astimezone(MARKET_TZ).date(), end.astimezone(MARKET_TZ).date()
+        bars = []
+        for row in rows:
+            ts = _bar_time(row.date)
+            values = [_dec(getattr(row, k)) for k in ("open", "high", "low", "close")]
+            if ts is None or any(v is None for v in values):
+                continue
+            if not (first <= ts.date() <= last if daily else start <= ts <= end):
+                continue
+            o, h, low, c = values
+            volume = max(_dec(row.volume) or Decimal(0), Decimal(0))  # -1: none reported
+            bars.append(Bar(instrument, timeframe, ts, o, h, low, c, volume))
+        if not bars and errors:
+            raise _problem(symbol, errors, LookupError(f"no IBKR bars for {symbol}"))
+        return sorted(bars, key=lambda bar: bar.ts)
+
+    def option_expirations(self, underlying: str) -> list[date]:
+        from ib_async import Stock
+
+        symbol = underlying.strip().upper()
+
+        async def fetch() -> Any:
+            stock = await self._qualify(Stock(symbol, "SMART", "USD"))
+            if stock is None:
+                return None
+            return await self._ib.reqSecDefOptParamsAsync(
+                stock.symbol, "", stock.secType, stock.conId
+            )
+
+        chains, errors = self._data(fetch)
+        if chains is None:
+            raise _problem(symbol, errors, LookupError(f"IBKR doesn't know {symbol}"))
+        dates: set[date] = set()
+        for chain in chains:
+            if chain.tradingClass != symbol:
+                continue  # contracts adjusted after a split or merger, under another class
+            for when in chain.expirations:
+                try:
+                    dates.add(datetime.strptime(when, "%Y%m%d").date())
+                except ValueError:
+                    continue
+        if not dates and errors:
+            raise _problem(symbol, errors, LookupError(f"no IBKR options for {symbol}"))
+        return sorted(dates)
+
+    def option_chain(self, underlying: str, expiry: date) -> list[OptionQuote]:
+        """The contracts of one expiry, quoted for the strikes nearest the stock's price (a
+        whole chain would take hundreds of snapshots)."""
+        from ib_async import Option, Stock
+
+        symbol = underlying.strip().upper()
+
+        async def fetch() -> Any:
+            stock = await self._qualify(Stock(symbol, "SMART", "USD"))
+            if stock is None:
+                return None
+            details = await self._ib.reqContractDetailsAsync(
+                Option(
+                    symbol,
+                    expiry.strftime("%Y%m%d"),
+                    exchange="SMART",
+                    currency="USD",
+                    tradingClass=symbol,
+                )
+            )
+            contracts = [d.contract for d in details or [] if d.contract is not None]
+            if not contracts:
+                return []
+            (spot,) = await self._snapshots([stock])
+            strikes = sorted({c.strike for c in contracts})
+            price = _reference(spot)
+            if price is not None:
+                near = sorted(strikes, key=lambda k: abs(k - price))[:CHAIN_STRIKES]
+            else:
+                middle = len(strikes) // 2
+                near = strikes[max(middle - CHAIN_STRIKES // 2, 0) :][:CHAIN_STRIKES]
+            wanted = set(near)
+            return await self._snapshots([c for c in contracts if c.strike in wanted])
+
+        tickers, errors = self._data(fetch, CHAIN_TIMEOUT)
+        if tickers is None:
+            raise _problem(symbol, errors, LookupError(f"IBKR doesn't know {symbol}"))
+        out = []
+        for ticker in tickers:
+            try:
+                inst = instrument_of(ticker.contract)
+            except ValueError:
+                continue
+            greeks = ticker.modelGreeks
+            volume = _dec(ticker.volume)
+            out.append(
+                OptionQuote(
+                    inst,
+                    bid=_price(ticker.bid),
+                    ask=_price(ticker.ask),
+                    last=_price(ticker.last),
+                    volume=int(volume) if volume is not None and volume >= 0 else None,
+                    implied_volatility=_dec(greeks.impliedVol) if greeks else None,
+                    delta=_dec(greeks.delta) if greeks else None,
+                    ts=self._stamp(ticker)[0],
+                )
+            )
+        if errors and all(q.bid is None and q.ask is None and q.last is None for q in out):
+            raise _problem(symbol, errors, LookupError(f"no IBKR prices for {symbol} options"))
+        return sorted(out, key=lambda q: q.instrument.symbol)
+
+    def _data(
+        self, fn: Callable[[], Any], timeout: float | None = None
+    ) -> tuple[Any, list[tuple[int, str]]]:
+        """Run a data request on the IB loop with the errors IBKR sent while it ran: ib_async
+        ends a failed request with an empty answer and says why only in an event."""
+        errors: list[tuple[int, str]] = []
+
+        def on_error(req_id: int, code: int, message: str, contract: Any = None) -> None:
+            if req_id != -1 and code not in NOTICES and not 2100 <= code < 2200:
+                errors.append((code, message))
+
+        async def run() -> Any:
+            self._ib.errorEvent += on_error
+            try:
+                return await fn()
+            finally:
+                self._ib.errorEvent -= on_error
+
+        return self._call(run, timeout), errors
+
+    async def _qualify(self, contract: Any) -> Any | None:
+        key = f"{contract.secType}:{contract.localSymbol or contract.symbol}"
+        if key not in self._qualified:
+            qualified = await self._ib.qualifyContractsAsync(contract)
+            if not qualified or qualified[0] is None:
+                return None
+            self._qualified[key] = qualified[0]
+        return self._qualified[key]
+
+    async def _snapshots(self, contracts: list[Any]) -> list[Any]:
+        # The data type belongs to the connection, so it is set again after a reconnect.
+        self._ib.reqMarketDataType(MARKET_DATA_TYPE)
+        out: list[Any] = []
+        for i in range(0, len(contracts), SNAPSHOT_BATCH):
+            out += await self._ib.reqTickersAsync(*contracts[i : i + SNAPSHOT_BATCH])
+        return out
+
+    def _stamp(self, ticker: Any) -> tuple[datetime, bool]:
+        """When a ticker's prices were current, and whether they are delayed. ib_async doesn't
+        read IBKR's delayed timestamps, so a delayed ticker is stamped 15 minutes before it
+        arrived: never as fresh as a live one."""
+        arrived = _aware(ticker.time) if ticker.time else self._clock()
+        if ticker.marketDataType in DELAYED_TYPES:
+            return arrived - DELAY, True
+        if _price(ticker.bid) is None and _price(ticker.ask) is None and ticker.lastTimestamp:
+            return min(arrived, _aware(ticker.lastTimestamp)), False  # a last trade alone
+        return arrived, False
+
     # -- mapping -------------------------------------------------------------------------
     def _order(
         self, trade: Any, by_ib_id: Mapping[tuple[int, int], Any], intent: OrderIntent | None = None
@@ -532,7 +841,7 @@ class IbkrConnector:
     descriptor = ConnectorDescriptor(
         id="ibkr",
         title="Interactive Brokers",
-        ports=frozenset({Port.BROKER}),
+        ports=frozenset({Port.BROKER, Port.MARKET_DATA}),
         asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
         modes=frozenset({"paper", "live"}),
         auth_fields=(
@@ -560,7 +869,8 @@ class IbkrConnector:
             ),
         ),
         description="US stocks and options on an IBKR paper or live account, through TWS or "
-        "IB Gateway running on this machine.",
+        "IB Gateway running on this machine: positions, orders, quotes, bars and option "
+        "chains (delayed 15 minutes without an IBKR market data subscription).",
         docs_url="https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-doc/",
     )
 

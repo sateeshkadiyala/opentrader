@@ -169,8 +169,17 @@ uv run opentrader connect ibkr:paper         # optional: save a port, host, clie
 - **Stocks and options.** Brackets go to IBKR as attached orders, which IBKR holds until the
   buy fills, and when one leg fills it cancels the other. Options go out as day limit orders.
   Crypto isn't supported on IBKR yet.
-- **Quotes come from your data feed**, Yahoo Finance by default (`--data` to change it), not
-  from IBKR, so no IBKR market data subscription is needed.
+- **Quotes, bars and option chains come from IBKR** when you trade on it and name no other
+  feed. With an IBKR market data subscription (US stocks and options, set up in Client Portal
+  under Settings > Market Data Subscriptions) they're live. Without one IBKR sends quotes
+  delayed by 15 minutes, and opentrader stamps them 15 minutes old: the quote-age check
+  (`max_quote_age_minutes`, 15 by default) then blocks orders while the market is open, and
+  `opentrader doctor` says the quote is delayed. Historical bars need the subscription too.
+  To keep trading on IBKR with free quotes, name another feed: `--data yfinance`. You can
+  also use IBKR for data alone, such as `--data ibkr:paper` with the paper simulator.
+- **Option chains** from IBKR hold the 40 strikes nearest the price for each expiry, since
+  each contract's quote is a separate IBKR request. If IBKR is throttling requests
+  ("pacing"), wait a minute and try again.
 - **One connection per client id.** TWS allows one program per client id (default 17). If it's
   taken, for example by the web UI's signal loop, the connector tries the next four. TWS
   restarts every night, and the connector reconnects on the next call.

@@ -251,27 +251,18 @@ def test_the_connector_shares_one_connection_per_account():
 
 
 def test_chat_trades_on_ibkr_paper_end_to_end(monkeypatch, capsys, tmp_path):
-    from datetime import UTC, datetime
-
     import opentrader_ibkr
-    import opentrader_yfinance
 
     from opentrader import cli
-    from opentrader.core import Quote
     from opentrader.journal import Journal
     from opentrader.models import AssistantTurn, ToolCall
 
-    fake = FakeIB(AAPL=100)
+    fake = FakeIB(AAPL=100)  # quotes come from IBKR too, stamped as they arrive
     original = opentrader_ibkr.IbkrConnector.__init__
     monkeypatch.setattr(
         opentrader_ibkr.IbkrConnector,
         "__init__",
         lambda self, ib_factory=None: original(self, lambda: fake),
-    )
-    monkeypatch.setattr(
-        opentrader_yfinance.YFinanceMarketData,
-        "quote",
-        lambda self, inst: Quote(inst, D(100), D(100), D(100), datetime.now(UTC)),
     )
     monkeypatch.setenv("OPENTRADER_HOME", str(tmp_path / "home"))
     args = {"symbol": "AAPL", "side": "buy", "quantity": 3}
