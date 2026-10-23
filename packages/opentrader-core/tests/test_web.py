@@ -10,7 +10,7 @@ import pytest
 from opentrader import cli
 from opentrader.builtin import PaperBroker
 from opentrader.core import Account, Instrument, OrderIntent, Position, Quote, Side
-from opentrader.governance import OrderGate
+from opentrader.governance import OrderGate, RiskLimits
 from opentrader.governance.calendar import MARKET_TZ
 from opentrader.journal import Journal
 from opentrader.surfaces.web import Snapshot, WebApp, WebServer
@@ -68,7 +68,9 @@ INBOX_ORDER = '<span class="side-buy">BUY</span> 10 <a class="sym" href="/symbol
 def queue_ticket(journal):
     data = Prices()
     inbox = Inbox(journal)
-    gate = OrderGate(PaperBroker(data), data, journal, queue=inbox.add)
+    # no closed-market cushion: the ticket's cost is the same at any hour
+    limits = RiskLimits(market_gap_pct=D(0))
+    gate = OrderGate(PaperBroker(data), data, journal, limits, queue=inbox.add)
     intent = OrderIntent(
         "paper:main",
         Instrument("AAPL"),

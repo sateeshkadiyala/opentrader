@@ -348,6 +348,12 @@ class RiskContext:
             return ref
         return ref * (1 + self.gap_pct / 100)
 
+    @property
+    def price_now(self) -> Decimal | None:
+        """`order_price` without the market-order cushion: what the order would trade at now."""
+        limit = self.intent.limit_price
+        return limit if limit is not None else self.reference_price
+
     def market_order(self) -> bool:
         i = self.intent
         return i.order_type is OrderType.MARKET and i.limit_price is None
@@ -648,6 +654,16 @@ def market_gap(ctx: RiskContext, limits: RiskLimits) -> Decimal:
     return limits.market_gap_pct
 
 
+def _open_buy_price(ctx: RiskContext, limits: RiskLimits, order: Order) -> Decimal | None:
+    """An open buy in the order's symbol, per share: its limit, else the live price, a stock
+    market buy's cushioned while it waits for the open, as a new one is."""
+    if order.intent.limit_price is not None:
+        return order.intent.limit_price
+    ref = ctx.reference_price
+    gap = market_gap(replace(ctx, intent=order.intent), limits)
+    return ref if ref is None or not gap else ref * (1 + gap / 100)
+
+
 def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     """An old quote makes every price-based check wrong (a gap since then, a halt), and
     delayed feeds are common. Outside the regular session quotes are old by nature, so the
@@ -728,17 +744,20 @@ def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
                 f"is {limits.max_risk_per_trade_pct}%",
             )
         return CheckResult("risk_at_stop", True, f"premium at risk {_money(risk)} ({pct:.2f}%)")
-    if i.take_profit is not None and i.take_profit <= entry:
+    # The target and the stop must sit either side of the price now; the risk is measured
+    # from the entry, a market buy's cushioned one while it waits for the open.
+    now = ctx.price_now or entry
+    if i.take_profit is not None and i.take_profit <= now:
         return CheckResult(
-            "risk_at_stop", False, f"take-profit {i.take_profit} is not above the entry {entry}"
+            "risk_at_stop", False, f"take-profit {i.take_profit} is not above the entry {now}"
         )
     if i.stop_loss is None:
         if limits.require_stop_loss:
             return CheckResult("risk_at_stop", False, "buys need a stop-loss on this account")
         return CheckResult("risk_at_stop", True, "no stop-loss; not measured")
-    if i.stop_loss >= entry:
+    if i.stop_loss >= now:
         return CheckResult(
-            "risk_at_stop", False, f"stop-loss {i.stop_loss} is not below the entry {entry}"
+            "risk_at_stop", False, f"stop-loss {i.stop_loss} is not below the entry {now}"
         )
     equity = ctx.account.equity
     if equity <= 0:
@@ -805,10 +824,8 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
     held = ctx.held(symbol)
     current = _value(held) if held else Decimal(0)
     pending = sum(
-        # valued as check_position_size values them: an open market buy at the live price
-        (o.intent.limit_price or ctx.reference_price or unit)
-        * (o.intent.quantity - o.filled_quantity)
-        * mult
+        # valued as check_position_size values them
+        (_open_buy_price(ctx, limits, o) or unit) * (o.intent.quantity - o.filled_quantity) * mult
         for o in ctx.open_buys(symbol)
     )
     caps = {
@@ -828,8 +845,9 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
                 equity * limits.max_crypto_pct / 100 - _crypto_exposure(ctx)
             ) / price
         if stop is not None:
-            if stop >= unit:
-                return {"error": f"stop-loss {stop} is not below the price {unit}"}
+            now = ctx.price_now or unit
+            if stop >= now:
+                return {"error": f"stop-loss {stop} is not below the price {now}"}
             per_unit = unit - protective_exit(ctx, limits)
             caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / per_unit
     if ctx.is_crypto:  # coins trade in fractions
@@ -948,7 +966,7 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     # add up to a position far over the limit once they fill.
     pending = Decimal(0)
     for order in ctx.open_buys(symbol):
-        price = order.intent.limit_price or ctx.reference_price
+        price = _open_buy_price(ctx, limits, order)
         if price is None:
             return CheckResult("position_size", False, "cannot value open orders without a price")
         pending += price * (order.intent.quantity - order.filled_quantity) * ctx.multiplier

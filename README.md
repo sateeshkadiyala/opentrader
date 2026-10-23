@@ -234,8 +234,10 @@ A market order buys at the ask and sells at the bid. One into a spread wider tha
 `max_spread_pct` is refused: use a limit order. A stock market order placed while the
 regular session is closed waits for the open, after a night's or a weekend's news, so a
 market buy is checked as if the price were `market_gap_pct` higher (order value, position
-size, risk at the stop, buying power), and the agent's sizing tool uses the same price.
-Limit orders, sells and crypto aren't cushioned. A playbook can raise the cushion but not
+size, risk at the stop, buying power), and the agent's sizing tool, the ticket and standing
+rules use the same price; market buys already waiting for the open count at it too. Its
+stop-loss and take-profit must still sit either side of the price now. Limit orders, sells
+and crypto aren't cushioned. A playbook can raise the cushion but not
 lower it.
 
 Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,

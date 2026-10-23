@@ -188,7 +188,9 @@ class OrderGate:
         )
 
         ctx = self._context(intent, replacing)
-        report = self._engine(ctx).check(ctx)
+        engine = self._engine(ctx)
+        ctx = engine.priced(ctx)  # the ticket and standing rules see what the checks priced
+        report = engine.check(ctx)
         self.journal.record(
             "risk_check",
             {"passed": report.passed, "checks": report.checks},
@@ -399,7 +401,9 @@ class OrderGate:
         review to use that verdict again."""
         intent = self._shape(intent)
         ctx = self._context(intent, replacing)
-        report = self._engine(ctx).check(ctx)
+        engine = self._engine(ctx)
+        ctx = engine.priced(ctx)
+        report = engine.check(ctx)
         ticket = Ticket(
             "preview",
             intent,
