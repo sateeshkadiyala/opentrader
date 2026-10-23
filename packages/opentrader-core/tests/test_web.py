@@ -1048,11 +1048,14 @@ def test_activity_times_are_new_york_time(tmp_path):
     web, _, _ = app(tmp_path)
     script = "import time; print(time.strftime('%Z'))"
     web.runner = SignalRunner([sys.executable, "-c", script])
+    before = datetime.now(UTC).astimezone(MARKET_TZ)
     web.runner.start()
     assert wait_for(lambda: web.runner.state().exit_code == 0)
     lines = web.runner.state().lines
-    started = datetime.now(UTC).astimezone(MARKET_TZ)
-    assert lines[0].startswith(f"--- started {started:%b %d %H:}")
+    after = datetime.now(UTC).astimezone(MARKET_TZ)  # either side of an hour turning over
+    assert lines[0].startswith(
+        (f"--- started {before:%b %d %H:}", f"--- started {after:%b %d %H:}")
+    )
     assert lines[0].endswith("New York time ---")
     assert lines[1] in ("EST", "EDT")  # the loop's own stamps: New York too
     assert "Times below are New York time" in get(web, "/activity").body
