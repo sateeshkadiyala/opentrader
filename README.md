@@ -496,9 +496,9 @@ the question, the answer and the tools it used.
 
 ## Signals, scheduled jobs and the inbox
 
-The agent can also work while you are away. A signal is a trade idea from outside: for now
-you hand one over with `opentrader signal`; TradingView alerts and Discord and Telegram groups
-come next. A job is a prompt the agent runs on a schedule. `opentrader run` hands each new
+The agent can also work while you are away. A signal is a trade idea from outside: you hand one over
+with `opentrader signal`, or it comes from a TradingView alert or a Discord or Telegram group
+(below). A job is a prompt the agent runs on a schedule. `opentrader run` hands each new
 signal, and each job when it is due, to the agent, and every order it proposes waits in the
 inbox until you approve it:
 
