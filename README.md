@@ -429,8 +429,9 @@ Before anything is written, a pack is checked:
 
 Links must be https. Installing never overwrites a playbook, skill or desk of yours unless
 you pass `--replace`; one with a built-in's name shadows it without touching it.
-`~/.opentrader/packs.toml` records what each pack put in, so `remove` takes out exactly
-that. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
+`--replace` is permanent: what it installs over isn't kept. `~/.opentrader/packs.toml`
+records each file a pack put in, so `remove` takes out exactly those, and keeps any
+you changed or added since. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
 link to check a pack, install it, or remove one.
 
 ## Desks
