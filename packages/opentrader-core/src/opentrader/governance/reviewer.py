@@ -31,6 +31,7 @@ from typing import Any, Literal
 
 from ..connectors.tools import to_jsonable
 from ..core.models import Account, OrderIntent, Position, Quote
+from ..core.spreads import analyze
 from ..journal import Journal
 from ..models.gateway import AisuiteGateway, ModelGateway
 from .risk import RiskReport
@@ -389,6 +390,7 @@ def prompt(d: ReviewInput) -> str:
             {"name": c.name, "passed": c.passed, "detail": c.detail} for c in d.report.checks
         ],
         "quote": _quote(d.quote),
+        **_spread(i),
         "account": {
             "currency": d.account.currency,
             "equity": str(d.account.equity),
@@ -431,6 +433,25 @@ def prompt(d: ReviewInput) -> str:
         if private and len(private) >= 3:
             text = text.replace(private, "[account]")
     return text
+
+
+def _spread(i: OrderIntent) -> dict[str, Any]:
+    """A spread's shape and what it can lose and make, for the ticket ({} for one leg)."""
+    if not i.legs:
+        return {}
+    try:
+        shape = analyze(i)
+    except ValueError as exc:
+        return {"spread": {"error": str(exc)}}
+    return {
+        "spread": {
+            "kind": shape.kind,
+            "net": f"{'debit' if shape.debit else 'credit'} {i.limit_price} per share",
+            "max_loss": str(shape.max_loss),
+            "max_gain": str(shape.max_gain),
+            "note": "quote above is the first leg's; the price check used every leg's",
+        }
+    }
 
 
 def data_block(tag: str, name: str, value: Any) -> str:

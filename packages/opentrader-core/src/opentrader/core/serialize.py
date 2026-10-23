@@ -11,6 +11,7 @@ from .models import (
     Fill,
     Instrument,
     OptionDetails,
+    OptionLeg,
     OptionRight,
     Order,
     OrderIntent,
@@ -63,6 +64,10 @@ def intent_from_json(i: dict[str, Any]) -> OrderIntent:
         source=i.get("source", "agent"),
         stop_loss=_dec(i.get("stop_loss")),
         take_profit=_dec(i.get("take_profit")),
+        legs=tuple(
+            OptionLeg(instrument_from_json(leg["instrument"]), Side(leg["side"]), int(leg["ratio"]))
+            for leg in i.get("legs") or ()  # journals from before spreads have none
+        ),
     )
 
 
@@ -76,6 +81,7 @@ def order_from_json(d: dict[str, Any]) -> Order:
         _when(d.get("submitted_at")),
         d.get("broker_payload") or {},
         d.get("parent_id"),
+        tuple(Decimal(str(p)) for p in d.get("leg_prices") or ()),
     )
 
 

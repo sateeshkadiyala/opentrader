@@ -8,7 +8,9 @@ legs at submission, `held` until the buy fills; when one leg fills the other is 
 Listings nest the legs under their parent, as Alpaca does with `nested=true`.
 
 Option contracts are prices keyed by OCC symbol: they cost 100 times their price, can be sold
-short (Alpaca's own options level is not modeled), and have chains and snapshots.
+short (Alpaca's own options level is not modeled), and have chains and snapshots. Multi-leg
+orders (`order_class` "mleg") fill whole when the legs' prices net to the limit or better
+(positive a debit, negative a credit), at the limit, with each leg's own fill price.
 
 Crypto pairs are prices keyed like "BTC/USD": GTC or IOC market and limit orders only, no
 short selling, positions listed as BTCUSD, and quotes and bars from the crypto data paths.
@@ -134,12 +136,16 @@ class FakeAlpaca:
     def _reserved(self) -> Decimal:
         return sum(
             (
-                Decimal(o["limit_price"]) * Decimal(o["qty"]) * _mult(o["symbol"])
+                Decimal(o["limit_price"]) * Decimal(o["qty"]) * self._order_mult(o)
                 for o in self.orders.values()
                 if self._is_open(o) and o["side"] == "buy" and o.get("limit_price")
             ),
             Decimal(0),
         )
+
+    @staticmethod
+    def _order_mult(order: dict[str, Any]) -> int:
+        return 100 if order.get("order_class") == "mleg" else _mult(order["symbol"])
 
     def _account(self) -> dict[str, Any]:
         equity = self.cash + sum(
@@ -171,7 +177,84 @@ class FakeAlpaca:
             for s, (q, a) in sorted(self.positions.items())
         ]
 
+    def _submit_mleg(self, body: dict[str, Any]) -> httpx.Response:
+        legs = body.get("legs") or []
+        if len(legs) < 2 or body.get("type") != "limit" or body.get("limit_price") is None:
+            return self._json(422, {"message": "mleg orders need two legs or more and a limit"})
+        for leg in legs:
+            if leg.get("symbol") not in self.prices or not is_option_symbol(leg["symbol"]):
+                return self._json(422, {"message": f"asset {leg.get('symbol')} not found"})
+        qty, net = Decimal(body["qty"]), Decimal(body["limit_price"])
+        if net > 0 and net * qty * 100 > self.cash - self._reserved():
+            return self._json(403, {"message": "insufficient buying power"})
+        order: dict[str, Any] = {
+            "id": str(uuid.uuid4()),
+            "client_order_id": body.get("client_order_id") or str(uuid.uuid4()),
+            "symbol": "",
+            "asset_class": "",
+            "order_class": "mleg",
+            "qty": body["qty"],
+            "filled_qty": "0",
+            "filled_avg_price": None,
+            "side": "buy" if net > 0 else "sell",
+            "type": "limit",
+            "order_type": "limit",
+            "time_in_force": body["time_in_force"],
+            "limit_price": body["limit_price"],
+            "status": "new",
+            "submitted_at": _iso(self.now),
+            "legs": [
+                {
+                    "id": str(uuid.uuid4()),
+                    "symbol": leg["symbol"],
+                    "asset_class": "us_option",
+                    "order_class": "mleg",
+                    "side": leg["side"],
+                    "ratio_qty": leg.get("ratio_qty", "1"),
+                    "position_intent": leg.get("position_intent"),
+                    "qty": str(qty * Decimal(leg.get("ratio_qty", "1"))),
+                    "filled_qty": "0",
+                    "filled_avg_price": None,
+                    "status": "new",
+                }
+                for leg in legs
+            ],
+        }
+        self.orders[order["id"]] = order
+        self._try_fill(order)
+        return self._json(200, order)
+
+    def _fill_mleg(self, order: dict[str, Any]) -> None:
+        legs = order["legs"]
+        prices = [self.prices[leg["symbol"]] for leg in legs]
+        sign = [1 if leg["side"] == "buy" else -1 for leg in legs]
+        ratio = [Decimal(leg["ratio_qty"]) for leg in legs]
+        paid = sum((p * r * k for p, r, k in zip(prices, ratio, sign, strict=True)), Decimal(0))
+        limit = Decimal(order["limit_price"])  # positive a debit, negative a credit
+        if paid > limit:
+            return
+        first = sign.index(1)  # filled at the limit: the room goes to the first bought leg
+        prices[first] += (limit - paid) / ratio[first]
+        for leg, price in zip(legs, prices, strict=True):
+            self._apply(leg["symbol"], leg["side"], Decimal(leg["qty"]), price)
+            leg.update(status="filled", filled_qty=leg["qty"], filled_avg_price=str(price))
+        order.update(status="filled", filled_qty=order["qty"], filled_avg_price=str(limit))
+
+    def _apply(self, symbol: str, side: str, qty: Decimal, price: Decimal) -> None:
+        held, avg = self.positions.get(symbol, (Decimal(0), Decimal(0)))
+        change = qty if side == "buy" else -qty
+        self.cash -= change * price * _mult(symbol)
+        new = held + change
+        if not new:
+            self.positions.pop(symbol, None)
+        elif held == 0 or (held > 0) == (change > 0):
+            self.positions[symbol] = (new, (abs(held) * avg + qty * price) / abs(new))
+        else:
+            self.positions[symbol] = (new, avg)
+
     def _submit(self, body: dict[str, Any]) -> httpx.Response:
+        if body.get("order_class") == "mleg":
+            return self._submit_mleg(body)
         symbol, qty = body["symbol"], Decimal(body["qty"])
         if symbol not in self.prices:
             return self._json(422, {"message": f"asset {symbol} not found"})
@@ -234,6 +317,8 @@ class FakeAlpaca:
         return self._json(200, order)
 
     def _try_fill(self, order: dict[str, Any]) -> None:
+        if order.get("order_class") == "mleg":
+            return self._fill_mleg(order)
         price = self.prices[order["symbol"]]
         if order["type"] == "stop":
             if price > Decimal(order["stop_price"]):
@@ -250,18 +335,7 @@ class FakeAlpaca:
             if not ok:
                 return
             price = limit
-        qty = Decimal(order["qty"])
-        symbol = order["symbol"]
-        held, avg = self.positions.get(symbol, (Decimal(0), Decimal(0)))
-        change = qty if order["side"] == "buy" else -qty
-        self.cash -= change * price * _mult(symbol)
-        new = held + change
-        if not new:
-            self.positions.pop(symbol, None)
-        elif held == 0 or (held > 0) == (change > 0):
-            self.positions[symbol] = (new, (abs(held) * avg + qty * price) / abs(new))
-        else:
-            self.positions[symbol] = (new, avg)
+        self._apply(order["symbol"], order["side"], Decimal(order["qty"]), price)
         order.update(status="filled", filled_qty=order["qty"], filled_avg_price=str(price))
         for leg in order.get("legs", []):  # the buy filled: its legs go live
             leg["status"] = "new"

@@ -10,17 +10,26 @@ stop-loss its result is also given in R: the P&L divided by what the stop put at
 Options count per contract (100 shares). A bought option is risked in full, so its R is the
 P&L over the premium paid. An option sold with no long to close (a covered call, a
 cash-secured put) opens a short lot, which a later buy or the contract's expiry closes.
+At expiry a contract closes as `expiry` (worthless, or settled in cash), `exercise` or
+`assignment`. An exercise or assignment is booked at its value then: the contract at its
+intrinsic value and the shares at the stock's price (the strike plus or minus that), the
+fill's `book_price`, though the shares changed hands at the strike. The two come to the same
+cash, so the contract's trade scores what it made at expiry (its premium included) and the
+shares' trade what they made after, with no paper loss on the day it was exercised.
+A spread's fill is booked leg by leg, each at its own price, so its legs open and close lots
+like any other contract and their P&L add up to the spread's; a leg alone has no R.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, tzinfo
 from decimal import Decimal
 from typing import Any
 
+from ..core.options import SETTLEMENT_SOURCES
 from .sqlite import Journal
 
 ZERO = Decimal(0)
@@ -38,7 +47,7 @@ class Trade:
     opened_at: datetime
     closed_at: datetime
     playbook: str | None
-    exit: str  # stop, target, sell, expiry (or buy, closing a short)
+    exit: str  # stop, target, sell, expiry, exercise, assignment (or buy, closing a short)
     risk: Decimal | None = None  # dollars between the entry and the stop-loss, if one was set
     multiplier: int = 1  # shares per unit: 100 for an option contract
     short: bool = False  # sold first (a written option), bought back later
@@ -162,6 +171,45 @@ class _Lot:
     short: bool = False
     ticket_id: str | None = None
     desk: str | None = None
+    spread: bool = False  # opened as a leg of a spread
+
+
+def _leg_fills(
+    journal: Journal, orders: dict[str, dict[str, Any]], account_ref: str | None
+) -> Iterator[tuple[Any, dict[str, Any], dict[str, Any], bool, Decimal, Decimal, Decimal | None]]:
+    """Each fill as (event, order, instrument, buying, quantity, price, stop-loss), in order.
+    A spread's fill is one per leg, each its own contract at its own price, so the legs
+    open and close lots like any other contract."""
+    for fill in journal.events(kind="fill", account_ref=account_ref):
+        order = orders.get(fill.order_id or "")
+        if order is None or fill.payload.get("price") is None:
+            continue
+        intent = order["intent"]
+        legs = intent.get("legs") or []
+        if legs:
+            for leg, filled in zip(legs, fill.payload.get("legs") or [], strict=False):
+                if filled.get("price") is None:
+                    continue  # the broker gave no price for this leg: nothing to book
+                qty = Decimal(str(filled["quantity"]))
+                if qty > 0:
+                    buying = filled["side"] == "buy"
+                    price = Decimal(str(filled["price"]))
+                    yield fill, order, leg["instrument"], buying, qty, price, None
+            continue
+        qty = Decimal(fill.payload["quantity"])
+        # an exercise or assignment is booked at its value then (see the module docstring)
+        price = Decimal(str(fill.payload.get("book_price") or fill.payload["price"]))
+        if qty > 0:
+            buying = intent["side"] == "buy"
+            yield (
+                fill,
+                order,
+                intent["instrument"],
+                buying,
+                qty,
+                price,
+                _dec(intent.get("stop_loss")),
+            )
 
 
 def trade_results(
@@ -188,28 +236,25 @@ def trade_results(
     held: dict[tuple[str, str], Decimal] = defaultdict(Decimal)  # before book_since, signed
     trades: list[Trade] = []
     unmatched = 0
-    for fill in journal.events(kind="fill", account_ref=account_ref):
-        order = orders.get(fill.order_id or "")
-        if order is None or fill.payload.get("price") is None:
-            continue
+    for fill, order, instrument, buying, qty, price, stop in _leg_fills(
+        journal, orders, account_ref
+    ):
         intent = order["intent"]
-        qty, price = Decimal(fill.payload["quantity"]), Decimal(fill.payload["price"])
-        if qty <= 0:
-            continue
-        key = (fill.account_ref or intent["account_ref"], intent["instrument"]["symbol"])
-        option = intent["instrument"].get("option")
+        spread = bool(intent.get("legs"))
+        key = (fill.account_ref or intent["account_ref"], instrument["symbol"])
+        option = instrument.get("option")
         mult = int(option.get("multiplier", 100)) if option else 1
-        buying = intent["side"] == "buy"
         if book_since is not None and fill.ts < book_since:
             held[key] += qty if buying else -qty
             continue
         book = lots[key]
         exit_kind = _exit_kind(order) if not buying else "buy"
+        source = intent.get("source")
         # A buy first closes short lots, a sell long ones; what is left opens a lot.
         while qty > 0 and book and book[0].short == buying:
             lot = book[0]
             used = min(qty, lot.quantity)
-            if lot.short:
+            if lot.short or lot.spread:  # a spread's leg risks what the spread does, not alone
                 risk = None
             elif option:
                 risk = lot.price * used * mult  # the premium paid can all be lost
@@ -225,7 +270,7 @@ def trade_results(
                     opened_at=lot.opened_at,
                     closed_at=fill.ts,
                     playbook=lot.playbook,
-                    exit="expiry" if order["intent"].get("source") == "expiry" else exit_kind,
+                    exit=source if source in SETTLEMENT_SOURCES else exit_kind,
                     risk=risk,
                     multiplier=mult,
                     short=lot.short,
@@ -244,18 +289,18 @@ def trade_results(
         if qty <= 0:
             continue
         if buying or option:
-            stop = intent.get("stop_loss") if buying else None
             book.append(
                 _Lot(
                     qty,
                     price,
                     fill.ts,
                     playbooks.get(fill.ticket_id),
-                    _dec(stop),
+                    stop if buying else None,
                     mult,
                     short=not buying,
                     ticket_id=fill.ticket_id,
                     desk=desks.get(fill.ticket_id),
+                    spread=spread,
                 )
             )
         else:

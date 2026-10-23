@@ -40,7 +40,9 @@ from ..core.models import (
     Side,
     TimeInForce,
 )
+from ..core.options import EXPIRY_EVENTS, SETTLEMENT_SOURCES
 from ..core.ports import BrokerPort, MarketDataPort
+from ..core.spreads import spread_fills
 from ..journal import Journal, JournalEvent
 from .calendar import MARKET_TZ
 from .live import LiveAccounts
@@ -69,6 +71,18 @@ TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, Orde
 PLACING_TIMEOUT = timedelta(minutes=2)
 # How long after its buy filled a stop waits for coins to sell (a position listed late).
 FREE_WAIT = timedelta(minutes=10)
+
+
+def sync_note(order: Order) -> str | None:
+    """An order `sync` journaled, in words: what happened to an option at expiry ("AAPL 190
+    call exercised: bought 100 AAPL at 190"), else its new status. None for the share order
+    booked with an exercise or assignment, which the contract's note already tells."""
+    event = order.broker_payload.get("option_event")
+    if isinstance(event, dict) and event.get("message"):
+        return str(event["message"])
+    if order.intent.source in SETTLEMENT_SOURCES:
+        return None
+    return f"order {order.order_id} is now {order.status.value}"
 
 
 @dataclass(frozen=True)
@@ -340,6 +354,9 @@ class OrderGate:
     def sync(self) -> list[Order]:
         """Journal status changes of orders that were still open, such as resting limit fills,
         and the stop-loss and take-profit legs a broker places once a bracketed buy fills.
+        Orders the broker books for a contract at expiry (linked to the last order on it) are
+        journaled the same way, with an `option_exercise`, `option_assignment` or
+        `option_expired` event saying what happened.
 
         Also takes the day's opening equity snapshot, the daily-loss baseline, the first time it
         runs each market day. The CLI calls this when a session starts and after every turn.
@@ -681,6 +698,15 @@ class OrderGate:
             quote = self.data.quote(intent.instrument)
         except Exception:
             quote = None  # the price check reports it
+        leg_quotes = []
+        for leg in intent.legs:  # a spread: every leg's quote (the first is `quote`)
+            if leg.instrument == intent.instrument:
+                leg_quotes.append(quote)
+                continue
+            try:
+                leg_quotes.append(self.data.quote(leg.instrument))
+            except Exception:
+                leg_quotes.append(None)
         account = self.broker.account()
         day_start = self._market_day_start(now)
         mode = self.broker.mode
@@ -706,6 +732,8 @@ class OrderGate:
             now=now,
             halted=bool(self.halt_path and self.halt_path.exists()),
             live=live,
+            leg_quotes=tuple(leg_quotes),
+            broker_takes_spreads=bool(getattr(self.broker, "supports_spreads", False)),
         )
 
     def _start_of_day_equity(self, account_ref: str, equity: Decimal, since: datetime) -> Decimal:
@@ -728,8 +756,19 @@ class OrderGate:
         the write are one transaction, so neither does a sync in another process at once."""
         records: list[tuple[str, dict[str, Any]]] = [("order", {"order": order})]
         if order.status is OrderStatus.FILLED:
-            fill = {"quantity": order.filled_quantity, "price": order.avg_fill_price}
+            fill: dict[str, Any] = {
+                "quantity": order.filled_quantity,
+                "price": order.avg_fill_price,
+            }
+            if order.intent.legs:  # a spread: what each leg filled at, for results
+                fill["legs"] = spread_fills(order)
+            book = order.broker_payload.get("book_price")
+            if book is not None:  # an exercise: what results book it at (see builtin.paper)
+                fill["book_price"] = str(book)
             records.append(("fill", fill))
+            event = order.broker_payload.get("option_event")
+            if isinstance(event, dict) and event.get("kind") in EXPIRY_EVENTS:
+                records.append((str(event["kind"]), dict(event)))
         return self.journal.record_order_if(
             order.order_id,
             records,

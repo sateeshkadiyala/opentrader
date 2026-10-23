@@ -16,6 +16,7 @@ from typing import Any
 from ..core.models import Signal
 from ..core.ports import SignalSource
 from ..governance.calendar import MarketCalendar
+from ..governance.tools import GATE_APPROVED
 from ..journal import Journal
 from ..runtime.engine import Engine, Session, TurnResult
 from .chat import message_signal, parse_call
@@ -171,7 +172,7 @@ def queued_tickets(result: TurnResult) -> tuple[str, ...]:
     tickets = []
     for run in result.tool_runs:
         res: Any = run.result
-        if run.call.name == "propose_order" and isinstance(res, dict):
+        if run.call.name in GATE_APPROVED and isinstance(res, dict):
             if res.get("outcome") == "queued":
                 tickets.append(res["ticket_id"])
     return tuple(tickets)

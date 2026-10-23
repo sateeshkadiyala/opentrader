@@ -516,6 +516,68 @@ def test_options_orders_and_positions():
     assert a.account().cash == D(100000) - D(520)
 
 
+SHORT_CALL = "AAPL261120C00200000"
+
+
+def test_spreads_go_as_one_multi_leg_order():
+    from opentrader.core.spreads import closing
+    from opentrader.governance.tools import spread_intent
+
+    fake = FakeAlpaca(AAPL=190, **{CALL: 2.5, SHORT_CALL: 1.0})
+    a, _ = adapter(fake)
+    assert a.supports_spreads
+    opening = spread_intent("alpaca:paper", [CALL], [SHORT_CALL], 2, D("1.55"))
+    order = a.submit(contract_approval(opening))
+    body = json.loads(fake.requests[-1].content)
+    assert body["order_class"] == "mleg" and body["limit_price"] == "1.55"  # a debit: positive
+    assert body["qty"] == "2" and body["time_in_force"] == "day" and "symbol" not in body
+    assert [(leg["symbol"], leg["side"], leg["position_intent"]) for leg in body["legs"]] == [
+        (CALL, "buy", "buy_to_open"),
+        (SHORT_CALL, "sell", "sell_to_open"),
+    ]
+    assert order.status is OrderStatus.FILLED and order.avg_fill_price == D("1.55")
+    assert order.leg_prices == (D("2.55"), D("1.0"))
+    assert {p.instrument.symbol: p.quantity for p in a.positions()} == {CALL: 2, SHORT_CALL: -2}
+    # closing it: the legs the other way round, for a credit, which Alpaca writes negative
+    close = dataclasses.replace(
+        opening, side=Side.SELL, limit_price=D("1.40"), legs=closing(opening)
+    )
+    close = dataclasses.replace(close, instrument=close.legs[0].instrument)
+    order = a.submit(contract_approval(close))
+    body = json.loads(fake.requests[-1].content)
+    assert body["limit_price"] == "-1.40"
+    assert [leg["position_intent"] for leg in body["legs"]] == ["sell_to_close", "buy_to_close"]
+    assert order.status is OrderStatus.FILLED and order.avg_fill_price == D("1.40")
+    assert a.positions() == []
+    # listed back: one order per spread, never its legs as orders of their own
+    listed = a.orders()
+    assert len(listed) == 2 and all(o.intent.legs for o in listed)
+    debit = next(o for o in listed if o.intent.side is Side.BUY)
+    assert debit.intent.legs == opening.legs and debit.intent.limit_price == D("1.55")
+    assert debit.leg_prices == (D("2.55"), D("1.0"))
+
+
+def test_alpaca_spreads_through_the_gate_and_into_results():
+    from opentrader.core import AssetClass
+    from opentrader.governance import OrderGate, RiskLimits
+    from opentrader.governance.tools import trade_tools
+    from opentrader.journal import Journal, trade_results
+
+    fake = FakeAlpaca(AAPL=190, **{CALL: 2.5, SHORT_CALL: 1.0})
+    a, _ = adapter(fake)
+    journal = Journal()
+    limits = RiskLimits(asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}))
+    gate = OrderGate(a, a, journal, limits, lambda t: True, clock=lambda: fake.now)
+    tools = {t.__name__: t for t in trade_tools(gate, "alpaca:paper")}
+    out = tools["propose_option_spread"]([CALL], [SHORT_CALL], 1, 1.55)
+    assert out["outcome"] == "submitted" and out["order"]["status"] == "filled", out
+    fake.prices.update({CALL: D("4.50"), SHORT_CALL: D("1.50")})
+    out = tools["propose_option_spread"]([SHORT_CALL], [CALL], 1, 2.9)
+    assert out["outcome"] == "submitted" and out["order"]["status"] == "filled", out
+    trades = trade_results(journal).trades
+    assert sum(t.pnl for t in trades) == D(100) * (D("2.90") - D("1.55"))
+
+
 # -- crypto ---------------------------------------------------------------------------------
 
 
