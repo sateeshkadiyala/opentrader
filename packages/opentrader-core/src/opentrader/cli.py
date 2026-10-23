@@ -138,10 +138,12 @@ from .triggers import (
     message_template,
     morning_brief,
     parse_call,
+    refused_kind,
 )
 from .triggers.alerts import Outbox, describe_alerts, destination_id, safe_error, send_safely
 from .triggers.config import ALERT_KINDS, LATE_START, Notify
 from .triggers.notify import PlaceTicket, drifted
+from .triggers.signals import signal_instrument
 from .triggers.tradingview import WEBHOOK_PATH
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
@@ -2837,12 +2839,13 @@ def add_signal(args: argparse.Namespace, journal_path: str | None) -> int:
     try:
         values = [_positive(v, n) for v, n in ((args.entry, "--entry"), (args.stop, "--stop"))]
         targets = tuple(_positive(t, "--target") for t in args.target or ())
+        symbol = signal_instrument(args.symbol).symbol
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     signal = manual_signal(
         f"m-{uuid.uuid4().hex[:10]}",
-        args.symbol,
+        symbol,
         Side(args.side),
         datetime.now(UTC),
         entry=values[0],
@@ -3013,17 +3016,26 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         stamp = datetime.now().strftime("%H:%M:%S")
         side = signal.side.value if signal.side else "idea"
         who = f" from {signal.author}" if signal.author else ""
-        print(
-            f"{stamp}  {signal.source}: {side} {signal.instrument.symbol}{who} queued", flush=True
-        )
+        what = describe_contract(signal.instrument)
+        refused = refused_kind(signal.instrument, kinds) if kinds is not None else None
+        why = f" ({refused})" if refused else ""
+        print(f"{stamp}  {signal.source}: {side} {what}{who} queued{why}", flush=True)
 
     try:  # one-off closures in risk.toml count for "market" days too
-        closed = RiskLimits.load(Path(args.risk) if args.risk else None).market_closed_dates
+        limits = RiskLimits.load(Path(args.risk) if args.risk else None)
+        closed, kinds = limits.market_closed_dates, limits.asset_classes
     except (ValueError, OSError):
-        closed = frozenset()  # the risk checks report a bad file on the first proposal
+        # the risk checks report a bad file on the first proposal
+        closed, kinds = frozenset(), None
     calendar = MarketCalendar(closed)
     automation = Automation(
-        journal, config, make_agent, calendar=calendar, feeds=feeds, on_signal=call_arrived
+        journal,
+        config,
+        make_agent,
+        calendar=calendar,
+        feeds=feeds,
+        on_signal=call_arrived,
+        asset_classes=kinds,
     )
     destinations = open_destinations(config, feeds)
     if destinations is None:
@@ -3545,14 +3557,18 @@ def list_chats(ref: str) -> int:
     return 0
 
 
-def show_parse(text: str) -> int:
+def show_parse(text: str, crypto: bool = False) -> int:
     """How a chat message would be read: the call found in it, or why it would be skipped."""
-    call = parse_call(text)
+    call = parse_call(text, datetime.now(UTC), crypto=crypto)
     if call is None:
-        print("no trade call found: needs one side (buy, sell, long, short) and one ticker,")
-        print("and no option contract; this message would be skipped")
+        print("no trade call found: needs one side (buy, sell, long, short, BTO, STO, STC) and")
+        print("one stock, option contract with its expiry (AAPL 190C 11/20) or US dollar crypto")
+        print("pair (BTC/USD); this message would be skipped")
         return 1
-    print(f"{call.side.value} {call.symbol}")
+    inst = resolve_instrument(call.symbol)
+    side = call.side.value if call.side else "no side (read as a buy to open)"
+    named = f" ({describe_contract(inst)})" if inst.option is not None else ""
+    print(f"{side} {call.symbol}{named}")
     for label, value in (("entry", call.entry), ("stop", call.stop)):
         if value is not None:
             print(f"  {label} {value}")
@@ -4479,6 +4495,9 @@ def main(argv: list[str] | None = None) -> int:
     chats_cmd.add_argument("ref", help="such as telegram-user:me or discord:main")
     parse_cmd = sub.add_parser("parse", help="show how a chat message would be read as a call")
     parse_cmd.add_argument("text", help="the message, in quotes")
+    parse_cmd.add_argument(
+        "--crypto", action="store_true", help="read it as a source with crypto = true would"
+    )
     ui_cmd = sub.add_parser(
         "ui", help="open the desk in your browser (this machine, or your own server)"
     )
@@ -4763,7 +4782,7 @@ def main(argv: list[str] | None = None) -> int:
             return list_strategies()
         return run_backtest_cmd(args)
     if args.command == "parse":
-        return show_parse(args.text)
+        return show_parse(args.text, args.crypto)
     if args.command in (
         "signal",
         "alerts",

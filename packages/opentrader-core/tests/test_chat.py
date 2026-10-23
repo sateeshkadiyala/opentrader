@@ -60,7 +60,7 @@ CSV = "date,open,high,low,close,volume\n2026-10-14,10,11,9,10.5,100\n"
 )
 def test_parse_call_reads_common_formats(text, expected):
     symbol, side, entry, stop, targets = expected
-    call = parse_call(text)
+    call = parse_call(text, NOW)
     assert call is not None and (call.symbol, call.side) == (symbol, side)
     assert call.entry == (D(entry) if entry else None) and call.stop == (D(stop) if stop else None)
     assert list(call.targets) == [D(t) for t in targets]
@@ -73,7 +73,7 @@ def test_parse_call_reads_common_formats(text, expected):
         "I think we go long here",  # no ticker
         "buy NVDA and sell AMD",  # two sides
         "BUY NVDA or AMD",  # two tickers
-        "NVDA 220C 10/25 buy",  # an option contract
+        "NVDA 220C buy",  # an option contract with no expiry: never guessed
         "buy $NVDA 220 calls",
         "",
         "BUY NVDA " + "x" * 3000,  # too long to be a call
@@ -92,7 +92,7 @@ def test_parse_call_reads_common_formats(text, expected):
     ],
 )
 def test_parse_call_skips_anything_unclear(text):
-    assert parse_call(text) is None
+    assert parse_call(text, NOW) is None
 
 
 def test_source_reads_only_listed_chats_and_authors():

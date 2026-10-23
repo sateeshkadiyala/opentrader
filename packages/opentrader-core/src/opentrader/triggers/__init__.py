@@ -6,7 +6,13 @@ from .config import AutomationConfig, Job, Notify, Source
 from .inbox import Inbox, InboxItem
 from .notify import Approvals, morning_brief, ticket_alert, ticket_notice
 from .runner import Agent, AgentFactory, Automation, RunOutcome
-from .signals import SignalQueue, manual_signal, signal_from_json, signal_prompt
+from .signals import (
+    SignalQueue,
+    manual_signal,
+    refused_kind,
+    signal_from_json,
+    signal_prompt,
+)
 from .tradingview import Alert, AlertError, Alerts, WebhookServer, message_template, parse_alert
 
 __all__ = [
@@ -28,6 +34,7 @@ __all__ = [
     "Source",
     "SignalQueue",
     "manual_signal",
+    "refused_kind",
     "signal_from_json",
     "message_signal",
     "message_template",

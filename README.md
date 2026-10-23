@@ -504,6 +504,8 @@ inbox until you approve it:
 
 ```shell
 uv run opentrader signal buy NVDA --entry 182 --stop 176 --target 195 --note "breakout"
+uv run opentrader signal buy BTC/USD --entry 65000 --stop 61000       # a crypto pair
+uv run opentrader signal buy AAPL261120C00190000 --entry 2.50          # an option contract
 uv run opentrader run --broker alpaca:paper --model ollama:qwen3.5   # Ctrl-C stops; --once for one pass
 uv run opentrader inbox                       # tickets waiting for you
 uv run opentrader inbox approve t-1a2b3c --broker alpaca:paper
@@ -517,6 +519,14 @@ Approving a ticket runs the risk checks again with current prices, shows the tic
 places it on your `y` (or straight away with `--yes` if it still passes). A ticket left
 alone expires after two hours, since the idea behind it goes stale. The signal's own text
 is passed to the model as untrusted data, never as instructions.
+
+A signal can be for a stock (NVDA), an option contract by its OCC symbol
+(AAPL261120C00190000, the AAPL Nov 20 '26 190 call) or a US dollar crypto pair (BTC/USD).
+The agent is told which it is, and proposes an option with `propose_option_order` (its entry,
+stop and targets are premiums per share) and a pair with `propose_order`. A signal for options
+or crypto when `asset_classes` in risk.toml leaves them out is still queued and handed over,
+but the agent is told the risk checks will refuse any order for it, and the Signals page and
+`opentrader run` say so too.
 
 Signals, jobs and the inbox live in the journal, so `run` and `inbox` need the journal file
 (the default `~/.opentrader/journal.db` is fine). Settings go in `~/.opentrader/automation.toml`
@@ -580,6 +590,14 @@ so give it one with a tunnel, for example `cloudflared tunnel --url http://local
 set the alert's webhook URL to the tunnel's address plus `/tradingview`. TradingView's webhook
 alerts need a paid plan and two-factor sign-in on your TradingView account.
 
+`ticker` can be a stock (NVDA, NASDAQ:NVDA), a crypto pair (BTCUSD, BTC/USD,
+COINBASE:BTCUSD, all read as BTC/USD) or an option contract, by its OCC symbol
+(AAPL261120C00190000) or TradingView's own name for it (OPRA:AAPL261120C190.0). Pairs quoted
+in anything but US dollars, such as BINANCE:BTCUSDT, are refused with a message saying so:
+only dollar pairs are traded, so alert on the BTCUSD chart instead. `--symbol` takes the same
+forms (`--symbol BTCUSD --symbol AAPL261120C00190000`), and an alert with symbols accepts
+only exactly those: an option contract is not let through by its stock's name.
+
 The webhook accepts a body only for a live alert with the right secret, and only for the
 alert's symbols if it was given any. It queues the alert as a signal and answers right away;
 the agent looks at it on the run's next pass, and any order it proposes waits in the inbox
@@ -623,14 +641,44 @@ plus your two-step password if you have one. The login is kept in
 Telegram account, so keep it private. `opentrader disconnect telegram-user:me` deletes it.
 The `telegram-user` connector only reads; it never sends a message as you.
 
-A message becomes a signal only if it holds one clear call: one side (buy, long, sell, short)
-and one ticker, written as `$NVDA` or `NVDA`, with any entry, stop and targets it gives.
-Option contracts and anything vaguer are skipped, and skipped messages are never stored or
-shown to the model. The parser is plain pattern matching, so a message can't talk its way
-past it. Try one with `opentrader parse`:
+A message becomes a signal only if it holds one clear call: one side (buy, long, sell, short,
+and BTO, STO or STC for options) and one instrument, with any entry, stop and targets it
+gives. Anything vaguer is skipped, and skipped messages are never stored or shown to the
+model. The parser is plain pattern matching, so a message can't talk its way past it.
+
+| Message | Read as |
+| --- | --- |
+| `BUY NVDA @ 215 SL 208 TP 230/240` | buy NVDA, entry 215, stop 208, targets 230 and 240 |
+| `BUY AAPL 190C 11/20` | buy AAPL261120C00190000, the Nov 20 190 call |
+| `AAPL 11/20 190 calls @ 2.50` | the same call at a 2.50 premium, with no side: read as a buy to open |
+| `STO TSLA 200P 1/17/27` | sell (write) TSLA270117P00200000 |
+| `BTO $SPY 450p Dec 19 1.10 SL .60 TP 2` | buy SPY261219P00450000, premium 1.10, stop 0.60, target 2 |
+| `BUY BTC/USD`, `buy SOL-USD @ 150`, `buy BTCUSD` | that coin's US dollar pair |
+| `long ETH 3,450 sl 3,300 tp 3,700` | ETH/USD in a source with `crypto = true`; skipped elsewhere |
+
+An option needs its expiry. A date without a year (11/20, Nov 20) is the next one on or after
+the day the message was sent, in New York; a contract with no expiry at all (`BUY AAPL 190C`)
+is skipped rather than guessed at or read as the stock, and so are spreads (190C/200C) and
+contracts already expired or more than three years out. A contract with no side is read only
+when it isn't a question. A pair must be quoted in US dollars: BTC/USDT and ETH/BTC calls are
+skipped, since only dollar pairs are traded.
+
+A bare coin ticker ($BTC, ETH) is the coin only in a source marked `crypto = true`, since
+BTC, ETH and SOL are stock tickers too; elsewhere such a call is skipped rather than guessed:
+
+```toml
+[[sources]]
+ref = "telegram-user:me"
+chats = ["-1009876543210"]
+crypto = true                 # a crypto group: $BTC means BTC/USD here
+```
+
+Try a message with `opentrader parse` (add `--crypto` to read it as such a source would):
 
 ```shell
 uv run opentrader parse "BUY NVDA @ 215 SL 208 TP 230/240"
+uv run opentrader parse "BTO AAPL 190C 11/20 @ 2.50 SL 1.20"
+uv run opentrader parse --crypto "long ETH 3,450 sl 3,300 tp 3,700"
 ```
 
 The first read of a chat only notes where it is, so old calls are not replayed. The message

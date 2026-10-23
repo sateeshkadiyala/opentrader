@@ -54,6 +54,7 @@ from ..core.models import (
     Account,
     AssetClass,
     Bar,
+    Instrument,
     Order,
     OrderIntent,
     OrderStatus,
@@ -74,7 +75,7 @@ from ..core.options import (
     underlying_of,
 )
 from ..core.paths import home
-from ..core.serialize import order_from_json
+from ..core.serialize import instrument_from_json, order_from_json
 from ..desks.loader import DeskLibrary, load_desks
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
@@ -100,7 +101,7 @@ from ..tools.registry import Tier
 from ..triggers.config import ALERT_KINDS, AutomationConfig, Notify
 from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
-from ..triggers.signals import SignalQueue, manual_signal
+from ..triggers.signals import SignalQueue, manual_signal, refused_kind, signal_instrument
 from .charts import pnl_calendar, responsive_chart, sparkline
 from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
 from .markdown import render as markdown
@@ -1338,11 +1339,10 @@ class WebApp:
         return _back(f"/backtest?run={run_id}", "")
 
     def _new_signal(self, form: dict[str, str]) -> Response:
-        symbol = form.get("symbol", "").strip().upper()
-        if not SYMBOL.match(symbol):
-            return _back(
-                "/signals", "A symbol is letters, digits, dots and dashes, such as AAPL or BRK-B."
-            )
+        try:
+            symbol = signal_instrument(form.get("symbol", "")[:40]).symbol
+        except ValueError as exc:
+            return _back("/signals", str(exc))
         try:
             side = Side(form.get("side", "buy"))
             entry, stop = (_price(form.get(k)) for k in ("entry", "stop"))
@@ -1366,9 +1366,21 @@ class WebApp:
             source="web",
         )
         self.signals.submit(signal)
+        refused = self._refused_kind(signal.instrument)
         return _back(
-            "/signals", f"Queued {side.value} {symbol}. The signal loop hands it to the agent."
+            "/signals",
+            f"Queued {side.value} {symbol}. The signal loop hands it to the agent."
+            + (f" {refused}." if refused else ""),
         )
+
+    def _refused_kind(self, instrument: Instrument) -> str | None:
+        """Why the risk checks will refuse any order for this kind of instrument, if they
+        will: options or crypto left out of asset_classes in risk.toml."""
+        if self.trading is None or instrument.asset_class is AssetClass.EQUITY:
+            return None
+        if self.trading.allows(instrument.asset_class):
+            return None
+        return refused_kind(instrument, frozenset())
 
     # -- pages ---------------------------------------------------------------------------
     def _dashboard(self, query: dict[str, str]) -> tuple[str, str]:
@@ -1874,11 +1886,15 @@ class WebApp:
                         '<button class="small" title="Hand it to the agent again">Retry</button>'
                         "</form>"
                     )
+            inst = instrument_from_json(s["instrument"])
+            if not done:
+                refused = self._refused_kind(inst)
+                outcome += f". {refused}" if refused else ""
             rows.append(
                 [
                     _when(e.ts),
                     escape(s.get("source", "")),
-                    escape(f"{s.get('side') or 'idea'} {s['instrument']['symbol']}"),
+                    f"{escape(s.get('side') or 'idea')} {_symbol_link(inst.symbol)}",
                     escape(plan),
                     escape(s.get("author") or ""),
                     _clipped(outcome, 120),
@@ -1888,7 +1904,8 @@ class WebApp:
         form = """
 <h2>Hand the agent a trade idea</h2>
 <form method="post" action="/signals/new" class="grid">
-  <label>Symbol <input name="symbol" required maxlength="10" placeholder="AAPL"></label>
+  <label>Symbol <input name="symbol" required maxlength="21"
+    placeholder="AAPL, BTC/USD or AAPL261120C00190000"></label>
   <label>Side <select name="side"><option>buy</option><option>sell</option></select></label>
   <label>Entry <input name="entry" inputmode="decimal"></label>
   <label>Stop <input name="stop" inputmode="decimal"></label>
