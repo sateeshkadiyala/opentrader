@@ -82,6 +82,8 @@ from ..governance.risk import HARD_LIMITS, REVIEWER_KEYS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
 from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
+from ..journal.challenges import Score as ChallengeScore
+from ..journal.challenges import challenges, score, start_challenge, stop_challenge
 from ..tools.registry import Tier
 from ..triggers.config import ALERT_KINDS, AutomationConfig, Notify
 from ..triggers.inbox import Inbox, InboxItem
@@ -700,6 +702,7 @@ class WebApp:
             "/signals": self._signals,
             "/journal": self._journal,
             "/report": self._report,
+            "/report/challenges": self._challenges,
             "/risk": self._risk,
             "/symbol": self._symbol,
             "/activity": self._activity,
@@ -854,6 +857,15 @@ class WebApp:
         if path == "/start/hide":
             self.journal.record("onboarding_hidden", {})
             return _back("/", "Hidden. Get started is still under Settings.")
+
+        if path == "/challenges/start":
+            return self._start_challenge(form)
+        if path == "/challenges/stop":
+            try:
+                stop_challenge(self.journal, form.get("name", "")[:60], datetime.now(UTC))
+            except ValueError as exc:
+                return _back("/report/challenges", str(exc).capitalize() + ".")
+            return _back("/report/challenges", "Challenge stopped. It's scored as it stood.")
         if path == "/signals/new":
             return self._new_signal(form)
         if path == "/signals/retry":
@@ -1946,7 +1958,10 @@ class WebApp:
             else f'<a href="/report?days={n}">{name}</a>'
             for n, name in ((7, "7 days"), (30, "30 days"), (0, "all time"))
         )
-        parts = [f'<p class="windows">Results for {window}. {choices}</p>']
+        parts = [
+            f'<p class="windows">Results for {window}. {choices}'
+            ' · <a href="/report/challenges">Challenges</a></p>'
+        ]
         reviewed = review_summary(self.journal, results, since=since).describe().capitalize()
         if reviewed:
             parts.append(f'<p class="muted reviewed">{escape(reviewed)}.</p>')
@@ -2182,6 +2197,115 @@ class WebApp:
                 "</button></form>"
             )
         return "Get started", "\n".join(parts)
+
+    def _challenges(self, query: dict[str, str]) -> tuple[str, str]:
+        now = datetime.now(UTC)
+        every = challenges(self.journal)
+        running = [c for c in every if not c.over(now)]
+        snap = self.snapshot() if running else None
+        equity = {snap.account.account_ref: snap.account.equity} if snap and snap.account else {}
+        parts = [
+            '<p class="muted">Practise on paper: set a goal and the rules to reach it by. '
+            "Breaking a rule or falling past the drawdown limit fails the challenge at once; "
+            "reaching the goal by the end passes it. Only trades opened during it count.</p>"
+        ]
+        for c in running:
+            parts.append(_challenge_card(score(self.journal, c, now, equity.get(c.account_ref))))
+        if not running:
+            parts.append(self._challenge_form())
+        past = [c for c in reversed(every) if c.over(now)]
+        if past:
+            parts.append("<h2>Past challenges</h2>")
+            several = len({c.account_ref for c in every}) > 1
+            rows = []
+            for c in past:
+                s = score(self.journal, c, now)
+                result = (
+                    f"{_CHALLENGE_WORDS[s.state]}, {s.return_pct:+.2f}% of "
+                    f"+{c.goal_pct.normalize():f}%"
+                )
+                if s.why:
+                    result += f'<br><span class="muted">{escape(s.why)}</span>'
+                name = escape(c.name)
+                if several:
+                    name += f'<br><span class="muted">{escape(c.account_ref)}</span>'
+                rows.append(
+                    [
+                        name,
+                        f'<span class="nowrap">{_short_day(c.started_at)} to '
+                        f"{_short_day(c.end)}</span>",
+                        result,
+                        f"{s.max_drawdown_pct:.2f}%",
+                        str(s.trades.trades),
+                    ]
+                )
+            parts.append(
+                _table(["Name", "When", "Result", "Max drawdown", "Trades"], rows, num=(3, 4))
+            )
+        return "Challenges", "\n".join(parts)
+
+    def _challenge_form(self) -> str:
+        mode = self.broker_mode() if self.broker_mode is not None else None
+        if mode != "paper":
+            why = "a live account" if mode == "live" else "no broker"
+            return _empty(
+                f"Challenges run on a paper account, and this desk has {why}. Start the UI "
+                "with a paper broker, such as <code>--broker alpaca:paper</code>, to start one."
+            )
+        playbooks = '<option value="">any</option>' + "".join(
+            f'<option value="{escape(p)}">{escape(p)}</option>' for p in self.playbooks
+        )
+        return f"""<h2>Start a challenge</h2>
+<form method="post" action="/challenges/start" class="grid">
+  <label>Name <input name="name" placeholder="october-swing" maxlength="40" required></label>
+  <label>Goal, % gain <input name="goal" inputmode="decimal" value="5"></label>
+  <label>Days <input name="days" inputmode="numeric" value="30"></label>
+  <label>Max drawdown, % <input name="max_drawdown" inputmode="decimal" value="5"></label>
+  <label>Max risk per trade, % <input name="max_risk" inputmode="decimal" value="2"></label>
+  <label>Playbook <select name="playbook">{playbooks}</select></label>
+  <label class="check"><input type="checkbox" name="stop" value="1" checked> Every buy needs a
+    stop-loss</label>
+  <button class="primary">Start challenge</button>
+</form>
+<p class="muted">Leave a limit at 0 to drop that rule. It starts from the paper account's
+equity now.</p>"""
+
+    def _start_challenge(self, form: dict[str, str]) -> Response:
+        back = "/report/challenges"
+        if (self.broker_mode() if self.broker_mode is not None else None) != "paper":
+            return _back(back, "Challenges run on a paper account only.")
+        snap = self.snapshot()
+        if snap.account is None or is_live_ref(snap.account.account_ref):
+            return _back(back, f"Can't read the paper account: {snap.error or 'no account'}.")
+        playbook = form.get("playbook", "").strip() or None
+        if playbook is not None and playbook not in self.playbooks:
+            return _back(back, "No such playbook.")
+        try:
+            days = int(form.get("days", "").strip())
+            goal, drawdown, risk = (
+                Decimal(form.get(k, "").strip().rstrip("%") or "0")
+                for k in ("goal", "max_drawdown", "max_risk")
+            )
+            c = start_challenge(
+                self.journal,
+                name=form.get("name", "")[:60],
+                account_ref=snap.account.account_ref,
+                starting_equity=snap.account.equity,
+                days=days,
+                goal_pct=goal,
+                max_drawdown_pct=drawdown or None,
+                max_risk_pct=risk or None,
+                require_stop=form.get("stop") == "1",
+                playbook=playbook,
+                now=datetime.now(UTC),
+            )
+        except (ValueError, ArithmeticError) as exc:
+            text = str(exc) if isinstance(exc, ValueError) and str(exc)[:1].islower() else ""
+            return _back(
+                back,
+                (text or "Check the numbers: whole days, percentages 0 to 100").capitalize() + ".",
+            )
+        return _back(back, f"Started {c.name} from ${c.starting_equity:,.2f}.")
 
     def _result_charts(self, results: Results, since: datetime | None) -> str:
         """Equity from the journal's daily snapshots, per account, and the realized P&L
@@ -3292,6 +3416,12 @@ a.btn:hover { border-color: var(--accent); color: var(--accent); }
 .started form { margin: 0 0 0 auto; }
 ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
 .step p { margin: 0 0 6px; } .step.done { opacity: .75; }
+
+.meter { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden;
+  margin: 8px 0; }
+.meter span { display: block; height: 100%; background: var(--accent); }
+.meter span.good { background: var(--good); } .meter span.bad { background: var(--bad); }
+.challenge h2 { margin-top: 0; }
 button { font: inherit; font-size: 13.5px; padding: 6px 14px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
 button:hover { border-color: var(--faint); }
@@ -3973,7 +4103,11 @@ def _side(
         if href == "/inbox" and waiting:
             label = f"{_count(waiting, 'ticket')} waiting"
             badge = f'<span class="badge" aria-label="{label}" title="{label}">{waiting}</span>'
-        chosen = href == here or (href == "/settings" and settings)
+        chosen = (
+            href == here
+            or (href == "/settings" and settings)
+            or (href == "/report" and here.startswith("/report/"))
+        )
         cls = ' class="here" aria-current="page"' if chosen else ""
         links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')
     if chat is not None:  # on a phone the chat is a sheet over the page; this opens it
@@ -5472,6 +5606,52 @@ def _remember(store: dict[str, Any], value: Any, keep: int = 20) -> str:
 def _mask(text: str) -> str:
     """`text` with anything that looks like a key or token blanked out."""
     return _SECRET.sub("••••••", str(text))
+
+
+_CHALLENGE_WORDS = {
+    "running": "Running",
+    "passed": "Passed",
+    "failed": "Failed",
+    "missed": "Missed the goal",
+}
+
+
+def _short_day(ts: datetime) -> str:
+    """Oct 22: the market's day."""
+    day = ts.astimezone(MARKET_TZ)
+    return f"{day:%b} {day.day}"
+
+
+def _challenge_card(s: ChallengeScore) -> str:
+    c = s.challenge
+    left = max((c.end - datetime.now(UTC)).days, 0)
+    state = "Failed" if s.state == "failed" else f"{left} day{'s' * (left != 1)} left"
+    tone = "bad" if s.state == "failed" else ("good" if s.goal_reached else "")
+    note = ""
+    if s.why:
+        note = f'<p class="bad">Failed: {escape(s.why)}.</p>'
+    elif s.goal_reached:
+        note = '<p class="good">Goal reached. Keep to the rules until it ends to pass.</p>'
+    more = "".join(f"<li>{escape(b)}</li>" for b in s.breaks[1:])
+    trades = (
+        f"{s.trades.trades} closed trade{'s' * (s.trades.trades != 1)}, "
+        f"{s.trades.wins} won, P&amp;L {_signed(s.trades.pnl)}"
+        if s.trades.trades
+        else "No closed trades yet"
+    )
+    rules = "".join(f"<li>{escape(r)}</li>" for r in c.rules(MARKET_TZ))
+    return f"""<section class="card challenge">
+<h2>{escape(c.name)} <span class="muted">on {escape(c.account_ref)} · {state}</span></h2>
+<div class="meter" role="progressbar" aria-label="progress to the goal"
+  aria-valuemin="0" aria-valuemax="100" aria-valuenow="{s.progress:.0f}"><span
+  class="{tone}" style="width: {s.progress:.0f}%"></span></div>
+<p><strong class="{tone}">{s.return_pct:+.2f}%</strong> of +{c.goal_pct.normalize():f}% ·
+equity ${s.equity:,.2f} · max drawdown {s.max_drawdown_pct:.2f}% · {trades}</p>
+{note}{f'<ul class="bad">{more}</ul>' if more else ""}
+<details><summary>Rules</summary><ul>{rules}</ul></details>
+<form method="post" action="/challenges/stop"><input type="hidden" name="name"
+  value="{escape(c.name)}"><button>Stop challenge</button></form>
+</section>"""
 
 
 def _empty(text: str) -> str:

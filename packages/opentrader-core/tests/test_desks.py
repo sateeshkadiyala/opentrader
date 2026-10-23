@@ -737,7 +737,7 @@ def test_the_report_groups_results_by_desk(tmp_path, capsys):
     from opentrader.journal import results_tools, trade_results
 
     assert trade_results(Journal(path)).by_desk()["swing-desk"].trades == 1
-    (results,) = results_tools(Journal(path), clock=lambda: gate._clock())
+    results, _ = results_tools(Journal(path), clock=lambda: gate._clock())
     assert results(days=30)["by_desk"]["swing-desk"]["pnl"] == "100.00"
 
 
