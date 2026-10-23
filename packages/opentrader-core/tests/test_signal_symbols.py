@@ -184,7 +184,7 @@ def test_parse_call_skips_unclear_crypto_calls(text, crypto):
     ],
 )
 def test_prices_written_in_thousands_are_not_read_as_dollars(text, crypto):
-    """"105k" is not a price of 105: a sell limit there would sell at once."""
+    """A price written as 105k is not 105: a sell limit there would sell at once."""
     call = parse_call(text, NOW, crypto=crypto)
     assert call is not None
     assert (call.entry, call.stop, call.targets) == (None, None, ())
