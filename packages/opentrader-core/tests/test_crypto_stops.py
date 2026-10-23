@@ -350,6 +350,52 @@ def test_a_stop_cut_short_while_placing_is_never_sent_again():
     assert protective(journal)[-1] == "failed" and stops(broker) == []
 
 
+class Trimmed(PaperBroker):
+    """A broker that lists prices without their trailing zeros: 55860.00 as 55860."""
+
+    def orders(self, status=None):
+        out = []
+        for o in super().orders(status):
+            i = o.intent
+            limit = i.limit_price.normalize() if i.limit_price is not None else None
+            out.append(dataclasses.replace(o, intent=dataclasses.replace(i, limit_price=limit)))
+        return out
+
+
+def test_a_stop_cut_short_is_found_at_the_broker_whatever_its_price_spelling():
+    gate, broker, _, journal = setup(broker_cls=Trimmed)
+    res = gate.propose(intent(kind="limit", limit_price=D(59000), stop_loss=D(57000)))
+    (waiting,) = journal.events(kind="protective_stop")
+    assert waiting.payload["limit_price"] == "55860.00"
+    journal.record(
+        "protective_stop",
+        {**waiting.payload, "state": "placing"},
+        account_ref="paper:main",
+        ticket_id=res.ticket_id,
+        order_id=res.order.order_id,
+    )
+    gate.data.price = D(58900)  # the buy fills
+    gate.sync()
+    # the other process sent the stop, then stopped before journaling it
+    sent = OrderIntent(
+        "paper:main",
+        BTC,
+        Side.SELL,
+        D("0.1"),
+        OrderType.STOP_LIMIT,
+        limit_price=D("55860.00"),
+        stop_price=D(57000),
+        time_in_force=TimeInForce.GTC,
+    )
+    resting = submit(broker, sent)
+    later = NOW + PLACING_TIMEOUT + timedelta(seconds=1)
+    journal._clock = journal.clock = lambda: later
+    gate.sync()
+    last = journal.events(kind="protective_stop", newest_first=True, limit=1)[0]
+    assert last.payload["state"] == "placed"  # not failed: the Desk would say "has no stop"
+    assert last.payload["stop_order_id"] == resting.order_id
+
+
 def test_a_new_buy_doesnt_mark_another_buys_stop_failed():
     """A stop another process was placing is looked for in the broker's whole listing, never
     in just the order a proposal sent: there it is missing, and was marked failed while it

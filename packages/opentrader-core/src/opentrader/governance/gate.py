@@ -73,6 +73,13 @@ PLACING_TIMEOUT = timedelta(minutes=2)
 FREE_WAIT = timedelta(minutes=10)
 
 
+def _same_price(price: Decimal | None, journaled: Any) -> bool:
+    try:
+        return price is not None and price == Decimal(str(journaled))
+    except ArithmeticError:
+        return False
+
+
 def sync_note(order: Order) -> str | None:
     """An order `sync` journaled, in words: what happened to an option at expiry ("AAPL 190
     call exercised: bought 100 AAPL at 190"), else its new status. None for the share order
@@ -565,8 +572,9 @@ class OrderGate:
                 if o.intent.instrument.symbol == p.get("symbol")
                 and o.intent.side is Side.SELL
                 and o.intent.order_type is OrderType.STOP_LIMIT
-                and str(o.intent.stop_price) == str(p.get("stop_price"))
-                and str(o.intent.limit_price) == str(p.get("limit_price"))
+                # as numbers: a broker may list 55860.00 as 55860
+                and _same_price(o.intent.stop_price, p.get("stop_price"))
+                and _same_price(o.intent.limit_price, p.get("limit_price"))
                 and not self.journal.events(kind="order", order_id=o.order_id, limit=1)
             ),
             None,
