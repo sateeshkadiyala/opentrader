@@ -278,7 +278,7 @@ def test_paper_cash_secured_puts_set_cash_aside():
     assert submit(broker, Side.SELL, 1, PUT).status is OrderStatus.REJECTED
 
 
-def test_paper_settles_expired_contracts_at_intrinsic_value():
+def test_paper_exercises_or_expires_contracts_held_past_expiry():
     now = [NOW]
     broker, data = paper(clock=lambda: now[0])
     submit(broker, Side.BUY, 2)
@@ -286,10 +286,12 @@ def test_paper_settles_expired_contracts_at_intrinsic_value():
     data.prices["AAPL"] = D(195)
     cash = broker.cash
     now[0] = datetime(2026, 11, 23, 15, 0, tzinfo=UTC)
-    assert broker.positions() == []
-    assert broker.cash == cash + D(1000)  # the call pays 5 x 100 x 2; the put expires worthless
-    expiries = [o for o in broker.orders() if o.intent.source == "expiry"]
-    assert len(expiries) == 2 and all(o.parent_id for o in expiries)
+    # the call is exercised into 200 shares at 190; the put expires worthless
+    (shares,) = broker.positions()
+    assert (shares.instrument.symbol, shares.quantity, shares.avg_price) == ("AAPL", 200, 190)
+    assert broker.cash == cash - D(38000)
+    settled = [o for o in broker.orders() if o.intent.source in ("expiry", "exercise")]
+    assert len(settled) == 3 and all(o.parent_id for o in settled)
 
 
 # -- the gate, tools and results -------------------------------------------------------------

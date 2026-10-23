@@ -18,6 +18,12 @@ from .crypto import crypto_pair, is_crypto_symbol
 from .models import AssetClass, Instrument, OptionDetails, OptionRight
 
 OCC_SYMBOL = re.compile(r"^([A-Z][A-Z0-9.]{0,5})(\d{6})([CP])(\d{8})$")
+# The `source` of the orders a broker books for a contract at its expiry: closing it worthless
+# or in cash ("expiry"), or exercising it or being assigned into shares (the contract's
+# closing order and the share order alike).
+SETTLEMENT_SOURCES = frozenset({"expiry", "exercise", "assignment"})
+# Journal events saying what happened to a contract at expiry, one per closing order.
+EXPIRY_EVENTS = ("option_exercise", "option_assignment", "option_expired")
 
 
 def parse_occ(symbol: str) -> OptionDetails:

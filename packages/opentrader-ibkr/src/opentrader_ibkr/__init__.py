@@ -347,6 +347,10 @@ class IbkrAdapter:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("IbkrAdapter.submit needs an ApprovedOrder from the governance layer")
         intent = order.intent
+        if intent.legs:
+            raise ValueError(
+                "the IBKR connector takes no spreads yet (Alpaca and paper accounts do)"
+            )
         contract = contract_for(intent.instrument)
         if intent.instrument.option is not None and intent.bracketed:
             raise ValueError("opentrader attaches no stop-loss or take-profit to options")

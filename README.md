@@ -319,8 +319,76 @@ standing rules never approve them. On top of the usual checks:
 
 Chains come from Yahoo Finance or from Alpaca's options data (the free plan's feed is
 delayed). On Alpaca, your account's options level also applies, and Alpaca handles exercise
-and assignment. The paper simulator settles a contract after its expiry date in cash, at its
-intrinsic value against the stock price. Real exercise and assignment deliver shares instead.
+and assignment.
+
+### At expiry
+
+On the paper simulator, a contract you still hold after the close on its expiry date (4 p.m.
+New York time, 1 p.m. on an early-close day) is settled the next time the account is read,
+against the stock's close that day (its daily bar; the last price when the feed has none).
+It follows OCC's rule: a contract $0.01 or more in the money is exercised, anything less
+expires worthless. There is no setting to stop it, so close a contract before the bell if
+you don't want the shares.
+
+| Held at expiry, in the money | What happens |
+| --- | --- |
+| a call you bought | exercised: 100 shares a contract bought at the strike |
+| a put you bought | exercised: 100 shares a contract sold at the strike |
+| a call you wrote (covered) | assigned: the shares are called away at the strike |
+| a put you wrote (cash-secured) | assigned: 100 shares a contract bought at the strike |
+
+Each leg of a spread settles on its own, shares bought first, so a vertical that ends in the
+money on both legs nets out: a 190/200 call spread with the stock at 205 buys 100 at 190 and
+delivers them at 200. The paper broker never sells short, so a put exercised without the
+shares, or a written call whose shares aren't there (a spread's short leg left uncovered when
+the long one ended out of the money), settles in cash at its intrinsic value instead; so does
+everything on a stock whose shares the cash can't pay for. Each contract settled is journaled
+as `option_exercise`, `option_assignment` or `option_expired`, with the fills, and shown on
+the desk and in the journal ("AAPL 190 call exercised: bought 100 AAPL at 190"); the
+`expiries` alert sends it. Results score an exercised or assigned contract at its intrinsic
+value at expiry (its premium included) and start the shares from the stock's price then, so
+the two trades add up to the cash that moved and a challenge sees no loss on the day.
+
+A real broker may differ. Brokers can exercise or let a contract lapse on their own terms
+(a "do not exercise" request, a long call your account can't pay for, an early assignment
+before expiry, a short call that leaves you short the stock), and settle the next business
+day. On Alpaca, exercise and assignment happen at Alpaca: they arrive as account activities,
+which opentrader doesn't read yet, so the journal, results and alerts don't show them. The
+broker's positions and cash are always right; check them after an expiry.
+
+### Spreads
+
+A vertical spread or an iron condor is one ticket: every leg fills together at one net price,
+or none does. Ask the agent things like "buy the AAPL Nov 190/200 call spread for 1.60" or
+"sell a 170/180/200/210 iron condor for at least 2.20"; it uses `propose_option_spread` with
+the contracts bought, the contracts sold, how many spreads and the net price.
+
+- A vertical is a call bought and a call sold (or two puts), same expiry, different strikes,
+  one contract each. Buying the dearer leg (the lower call, the higher put) is a debit spread,
+  which can lose the debit: 1.60 on a 190/200 call spread is $160 a spread. Otherwise it is a
+  credit spread, which can lose the width less the credit: 10 - 1.70 = $830 a spread.
+- An iron condor sells a put spread below a call spread for a credit. It can lose the wider
+  wing less the credit, since the price can end past one wing only.
+- To close one, propose the same contracts the other way round: a debit spread closes for a
+  credit, an iron condor as a reverse iron condor for a debit. A spread opens every leg or
+  closes every leg; one that would do some of each is refused.
+
+The checks treat a spread by what it can lose: its max loss counts against
+`max_risk_per_trade_pct`, `max_order_notional`, `max_position_pct`, buying power and, with
+spreads held or open, `max_options_pct`. The net limit is checked against the legs' mid
+prices netted, within `option_price_band_pct`. Each short leg is covered by the order's own
+long leg, so a spread needs no shares or cash-secured strike and `allow_covered_options` doesn't
+apply to it. Once filled, the legs are positions of their own, and a long leg that covers a
+short one can't be sold alone unless shares (for a call) or cash (for a put) would cover the
+short. Closing a spread skips the sizing checks, as any order that only reduces does.
+
+The ticket, the inbox and notifications show the legs, the net debit or credit, and the max
+loss and gain at expiry. Results score each leg as its own contract, so the legs' P&L add up
+to the spread's. The paper simulator fills a spread when the legs' quotes reach the net limit
+(legs bought at the ask, sold at the bid), at the limit, and sets aside only what a credit
+spread can lose. Alpaca takes spreads as one multi-leg order (it needs options level 3 on your
+account). The Schwab and Interactive Brokers connectors don't take spreads yet, so the checks
+block them there.
 
 ## Crypto
 
@@ -694,6 +762,7 @@ table, as above, still works). Each one picks its own alerts and its own brief t
 | `tickets` | a ticket is waiting in the inbox |
 | `fills` | an order filled (off by default: you placed it) |
 | `exits` | a stop-loss or take-profit filled, a bracket's or one you set in the web UI |
+| `expiries` | an option was exercised, assigned or expired on the paper broker (see [At expiry](#at-expiry)) |
 | `failures` | a signal failed for good, a job failed, a chat source can't be read, or the loop stopped |
 | `halts` | trading was halted or resumed (`opentrader halt`, or Halt in the web UI) |
 | `loss_limit` | the daily loss limit blocked a buy; new buys stop for the day |
@@ -768,8 +837,9 @@ only. Alerts still waiting when `opentrader run` stops go out when it starts aga
 are less than a day old. The Discord bot never reads its own messages, and a channel it reads
 trade calls from can't be a `[[notify]]` channel.
 
-To see fills and exits while nobody is at the terminal, `opentrader run` asks the broker for
-order updates about once a minute when a destination wants them.
+To see fills, exits and expiries while nobody is at the terminal, `opentrader run` asks the
+broker for order updates about once a minute when a destination wants them. The web UI
+journals the paper broker's own fills and expiries each time a page reads the account.
 
 ## Web UI
 
