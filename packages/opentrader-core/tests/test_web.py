@@ -3042,3 +3042,74 @@ def test_a_send_test_that_raises_is_shown_not_crashed(tmp_path):
 
     web.notify_test = broken
     assert "Not sent: bad file" in location(post(web, "/settings/notify/test", "ref=slack:desk"))
+
+
+def test_crypto_pairs_get_the_order_ticket_and_stop_limit_stops(monkeypatch, tmp_path):
+    risk = tmp_path / "crypto-risk.toml"
+    risk.write_text(
+        'check_quote_age = false\nasset_classes = ["equity", "crypto"]\nmax_crypto_pct = 50\n'
+    )
+    monkeypatch.setenv("OPENTRADER_RISK", str(risk))
+    web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
+    (tmp_path / "BTC").mkdir()  # CSV data names a file by its symbol: BTC/USD.csv
+    (tmp_path / "BTC" / "USD.csv").write_text(
+        "date,open,high,low,close,volume\n2026-10-14,60000,61000,59000,60000,1\n"
+    )
+    page = get(web, "/symbol?s=BTC/USD").body
+    assert "Trade BTC/USD" in page and 'name="quantity" inputmode="decimal"' in page
+    assert "may not fill" in page and 'name="take_profit"' not in page
+
+    def crypto(**fields):
+        return ticket(web, page="BTC/USD", **fields)
+
+    token = review_token(crypto(quantity="0.1", take_profit="70000"))
+    assert "Crypto takes no target" in get(web, f"/symbol?s=BTC/USD&review={token}").body
+    token = review_token(crypto(quantity="0.1", stop_loss="57000"))
+    page = get(web, f"/symbol?s=BTC/USD&review={token}").body
+    assert "The stop is a stop-limit sell" in page and "a sell limit at 55860.00" in page
+    assert "<dt>At risk</dt><dd>$414.00</dd>" in page  # to the limit, not the stop
+    text = flash(post(web, "/trade/confirm", f"review={token}"))
+    assert "Bought 0.1 BTC/USD" in text, text
+    _, orders = paper_orders(tmp_path)
+    [stop] = [o for o in orders if o.status.value == "open"]
+    assert stop.intent.order_type.value == "stop_limit"
+    assert (stop.intent.stop_price, stop.intent.limit_price) == (D(57000), D("55860.00"))
+    # the Desk shows the stop, with Change stop; the symbol page's form says what it is
+    desk = get(web, "/").body
+    assert f'exit=stop&amp;order={stop.order_id}#exit">Change stop' in desk
+    page = get(web, f"/symbol?s=BTC/USD&exit=stop&order={stop.order_id}").body
+    assert "A stop-limit sell for 0.1 coins" in page and "may not fill" in page
+    form = f"kind=exit&page=BTC/USD&what=stop&order={stop.order_id}&price=58000"
+    token = review_token(post(web, "/trade/preview", form))
+    text = flash(post(web, "/trade/confirm", f"review={token}"))
+    assert "is open" in text and "It replaces" in text, text
+    _, orders = paper_orders(tmp_path)
+    [new] = [o for o in orders if o.status.value == "open"]
+    assert (new.intent.stop_price, new.intent.limit_price) == (D(58000), D("56840.00"))
+
+
+def test_the_desk_warns_of_a_crypto_stop_that_wasnt_placed(tmp_path):
+    from opentrader.core import resolve_instrument
+
+    btc = resolve_instrument("BTC/USD")
+    snap = Snapshot(
+        Account("paper:main", "USD", D(50_000), D(56_000), D(50_000)),
+        [Position("paper:main", btc, D("0.1"), D(60000))],
+        {"BTC/USD": Quote(btc, D(59995), D(60005), D(60000), NOW)},
+    )
+    web, journal, _ = app(tmp_path, snapshot=lambda: snap)
+    failed = {
+        "symbol": "BTC/USD",
+        "stop_price": "57000",
+        "limit_price": "55860.00",
+        "state": "failed",
+        "error": "ConnectionError: broker unreachable",
+    }
+    journal.record("protective_stop", failed, account_ref="paper:main", order_id="o-1")
+    body = get(web, "/").body
+    assert "BTC/USD has no stop.</strong> Its buy filled" in body
+    assert "broker unreachable" in body
+    assert 'href="/symbol?s=BTC/USD&amp;exit=stop#exit">Add stop' in body
+    sold = Snapshot(snap.account, [], snap.quotes)  # sold since: nothing to warn of
+    web.snapshot = lambda: sold
+    assert "has no stop" not in get(web, "/").body

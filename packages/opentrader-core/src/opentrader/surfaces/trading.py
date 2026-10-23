@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import ROUND_FLOOR, Decimal
 
+from ..core.crypto import floor_quantity, stop_limit_price
 from ..core.models import AssetClass, Instrument, Order, OrderIntent, OrderStatus, Side
 from ..core.options import OptionQuote, OptionsDataPort, describe_contract
 from ..core.ports import MarketDataPort
@@ -95,6 +96,13 @@ class UiTrader:
         except (ValueError, OSError):
             return False
 
+    def crypto_stop_limit_pct(self) -> Decimal:
+        """How far below its stop a crypto stop-limit's limit goes, from risk.toml."""
+        try:
+            return self._limits().crypto_stop_limit_pct
+        except (ValueError, OSError):
+            return RiskLimits().crypto_stop_limit_pct
+
     # -- an order: preview, then place -------------------------------------------------
     def preview(
         self,
@@ -132,32 +140,52 @@ class UiTrader:
         stop = intent.stop_loss
         if intent.side is not Side.BUY or stop is None:
             return "Sizing by $ at risk needs a buy with a stop-loss."
-        if intent.instrument.asset_class is not AssetClass.EQUITY:
-            return "Sizing by $ at risk is for stocks."
+        crypto = intent.instrument.asset_class is AssetClass.CRYPTO
+        if intent.instrument.asset_class is not AssetClass.EQUITY and not crypto:
+            return "Sizing by $ at risk is for stocks and crypto."
         sized = gate.size_buy(intent)
         if "error" in sized:
             return f"Couldn't size it: {sized['error']}."
         price = Decimal(str(sized["priced_at"]))
-        per_share = price - stop
-        if per_share <= 0:
+        # crypto's stop is a stop-limit: at worst it sells at its limit, below the stop
+        exit_at, to = stop, "the stop"
+        if crypto:
+            pct = gate.limits_for(intent.account_ref).crypto_stop_limit_pct
+            exit_at = stop_limit_price(stop, pct)
+            to = f"the stop-limit's limit {exit_at}"
+        per_unit = price - exit_at
+        if per_unit <= 0 or stop >= price:
             return f"The stop-loss {stop} is not below the price {price}."
-        wanted = int((risk_dollars / per_share).to_integral_value(ROUND_FLOOR))
-        most = int(sized["max_shares"])
-        shares = min(wanted, most)
-        if shares < 1:
-            if wanted < 1:
+        unit = "coin" if crypto else "share"
+        if crypto:
+            wanted = floor_quantity(risk_dollars / per_unit)
+            most = Decimal(str(sized["max_quantity"]))
+        else:
+            wanted = (risk_dollars / per_unit).to_integral_value(ROUND_FLOOR)
+            most = Decimal(int(sized["max_shares"]))
+        quantity = min(wanted, most)
+        if quantity <= 0:
+            if wanted > 0:
+                return f"The sizing checks allow no {unit}s ({_words(sized['limited_by'])})."
+            if crypto:
                 return (
-                    f"${risk_dollars:,.2f} at risk is less than one share's risk "
-                    f"(${per_share:,.2f} from {price} to the stop {stop})."
+                    f"${risk_dollars:,.2f} at risk buys too little to trade (${per_unit:,.2f} "
+                    f"a coin from {price} to {to})."
                 )
-            return f"The sizing checks allow no shares ({_words(sized['limited_by'])})."
+            return (
+                f"${risk_dollars:,.2f} at risk is less than one share's risk "
+                f"(${per_unit:,.2f} from {price} to the stop {stop})."
+            )
+        many = f"{wanted.normalize():f} {unit}{'s' * (wanted != 1)}"
         note = (
-            f"Sized to risk ${risk_dollars:,.2f}: ${per_share:,.2f} a share from {price} to the "
-            f"stop, so {wanted} share{'s' * (wanted != 1)}"
+            f"Sized to risk ${risk_dollars:,.2f}: ${per_unit:,.2f} a {unit} from {price} to "
+            f"{to}, so {many}"
         )
-        if shares < wanted:
-            note += f", cut to {shares}, the most {_words(sized['limited_by'])} allows"
-        return replace(intent, quantity=Decimal(shares)), note + "."
+        if quantity < wanted:
+            note += (
+                f", cut to {quantity.normalize():f}, the most {_words(sized['limited_by'])} allows"
+            )
+        return replace(intent, quantity=quantity), note + "."
 
     def place(
         self,
@@ -311,7 +339,9 @@ def _unprotected(symbol: str, cancelled: Sequence[Order]) -> str:
 def _order_text(o: Order) -> str:
     i = o.intent
     how = (
-        f"stop {i.stop_price}"
+        f"stop {i.stop_price} limit {i.limit_price}"
+        if i.stop_price is not None and i.limit_price is not None
+        else f"stop {i.stop_price}"
         if i.stop_price is not None
         else f"limit {i.limit_price}"
         if i.limit_price is not None

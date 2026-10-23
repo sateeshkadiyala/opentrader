@@ -238,6 +238,12 @@ class FakeAlpaca:
         if order["type"] == "stop":
             if price > Decimal(order["stop_price"]):
                 return
+        elif order["type"] == "stop_limit":  # sells only, as opentrader sends them
+            if not order.get("_triggered") and price > Decimal(order["stop_price"]):
+                return
+            order["_triggered"] = True
+            if price < Decimal(order["limit_price"]):
+                return
         elif order["type"] == "limit":
             limit = Decimal(order["limit_price"])
             ok = price <= limit if order["side"] == "buy" else price >= limit

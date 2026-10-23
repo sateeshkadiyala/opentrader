@@ -132,6 +132,8 @@ class Journal:
         *,
         account_ref: str | None,
         allow: Callable[[], bool],
+        ticket_id: str | None = None,
+        order_id: str | None = None,
     ) -> int | None:
         """Record `kind` only if `allow` passes, in one write-locked transaction like
         `record_if`, so `allow` can read the journal and no other writer gets in between.
@@ -143,7 +145,7 @@ class Journal:
                 if not allow():
                     self._db.rollback()
                     return None
-                event_id = self._insert(kind, payload, account_ref, None, None)
+                event_id = self._insert(kind, payload, account_ref, ticket_id, order_id)
             except BaseException:
                 self._db.rollback()
                 raise

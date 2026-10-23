@@ -597,3 +597,36 @@ def test_orders_beyond_the_newest_500_still_list_the_open_ones(monkeypatch):
     listed = {o.order_id: o for o in a.orders()}
     assert listed[resting.order_id].status is OrderStatus.OPEN
     assert listed[resting.order_id].intent.limit_price == D(50)
+
+
+def test_crypto_stops_go_as_gtc_stop_limit_sells():
+    from opentrader.core import AssetClass, resolve_instrument
+    from opentrader.governance import OrderGate, RiskLimits
+    from opentrader.journal import Journal
+
+    a, fake = adapter(crypto_fake())
+    btc = resolve_instrument("BTC/USD")
+    plain = OrderIntent("alpaca:paper", btc, Side.SELL, D("0.1"), OrderType.STOP, stop_price=D(1))
+    with pytest.raises(ValueError, match="stop-limit orders only"):
+        a.submit(contract_approval(plain))
+    limits = RiskLimits(asset_classes=frozenset({AssetClass.EQUITY, AssetClass.CRYPTO}))
+    journal = Journal(clock=lambda: fake.now)
+    gate = OrderGate(a, a, journal, limits, lambda t: True, clock=lambda: fake.now)
+    buy = OrderIntent("alpaca:paper", btc, Side.BUY, D("0.1"), stop_loss=D(57000))
+    res = gate.propose(buy)
+    assert res.order.status is OrderStatus.FILLED
+    sent = [json.loads(r.content) for r in fake.requests if r.method == "POST"]
+    assert "order_class" not in sent[0]  # no crypto brackets: the gate sends the stop
+    stop = sent[-1]
+    assert (stop["type"], stop["side"], stop["time_in_force"]) == ("stop_limit", "sell", "gtc")
+    assert (stop["stop_price"], stop["limit_price"], stop["qty"]) == ("57000", "55860.00", "0.1")
+    gate.sync()
+    listed = [o for o in a.orders() if o.intent.order_type is OrderType.STOP_LIMIT]
+    assert len(listed) == 1 and listed[0].intent.limit_price == D("55860.00")
+    [row] = journal.events(kind="order", order_id=listed[0].order_id)
+    assert row.payload["order"]["parent_id"] == res.order.order_id
+    fake.prices["BTC/USD"] = D(56500)  # through the stop, above the limit: it fills
+    gate.sync()
+    assert [o.status for o in a.orders() if o.order_id == listed[0].order_id] == [
+        OrderStatus.FILLED
+    ]

@@ -8,6 +8,7 @@ from .reviewer import Review, Reviewer
 from .risk import (
     BUILTIN_RULES,
     HARD_LIMITS,
+    MAX_CRYPTO_STOP_LIMIT_PCT,
     CheckResult,
     RiskContext,
     RiskEngine,
@@ -23,6 +24,7 @@ __all__ = [
     "GATE_APPROVED",
     "HARD_LIMITS",
     "HARD_MAX_AUTO_NOTIONAL",
+    "MAX_CRYPTO_STOP_LIMIT_PCT",
     "CheckResult",
     "LiveAccount",
     "LiveAccounts",

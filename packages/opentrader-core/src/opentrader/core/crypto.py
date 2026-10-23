@@ -32,3 +32,13 @@ def base_of(pair: str) -> str:
 
 def floor_quantity(quantity: Decimal) -> Decimal:
     return max(quantity, Decimal(0)).quantize(QUANTITY_STEP, rounding=ROUND_DOWN)
+
+
+def stop_limit_price(stop: Decimal, pct: Decimal) -> Decimal:
+    """The limit of a crypto stop-limit sell `pct` percent below its `stop`, rounded down to
+    a cent (to four significant digits under a dollar), so it is never above that."""
+    raw = stop * (1 - pct / 100)
+    if raw <= 0:
+        raise ValueError(f"a limit {pct}% below {stop} is not a price")
+    step = Decimal("0.01") if raw >= 1 else Decimal(1).scaleb(raw.adjusted() - 3)
+    return raw.quantize(step, rounding=ROUND_DOWN)

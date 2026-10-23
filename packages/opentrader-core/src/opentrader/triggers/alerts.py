@@ -42,7 +42,15 @@ REPLAY = timedelta(hours=24)  # after a restart, unsent alerts from this far bac
 DIGEST_LINES = 12  # alerts listed one by one in a combined message
 ERROR_CHARS = 200
 WINDOW = timedelta(minutes=1)
-_WATCHED = ("fill", "risk_check", "signal_handled", "job_run", "halted", "resumed")
+_WATCHED = (
+    "fill",
+    "risk_check",
+    "signal_handled",
+    "job_run",
+    "halted",
+    "resumed",
+    "protective_stop",
+)
 
 
 @dataclass(frozen=True)
@@ -270,6 +278,25 @@ class Outbox:
                         "warning",
                     ),
                     event_id=e.id,
+                )
+            ]
+        if e.kind == "protective_stop" and p.get("state") == "failed":
+            symbol = str(p.get("symbol", "?"))
+            return [
+                Alert(
+                    "failures",
+                    f"protective:{e.order_id}",
+                    Notification(
+                        f"Stop-loss not placed: {symbol}",
+                        f"Your {symbol} buy filled, but its stop-loss (a stop-limit sell, stop "
+                        f"{_number(p.get('stop_price'))}, limit {_number(p.get('limit_price'))}) "
+                        f"wasn't placed: {safe_error(p.get('error') or 'no reason given')}. The "
+                        "coins have no stop. Add one on the symbol's page in the web UI, or ask "
+                        "the agent.",
+                        "warning",
+                    ),
+                    e.ticket_id,
+                    e.id,
                 )
             ]
         if e.kind == "job_run" and p.get("error"):

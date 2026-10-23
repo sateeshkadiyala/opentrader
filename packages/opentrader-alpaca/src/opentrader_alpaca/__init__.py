@@ -10,9 +10,12 @@ quotes come from the options data API; the free plan's feed is "indicative" (del
 derived), the paid one "opra". Alpaca's own options approval level still applies on top of
 opentrader's checks, and Alpaca, not opentrader, handles exercise and assignment.
 
-Crypto: US dollar pairs such as BTC/USD, as GTC market or limit orders around the clock, from
-cash (Alpaca doesn't lend for crypto). Alpaca lists crypto positions as BTCUSD; they are read
-back as BTC/USD. Quotes and bars come from the crypto data API, which needs no paid plan.
+Crypto: US dollar pairs such as BTC/USD, as GTC market, limit or stop-limit orders around the
+clock, from cash (Alpaca doesn't lend for crypto). Alpaca takes no plain stops and no
+brackets for crypto, so a crypto stop arrives here as a stop-limit sell, and the order gate
+places a crypto buy's stop-loss itself once the buy fills. Alpaca lists crypto positions as
+BTCUSD; they are read back as BTC/USD. Quotes and bars come from the crypto data API, which
+needs no paid plan.
 """
 
 from __future__ import annotations
@@ -272,6 +275,8 @@ class AlpacaAdapter:
             raise ValueError("the Alpaca connector trades US stocks, options and crypto only")
         if asset is not AssetClass.EQUITY and intent.bracketed:
             raise ValueError(f"Alpaca takes no stop-loss or take-profit on {asset.value}")
+        if asset is AssetClass.CRYPTO and intent.order_type is OrderType.STOP:
+            raise ValueError("Alpaca takes crypto stops as stop-limit orders only")
         client_id = f"ot-{uuid.uuid4().hex[:20]}"
         body: dict[str, Any] = {
             "symbol": intent.instrument.symbol,

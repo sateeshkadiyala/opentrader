@@ -73,6 +73,7 @@ from .governance import (
     GATE_APPROVED,
     HARD_LIMITS,
     HARD_MAX_AUTO_NOTIONAL,
+    MAX_CRYPTO_STOP_LIMIT_PCT,
     LiveAccounts,
     MarketCalendar,
     OrderGate,
@@ -1641,6 +1642,7 @@ def show_risk(risk_config: str | None, playbook_name: str | None = None) -> int:
     print("hard limits (no setting or rule can go past these)")
     for name, cap in HARD_LIMITS.items():
         print(f"  {name} <= {cap}")
+    print(f"  0 < crypto_stop_limit_pct <= {MAX_CRYPTO_STOP_LIMIT_PCT} (higher is stricter)")
     print(f"  standing rules approve paper orders only, up to ${HARD_MAX_AUTO_NOTIONAL:,} each")
     calendar = MarketCalendar(limits.market_closed_dates)
     today = datetime.now(UTC).astimezone(MARKET_TZ).date()
@@ -2018,6 +2020,18 @@ def summarize(event: JournalEvent) -> str:
         return f"{p.get('signal_id', '?')} failed: {str(p.get('error') or '')[:120]}"
     if event.kind == "order_error":
         return f"the broker refused it: {str(p.get('error') or '')[:120]}"
+    if event.kind == "protective_stop":
+        stop = f"stop-loss {p.get('stop_price')} (stop-limit, limit {p.get('limit_price')})"
+        state = p.get("state")
+        if state == "placed":
+            return f"{stop} placed as {p.get('stop_order_id', '?')}"
+        if state == "failed":
+            return f"{stop} NOT placed: {str(p.get('error') or '')[:120]}"
+        if state == "dropped":
+            return f"{stop} not needed: {p.get('reason', 'nothing filled')}"
+        if state == "placing":
+            return f"{stop} being placed"
+        return f"{stop} placed once the buy fills"
     if event.kind == "job_run":
         tickets = ", ".join(p.get("tickets") or [])
         if p.get("error"):
