@@ -5819,6 +5819,8 @@ _RISK_HELP = {
     "max_daily_loss_pct": "of start-of-day equity; blocks new buys",
     "price_band_pct": "limit price from the latest quote",
     "check_quote_age": "refuse old quotes while the market is open",
+    "max_spread_pct": "refuse market orders into a wider bid/ask spread",
+    "market_gap_pct": "while closed, check market buys this far above the quote",
     "max_risk_per_trade_pct": "of equity, lost if the stop is hit",
     "require_stop_loss": "refuse buys without a stop-loss",
     "max_options_pct": "long option premium, of equity",

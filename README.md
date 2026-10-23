@@ -207,6 +207,8 @@ max_daily_loss_pct = 3          # of start-of-day equity; blocks new buys, sells
 price_band_pct = 5              # how far a limit price may sit from the latest quote
 check_quote_age = true          # while the market is open, refuse quotes older than the next line
 max_quote_age_minutes = 15
+max_spread_pct = 2              # refuse a market order when the bid/ask spread is wider (% of mid)
+market_gap_pct = 5              # while closed, check a market buy this far above the quote
 max_risk_per_trade_pct = 2      # of equity, lost if a buy's stop-loss is hit
 require_stop_loss = false       # true refuses buys without a stop-loss (the swing playbook sets it)
 market_hours_only = false       # NYSE regular session, with its holidays and 1 p.m. early closes
@@ -219,11 +221,19 @@ The quote-age check only applies during the regular session, since quotes are ol
 when the market is closed. Yahoo Finance quotes can lag, so if orders get blocked for old
 quotes, use Alpaca's data (`--data alpaca`) rather than turning the check off.
 
+A market order buys at the ask and sells at the bid. One into a spread wider than
+`max_spread_pct` is refused: use a limit order. A stock market order placed while the
+regular session is closed waits for the open, after a night's or a weekend's news, so a
+market buy is checked as if the price were `market_gap_pct` higher (order value, position
+size, risk at the stop, buying power), and the agent's sizing tool uses the same price.
+Limit orders, sells and crypto aren't cushioned. A playbook can raise the cushion but not
+lower it.
+
 Some limits have hard caps that no setting can go past: `max_order_notional` $1,000,000,
 `max_position_pct` 100, `max_open_positions` 100, `max_orders_per_day` 500,
 `max_daily_loss_pct` 50, `price_band_pct` 20, `max_quote_age_minutes` 240 and
 `max_risk_per_trade_pct` 25, `max_options_pct` 100, `option_price_band_pct` 50 and
-`max_crypto_pct` 100. `opentrader risk` shows the limits in force, the hard caps and the next
+`max_crypto_pct` 100, `max_spread_pct` 50. `opentrader risk` shows the limits in force, the hard caps and the next
 market holidays.
 
 ## The reviewer
