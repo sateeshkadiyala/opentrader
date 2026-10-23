@@ -73,7 +73,6 @@ def check(call, expected):
         ("NVDA 220C 10/25 buy", ("NVDA261025C00220000", Side.BUY, None, None, [])),
         ("SPY 450p 12/19 looking good", ("SPY261219P00450000", None, None, None, [])),
         ("BUY SPY 580C 10/19 @ 1.10", ("SPY261019C00580000", Side.BUY, "1.10", None, [])),  # 0DTE
-        ("BUY AAPL 190C 10/18", ("AAPL271018C00190000", Side.BUY, None, None, [])),  # passed
         ("BUY AAPL 190C 2/29", ("AAPL280229C00190000", Side.BUY, None, None, [])),  # leap day
         # a premium stop or target on the wrong side of the entry is dropped, as for stocks
         (
@@ -90,7 +89,8 @@ def test_an_expiry_without_a_year_counts_from_the_new_york_date():
     late = datetime(2026, 10, 20, 2, 0, tzinfo=UTC)  # still Monday the 19th in New York
     assert parse_call("BUY SPY 580C 10/19", late).symbol == "SPY261019C00580000"
     next_day = datetime(2026, 10, 20, 14, 0, tzinfo=UTC)
-    assert parse_call("BUY SPY 580C 10/19", next_day).symbol == "SPY271019C00580000"
+    assert parse_call("BUY SPY 580C 10/19", next_day) is None  # expired, not next year's
+    assert parse_call("BUY SPY 580C 7/10", next_day).symbol == "SPY270710C00580000"
     new_year = datetime(2026, 12, 31, 20, 0, tzinfo=UTC)
     assert parse_call("BUY SPY 580C 1/2", new_year).symbol == "SPY270102C00580000"
 
@@ -108,6 +108,7 @@ def test_an_expiry_without_a_year_counts_from_the_new_york_date():
         "BUY AAPL 190C 2/30",  # no such day
         "BUY AAPL 190C 13/20",
         "BUY AAPL 190C 10/18/26",  # already expired
+        "BUY AAPL 190C 10/18",  # passed yesterday: expired, not next year's
         "BUY AAPL 190C 1/15/30",  # further out than any listed option
         "BUY AAPL 190C 11/20 like NVDA",  # two tickers
         "BUY 190C 11/20",  # no ticker

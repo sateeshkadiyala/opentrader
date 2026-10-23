@@ -32,6 +32,8 @@ from ..governance.calendar import MARKET_TZ
 
 MAX_TARGETS = 5
 MAX_EXPIRY = timedelta(days=3 * 366)  # listed options (LEAPS included) run under 3 years
+# A date without a year that passed this recently is a stale or mistyped call, not next year's
+STALE_EXPIRY = timedelta(days=90)
 
 
 @dataclass(frozen=True)
@@ -251,7 +253,8 @@ def _option_call(text: str, side: Side | None, now: datetime) -> ParsedCall | No
 
 def _expiry(m: re.Match[str], today: date) -> date | None:
     """The contract's expiry, if it is today or later and within MAX_EXPIRY. Without a year
-    it is the next such month and day."""
+    it is the next such month and day, unless that day passed within STALE_EXPIRY: a call
+    for 10/22 posted on 10/23 is for an expired contract, not next year's."""
     if m.group("mon"):
         month = _MONTHS.index(m.group("mon").lower()) + 1
         day, year = int(m.group("md")), m.group("my")
@@ -266,6 +269,8 @@ def _expiry(m: re.Match[str], today: date) -> date | None:
             when = date(y, month, day)
         except ValueError:  # 2/30, 13/1, or February 29 in a year without one
             continue
+        if not year and timedelta(0) < today - when <= STALE_EXPIRY:
+            return None
         if when >= today:
             return when if when - today <= MAX_EXPIRY else None
     return None

@@ -773,7 +773,8 @@ model. The parser is plain pattern matching, so a message can't talk its way pas
 | `long ETH 3,450 sl 3,300 tp 3,700` | ETH/USD in a source with `crypto = true`; skipped elsewhere |
 
 An option needs its expiry. A date without a year (11/20, Nov 20) is the next one on or after
-the day the message was sent, in New York; a contract with no expiry at all (`BUY AAPL 190C`)
+the day the message was sent, in New York (one that passed in the last 90 days counts as
+expired, not as next year's); a contract with no expiry at all (`BUY AAPL 190C`)
 is skipped rather than guessed at or read as the stock, and so are spreads (190C/200C) and
 contracts already expired or more than three years out. A contract with no side is read only
 when it isn't a question. A pair must be quoted in US dollars: BTC/USDT and ETH/BTC calls are
