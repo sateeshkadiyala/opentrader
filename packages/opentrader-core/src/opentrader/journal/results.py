@@ -331,7 +331,7 @@ def trade_results(
 
 def _exit_kind(order: dict[str, Any]) -> str:
     kind = order["intent"].get("order_type")
-    if kind == "stop":
+    if kind in ("stop", "stop_limit"):
         return "stop"
     if kind == "limit" and order.get("parent_id"):  # a bracket's take-profit leg
         return "target"

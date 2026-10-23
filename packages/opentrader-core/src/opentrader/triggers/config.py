@@ -121,7 +121,7 @@ ALERT_KINDS = {
     "fills": "orders that filled",
     "exits": "stop-losses and take-profits that filled",
     "expiries": "options exercised, assigned or expired",
-    "failures": "signals, jobs and the signal loop failing",
+    "failures": "signals, jobs, the signal loop and crypto stop-losses failing",
     "halts": "trading halted or resumed",
     "loss_limit": "the daily loss limit blocking buys",
 }

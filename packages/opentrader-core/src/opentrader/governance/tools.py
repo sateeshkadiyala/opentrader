@@ -56,7 +56,10 @@ def stock_intent(
 
     A protective order (a stop, or a buy with a stop-loss or take-profit) and any crypto
     order is good until cancelled whatever `time_in_force` asks, so a position is never
-    bare tomorrow; otherwise `time_in_force` (a day order by default) applies."""
+    bare tomorrow; otherwise `time_in_force` (a day order by default) applies.
+
+    A crypto stop is built as a stop order here; the gate sends it as a stop-limit sell, and
+    places a crypto buy's stop-loss itself once the buy fills (see `OrderGate`)."""
     if instrument(symbol).option is not None:
         raise ValueError("that is an option contract; use propose_option_order")
     kind = OrderType(order_type.lower())
@@ -64,14 +67,14 @@ def stock_intent(
         raise ValueError("only market, limit and stop orders can be proposed for now")
     direction = Side(side.lower())
     inst = instrument(symbol)
-    if inst.asset_class is AssetClass.CRYPTO:
-        if kind is OrderType.STOP or stop_loss is not None or take_profit is not None:
-            raise ValueError(
-                "crypto takes market and limit orders only; stops and brackets aren't "
-                "supported for crypto yet"
-            )
+    if inst.asset_class is AssetClass.CRYPTO and take_profit is not None:
+        raise ValueError(
+            "crypto takes no take-profit: there are no one-cancels-other orders for crypto, so "
+            "a target and a stop would each hold the same coins. Give the buy a stop_loss, and "
+            "sell at the target later with a limit order"
+        )
     if kind is OrderType.STOP and direction is not Side.SELL:
-        raise ValueError("stop orders are for selling shares you hold")
+        raise ValueError("stop orders are for selling shares you hold, or coins")
     protective = kind is OrderType.STOP or stop_loss is not None or take_profit is not None
     # Crypto never closes, so a day order has no day to end with; brokers take GTC.
     lasting = protective or inst.asset_class is AssetClass.CRYPTO
@@ -183,8 +186,12 @@ def trade_tools(
         To protect shares already held, sell with order_type stop and a stop_price.
 
         Crypto is a pair such as BTC/USD (never a bare BTC, which is a stock ticker): market or
-        limit orders, any time of day, in fractions such as 0.015, with no stop_loss,
-        take_profit or stop orders yet. Crypto can't be sold short.
+        limit orders, any time of day, in fractions such as 0.015. Crypto can't be sold short
+        and takes no take_profit. A crypto stop (order_type stop, or a buy's stop_loss) goes
+        to the broker as a stop-limit sell: once the price falls to the stop, a limit order a
+        few percent below it is placed (crypto_stop_limit_pct in get_risk_limits). In a fast
+        drop past that limit it may not fill, so the coins can stay unsold; say so to the
+        user. A buy's stop_loss is placed once the buy fills, with no second approval.
 
         Args:
             symbol: Ticker symbol, for example AAPL, or a crypto pair such as BTC/USD.
@@ -194,7 +201,8 @@ def trade_tools(
             limit_price: Required for limit orders, omitted otherwise.
             stop_price: Required for stop orders: sell if the price falls to this level.
             stop_loss: Buys only: sell all the shares if the price falls to this level.
-            take_profit: Buys only: sell all the shares if the price rises to this level.
+            take_profit: Buys only, not crypto: sell all the shares if the price rises to this
+                level.
             rationale: One or two sentences on why, shown on the ticket and kept in the journal.
         """
         intent = stock_intent(
@@ -340,6 +348,10 @@ def trade_tools(
             out["crypto"] = {
                 "max_crypto_value": (equity * limits.max_crypto_pct / 100).quantize(cents),
                 "uses": "cash only, no margin",
+                "crypto_stop_limit_pct": limits.crypto_stop_limit_pct,
+                "stops": "stop-limit sells, the limit crypto_stop_limit_pct below the stop; "
+                "max_loss_at_stop is measured to that limit, and in a fast drop past it the "
+                "stop may not fill",
             }
         else:
             out["crypto"] = "not allowed on this account"
