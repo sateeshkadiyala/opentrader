@@ -320,6 +320,25 @@ def test_selling_the_long_leg_alone_would_leave_the_short_bare():
     assert "naked puts" in failures(context(sell_put, positions=put_held, cash="10000"))["option"]
 
 
+def test_a_long_leg_on_an_open_sell_no_longer_covers_the_short():
+    held = [position(C190, 2), position(C200, -2, "1.00"), position("AAPL", 100, "150")]
+    sell_one = OrderIntent(
+        "paper:main", resolve_instrument(C190), Side.SELL, D(1), OrderType.LIMIT, limit_price=D(3)
+    )
+    assert failures(context(sell_one, positions=held)) == {}  # the 100 shares cover one short
+    resting = [Order("o1", sell_one, OrderStatus.OPEN)]
+    # with that sale resting, the shares hold the short call it uncovers: they can't be sold
+    sell_shares = OrderIntent("paper:main", Instrument("AAPL"), Side.SELL, D(100))
+    assert (
+        "cover written calls"
+        in failures(context(sell_shares, positions=held, open_orders=resting))["option"]
+    )
+    # nor can the other long go too, which would leave two short calls on 100 shares
+    assert (
+        "naked calls" in failures(context(sell_one, positions=held, open_orders=resting))["option"]
+    )
+
+
 def test_a_short_call_a_long_call_covers_doesnt_hold_the_shares():
     held = [position("AAPL", 100, "150"), position(C190, 1), position(C200, -1, "1.00")]
     sell_shares = OrderIntent("paper:main", Instrument("AAPL"), Side.SELL, D(100))

@@ -1167,8 +1167,19 @@ def _check_spread(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     )
 
 
-def _holdings(ctx: RiskContext) -> dict[str, Decimal]:
-    return {p.instrument.symbol: p.quantity for p in ctx.positions if p.quantity}
+def _holdings(ctx: RiskContext, *, selling: bool = False) -> dict[str, Decimal]:
+    """Positions held, signed. With `selling`, each long contract less what open one-leg
+    sells of it would take: a long on its way out can't be counted on to cover a short."""
+    held = {p.instrument.symbol: p.quantity for p in ctx.positions if p.quantity}
+    if selling:
+        for o in ctx.open_orders:
+            i = o.intent
+            symbol = i.instrument.symbol
+            if not i.legs and i.side is Side.SELL and i.instrument.option is not None:
+                if held.get(symbol, Decimal(0)) > 0:
+                    left = i.quantity - o.filled_quantity
+                    held[symbol] = max(held[symbol] - left, Decimal(0))
+    return held
 
 
 def _needs(holdings: dict[str, Decimal]) -> tuple[dict[str, Decimal], Decimal]:
@@ -1192,8 +1203,9 @@ def _needs(holdings: dict[str, Decimal]) -> tuple[dict[str, Decimal], Decimal]:
 def _uncovers(ctx: RiskContext) -> CheckResult | None:
     """A failed check when selling a long contract (alone or as a spread's leg) would leave
     a short contract held with nothing behind it: no long one, and too few shares (a call)
-    or too little cash (a put). None when it leaves nothing worse covered than before."""
-    before = _holdings(ctx)
+    or too little cash (a put). None when it leaves nothing worse covered than before.
+    Longs already on open sells count as gone."""
+    before = _holdings(ctx, selling=True)
     after = dict(before)
     for inst, side, qty in ctx.intent.leg_orders():
         after[inst.symbol] = after.get(inst.symbol, Decimal(0)) + (
@@ -1236,9 +1248,10 @@ def _written(
 ) -> list[tuple[Instrument, Decimal]]:
     """The calls or puts on `underlying` written: short contracts held that no long
     contract held covers, and open one-leg sells of contracts not held (sells to open), with
-    how many of each. A spread's short legs are covered by its long legs."""
+    how many of each. A spread's short legs are covered by its long legs, unless an open
+    sell would take the long away."""
     out: list[tuple[Instrument, Decimal]] = []
-    _, unpaired = pair_shorts(_holdings(ctx))
+    _, unpaired = pair_shorts(_holdings(ctx, selling=True))
     for symbol, n in unpaired.items():
         inst = resolve_instrument(symbol)
         o = inst.option
