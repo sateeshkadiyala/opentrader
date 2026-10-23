@@ -303,6 +303,9 @@ def test_the_signal_prompt_names_the_pair():
     buy = signal_prompt(manual_signal("s1", "btc-usd", Side.BUY, NOW, stop=D(60000)))
     assert "crypto pair BTC/USD" in buy and "never the stock" in buy
     assert "propose_order" in buy and "max_quantity" in buy and "propose_option_order" not in buy
+    # crypto buys take a stop-loss (the gate places it once the buy fills), never a target
+    assert "with that stop-loss" in buy and "no stop-loss" not in buy
+    assert "takes no take-profit" in buy
     sell = signal_prompt(manual_signal("s2", "ETH/USD", Side.SELL, NOW))
     assert "can't be sold short" in sell
 
