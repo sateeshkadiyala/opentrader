@@ -1,3 +1,4 @@
+import threading
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -5,8 +6,19 @@ from decimal import Decimal
 import pytest
 
 from opentrader import cli
-from opentrader.core import Account, Instrument, Order, OrderIntent, OrderStatus, Side
+from opentrader.core import (
+    Account,
+    AssetClass,
+    Instrument,
+    OptionDetails,
+    OptionRight,
+    Order,
+    OrderIntent,
+    OrderStatus,
+    Side,
+)
 from opentrader.journal import Journal, results_tools
+from opentrader.journal import challenges as challenges_module
 from opentrader.journal.challenges import (
     challenges,
     parse_name,
@@ -34,17 +46,24 @@ class Desk:
         self.now = START + timedelta(days=days)
         return self
 
-    def fill(self, side, qty, price, symbol="AAPL", playbook=None, **kw):
+    def fill(
+        self, side, qty, price, symbol="AAPL", playbook=None, proposed=None, instrument=None, **kw
+    ):
+        """`proposed`: the day the ticket was proposed, when before the fill."""
         self.n += 1
         oid, ticket = f"o-{self.n}", f"t-{self.n}"
-        intent = OrderIntent(ACCOUNT, Instrument(symbol), side, D(qty), **kw)
-        if side is Side.BUY:
+        intent = OrderIntent(ACCOUNT, instrument or Instrument(symbol), side, D(qty), **kw)
+        if side is Side.BUY or playbook:
+            now = self.now
+            if proposed is not None:
+                self.at(proposed)
             self.journal.record(
                 "proposal",
                 {"intent": intent, "playbook": playbook},
                 account_ref=ACCOUNT,
                 ticket_id=ticket,
             )
+            self.now = now
         order = Order(oid, intent, OrderStatus.FILLED, D(qty), D(price))
         self.journal.record(
             "order", {"order": order}, order_id=oid, account_ref=ACCOUNT, ticket_id=ticket
@@ -64,6 +83,9 @@ class Desk:
 
     def sell(self, qty, price, **kw):
         self.fill(Side.SELL, qty, price, **kw)
+
+    def snapshot(self, equity):
+        self.journal.record("equity_snapshot", {"equity": str(equity)}, account_ref=ACCOUNT)
 
     def start(self, **kw):
         settings = dict(
@@ -188,7 +210,7 @@ def test_stopping_early_scores_it_as_it_stood():
     desk.at(2).buy(10, 100)
     desk.at(3).sell(10, 105)
     c = stop_challenge(desk.journal, "october", desk.now)
-    assert c.over(desk.now) and score(desk.journal, c, desk.now).state == "missed"
+    assert c.over(desk.now) and score(desk.journal, c, desk.now).state == "stopped"
     desk.at(4).buy(10, 100, stop=None)  # after the stop: no break
     assert score(desk.journal, c, desk.now).breaks == ()
     with pytest.raises(ValueError, match="already over"):
@@ -230,7 +252,7 @@ def test_challenge_command(capsys, tmp_path):
     assert cli.main(["challenge", "stop", "october", "--journal", journal, *desk]) == 0
     assert "stopped october" in capsys.readouterr().out
     assert cli.main(["challenge", "list", "--journal", journal, *desk]) == 0
-    assert "missed the goal" in capsys.readouterr().out
+    assert "stopped early" in capsys.readouterr().out
     live = ["challenge", "start", "real", "--broker", "alpaca:live", "--journal", journal]
     assert cli.main(live) == 2
     assert "paper accounts only" in capsys.readouterr().err
@@ -241,6 +263,192 @@ def test_challenge_command(capsys, tmp_path):
     for bad in ("150", "abc", "nan"):
         with pytest.raises(SystemExit):
             cli.main(["challenge", "start", "x", "--goal", bad])
+
+
+def test_challenge_flags_go_before_or_after_the_subcommand(capsys, tmp_path):
+    journal = str(tmp_path / "journal.db")
+    desk = ["--data", "csv", "--data-dir", str(tmp_path), "--paper-state", ""]
+    assert cli.main(["challenge", "start", "a", *desk, "--journal", journal]) == 0
+    capsys.readouterr()
+    assert cli.main(["challenge", "--journal", journal, "list"]) == 0
+    assert "a " in capsys.readouterr().out
+    assert cli.main(["challenge", "--journal", journal, *desk, "status", " A "]) == 0
+    assert "a on paper" in capsys.readouterr().out
+    assert cli.main(["challenge", "--journal", journal, "status", "a b"]) == 2
+    assert "a name is 1 to 40 letters" in capsys.readouterr().err
+    assert cli.main(["challenge", *desk, "start", "b", "--journal", journal]) == 2
+    assert "already has a challenge running: a" in capsys.readouterr().err
+
+
+def test_a_fail_seen_with_the_broker_equity_stays_failed():
+    desk = Desk()
+    c = desk.start(days=10, require_stop=False, max_risk_pct=None)
+    desk.at(1).buy(40, 100, stop=None)
+    desk.at(2).sell(40, 113)  # +5.2%
+    desk.at(3).buy(90, 100, stop=None)  # held open, falls to 50
+    s = score(desk.journal, c, desk.now, equity=D(6020))
+    assert s.state == "failed" and "fell 42.8% from its high" in s.why
+    score(desk.journal, c, desk.now, equity=D(6020))  # recorded once
+    assert len(desk.journal.events(kind="challenge_failed")) == 1
+    # over: the broker's equity now is past the end and the journal alone looks like a pass
+    s = score(desk.journal, c, START + timedelta(days=10), equity=D(99999))
+    assert s.state == "failed" and "fell 42.8%" in s.why and s.max_drawdown_pct > 42
+    assert s.equity == D(6020)  # what it failed at, not the closed trades alone
+
+
+def test_at_the_end_open_losses_in_the_last_snapshot_count():
+    desk = Desk()
+    c = desk.start(days=10, max_drawdown_pct=None, require_stop=False, max_risk_pct=None)
+    desk.at(1).buy(40, 100, stop=None)
+    desk.at(2).sell(40, 113)  # +$520
+    desk.at(3).buy(90, 100, stop=None)
+    desk.at(4).snapshot(10000)  # the open position is down $520
+    desk.at(5).buy(1, 50, symbol="MSFT", stop=None)
+    desk.at(6).sell(1, 51, symbol="MSFT")  # +$1 after the snapshot
+    s = score(desk.journal, c, START + timedelta(days=10))
+    assert s.equity == D(10001) and s.state == "missed"
+
+
+def test_stopping_early_never_passes():
+    desk = Desk()
+    desk.start(days=30)
+    desk.at(1).buy(40, 100)
+    desk.at(2).sell(40, 113)  # goal reached
+    c = stop_challenge(desk.journal, "october", desk.now)
+    s = score(desk.journal, c, desk.now)
+    assert s.goal_reached and s.state == "stopped"
+    assert score(desk.journal, c, START + timedelta(days=40)).state == "stopped"
+
+
+def test_equity_after_a_trade_builds_on_the_last_snapshot():
+    desk = Desk()
+    c = desk.start()
+    desk.at(1).buy(50, 100)  # $5,000, stop at 98: 1% at risk
+    desk.at(1).buy(1, 50, symbol="MSFT")
+    desk.at(2).snapshot(10600)  # AAPL up to 112
+    desk.at(3).sell(1, 51, symbol="MSFT")  # +$1
+    s = score(desk.journal, c, desk.now)
+    assert s.state == "running" and s.equity == D(10601) and s.max_drawdown_pct == 0
+
+
+def test_a_buy_without_a_stop_risks_its_whole_cost():
+    desk = Desk()
+    c = desk.start(require_stop=False)
+    desk.at(1).buy(100, 100, stop=None)
+    assert score(desk.journal, c, desk.now).breaks == (
+        "Oct 2 AAPL: risked 100.0% of the account, over 2%",
+    )
+
+
+def test_crypto_needs_no_stop_and_risks_its_cost():
+    desk = Desk()
+    c = desk.start()
+    btc = Instrument("BTC/USD", AssetClass.CRYPTO)
+    desk.at(1).buy("0.003", 60000, stop=None, instrument=btc)  # $180, 1.8%
+    assert score(desk.journal, c, desk.now).breaks == ()
+    desk.at(2).buy("0.01", 60000, stop=None, instrument=btc)  # $600, 6%
+    assert score(desk.journal, c, desk.now).breaks == (
+        "Oct 3 BTC/USD: risked 6.0% of the account, over 2%",
+    )
+
+
+def test_a_ticket_proposed_before_the_start_keeps_its_playbook():
+    desk = Desk()
+    desk.at(1)
+    c = desk.start(playbook="swing")
+    desk.at(2).buy(1, 100, playbook="swing", proposed=0)
+    assert score(desk.journal, c, desk.now).breaks == ()
+
+
+def test_sells_close_the_challenges_own_shares_first():
+    desk = Desk()
+    desk.buy(10, 100)  # held before the challenge
+    desk.at(1)
+    c = desk.start()
+    desk.at(2).buy(10, 150)
+    desk.at(3).sell(10, 99)  # this challenge's trade: -$510, past the 5% limit
+    s = score(desk.journal, c, desk.now)
+    assert s.trades.trades == 1 and s.equity == D(9490) and s.state == "failed"
+    desk.at(4).sell(10, 120)  # the old shares: not scored
+    assert score(desk.journal, c, desk.now).trades.trades == 1
+
+
+def option(right):
+    """An AAPL contract at the 100 strike: AAPL261120C or AAPL261120P."""
+    details = OptionDetails("AAPL", datetime(2026, 11, 20, tzinfo=UTC), D(100), right)
+    return Instrument(f"AAPL261120{right.value[0].upper()}", AssetClass.OPTION, option=details)
+
+
+def test_writing_an_option_is_checked_too():
+    put, call = option(OptionRight.PUT), option(OptionRight.CALL)
+    desk = Desk()
+    c = desk.start(max_risk_pct=D(50))
+    desk.at(1).sell(1, 2, instrument=put)  # owes up to $9,800: 98%
+    desk.at(2).sell(1, 3, instrument=call)  # no shares to cover it
+    desk.at(3).buy(1, 1, stop=None, instrument=call)  # buying it back opens nothing
+    assert score(desk.journal, c, desk.now).breaks == (
+        "Oct 2 AAPL261120P: risked 98.0% of the account, over 50%",
+        "Oct 3 AAPL261120C: sold a call not covered by shares",
+    )
+    covered = Desk()
+    covered.buy(100, 100)  # shares held from before
+    covered.buy(1, 2, stop=None, instrument=call)  # a call held from before
+    covered.at(1)
+    c2 = covered.start()
+    covered.at(2).sell(1, 3, instrument=call)  # sells the old call: not a new trade
+    covered.at(3).sell(1, 3, instrument=call)  # writes one, covered by the shares
+    s = score(covered.journal, c2, covered.now)
+    assert s.breaks == () and s.trades.trades == 0
+
+
+def test_days_are_the_markets():
+    desk = Desk()
+    desk.now = datetime(2026, 10, 1, 2, tzinfo=UTC)  # Sep 30 in New York
+    c = desk.start(days=30, require_stop=True)
+    assert c.rules()[0] == "reach +5% by Oct 30"
+    desk.now = datetime(2026, 10, 2, 1, tzinfo=UTC)  # Oct 1, evening, in New York
+    desk.buy(1, 100, stop=None)
+    _, get_challenge = results_tools(desk.journal, clock=lambda: desk.now)
+    (out,) = get_challenge()["running"]
+    assert out["ends"] == "2026-10-30" and out["rules"][0] == "reach +5% by Oct 30"
+    assert out["rule_breaks"] == ["Oct 1 AAPL: bought with no stop-loss"]
+
+
+def test_two_starts_at_once_cant_both_pass(tmp_path, monkeypatch):
+    path = tmp_path / "journal.db"
+    first = Journal(path, check_same_thread=False)
+    second = Journal(path, check_same_thread=False)
+    real = challenges_module.challenges
+    raised = []
+
+    def start(journal):
+        try:
+            start_challenge(
+                journal,
+                name="october",
+                account_ref=ACCOUNT,
+                starting_equity=D(10000),
+                days=30,
+                goal_pct=D(5),
+                now=START,
+            )
+        except ValueError as exc:
+            raised.append(str(exc))
+
+    def racing(journal):
+        found = real(journal)
+        if journal is first and not hasattr(racing, "other"):
+            # the other start runs while this one is between its check and its write
+            racing.other = threading.Thread(target=start, args=(second,))
+            racing.other.start()
+            racing.other.join(0.3)
+        return found
+
+    monkeypatch.setattr(challenges_module, "challenges", racing)
+    start(first)
+    racing.other.join(10)
+    assert raised == ["there's already a challenge called october"]
+    assert len(real(first)) == 1
 
 
 def web(tmp_path, journal, mode="paper", equity=10000):
@@ -297,7 +505,7 @@ def test_challenges_page(tmp_path):
     said = post(app, "/challenges/stop", "name=oct")
     assert "Challenge stopped" in said
     page = get(app, "/report/challenges").body
-    assert "<h2>Past challenges</h2>" in page and "Missed the goal" in page
+    assert "<h2>Past challenges</h2>" in page and "Stopped early" in page
     assert "/challenges/start" in page  # a new one can start
     assert "already over" in post(app, "/challenges/stop", "name=oct")
 
@@ -309,3 +517,12 @@ def test_challenges_need_a_paper_account(tmp_path):
     assert "Challenges run on a paper account" in page and "/challenges/start" not in page
     assert "paper account only" in post(live, "/challenges/start", "name=x&goal=5&days=30")
     assert challenges(journal) == []
+
+
+def test_challenge_form_messages(tmp_path):
+    journal = Journal(check_same_thread=False)
+    page = get(web(tmp_path, journal, mode="live"), "/report/challenges").body
+    assert "<code>--broker alpaca:paper</code>" in page
+    said = post(web(tmp_path, journal), "/challenges/start", "name=oct&goal=5&days=abc")
+    assert said.endswith("Check the numbers: whole days, percentages 0 to 100.")
+    assert "int()" not in said and challenges(journal) == []

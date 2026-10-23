@@ -31,7 +31,7 @@ log = logging.getLogger(__name__)
 
 ENTRY_POINT_GROUP = "opentrader.playbooks"
 BUILTIN_DIR = Path(__file__).parent / "library"
-NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # use NAME.fullmatch: $ would allow a newline
 PLAYBOOK_KEYS = {"name", "description", "skills", "tools", "model", "risk"}
 
 
@@ -79,7 +79,7 @@ def split_front_matter(text: str, where: Path) -> tuple[dict[str, Any], str]:
         raise PlaybookError(f"{where}: the front matter has no closing ---")
     try:
         meta = yaml.safe_load(parts[0][3:]) or {}
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, ValueError) as exc:  # ValueError: an int too long to convert
         raise PlaybookError(f"{where}: bad front matter: {exc}") from None
     if not isinstance(meta, dict):
         raise PlaybookError(f"{where}: the front matter must be key: value pairs")
@@ -88,10 +88,20 @@ def split_front_matter(text: str, where: Path) -> tuple[dict[str, Any], str]:
 
 
 def _name(meta: Mapping[str, Any], folder: Path, where: Path) -> str:
-    name = str(meta.get("name") or folder.name)
-    if not NAME.match(name):
+    name = meta.get("name") or folder.name
+    if not isinstance(name, str) or not NAME.fullmatch(name):
         raise PlaybookError(f"{where}: name {name!r} must be lowercase letters, digits and -")
     return name
+
+
+def _description(meta: Mapping[str, Any], where: Path) -> str:
+    description = meta.get("description")
+    if description is not None and not isinstance(description, str):
+        raise PlaybookError(f"{where}: description must be text")
+    description = (description or "").strip()
+    if not description:
+        raise PlaybookError(f"{where}: needs a description")
+    return description
 
 
 def _names(value: Any, key: str, where: Path) -> tuple[str, ...] | None:
@@ -105,9 +115,7 @@ def _names(value: Any, key: str, where: Path) -> tuple[str, ...] | None:
 def read_skill(folder: Path, source: str = "builtin") -> Skill:
     where = folder / "SKILL.md"
     meta, body = split_front_matter(where.read_text(encoding="utf-8"), where)
-    description = str(meta.get("description") or "").strip()
-    if not description:
-        raise PlaybookError(f"{where}: needs a description")
+    description = _description(meta, where)
     return Skill(_name(meta, folder, where), description, body, folder, source)
 
 
@@ -117,9 +125,7 @@ def read_playbook(folder: Path, source: str = "builtin") -> Playbook:
     unknown = set(meta) - PLAYBOOK_KEYS
     if unknown:
         raise PlaybookError(f"{where}: unknown keys {', '.join(sorted(unknown))}")
-    description = str(meta.get("description") or "").strip()
-    if not description:
-        raise PlaybookError(f"{where}: needs a description")
+    description = _description(meta, where)
     risk = meta.get("risk") or {}
     if not isinstance(risk, dict):
         raise PlaybookError(f"{where}: risk must be a table of limits")

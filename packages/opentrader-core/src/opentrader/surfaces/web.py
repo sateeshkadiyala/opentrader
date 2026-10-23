@@ -87,7 +87,9 @@ from ..journal.challenges import Score as ChallengeScore
 from ..journal.challenges import challenges, score, start_challenge, stop_challenge
 from ..playbooks import Library, load_library
 from ..playbooks.packs import (
+    PackConflict,
     PackError,
+    conflicts,
     fetch_pack,
     install_pack,
     installed_packs,
@@ -1083,10 +1085,16 @@ class WebApp:
         if path == "/settings/library/remove":
             back = "/settings/library"
             try:
-                removed = remove_pack(form.get("name", "")[:64], home())
+                removed, kept = remove_pack(form.get("name", "")[:64], home())
             except PackError as exc:
                 return _back(back, f"Nothing removed: {exc}.")
-            return _back(back, f"Removed {len(removed)} item{'s' * (len(removed) != 1)}.")
+            said = f"Removed {len(removed)} item{'s' * (len(removed) != 1)}."
+            if kept:
+                said += (
+                    f" Kept {', '.join(kept)}: you changed or added files there since the "
+                    "install, so they're yours now."
+                )
+            return _back(back, said)
         if path == "/settings/doctor/run":
             return self._run_doctor(form.get("model") == "1")
         if path == "/settings/notify/test":
@@ -1382,10 +1390,13 @@ class WebApp:
             f"{why}.</span>{switch}</div>"
         ]
         snap = self.snapshot()
-        if not self.journal.count("onboarding_hidden"):
+        if not (self.journal.count("onboarding_hidden") or self.journal.count("onboarding_done")):
             steps = self._onboarding(snap)
             done = sum(1 for st in steps if st.done)
-            if done < len(steps):
+            if done == len(steps):
+                # Once every step is done the card stays gone, even if a later check fails.
+                self.journal.record("onboarding_done", {})
+            else:
                 parts.append(
                     '<div class="card started"><strong>Get started</strong> <span '
                     f'class="muted">{done} of {len(steps)} done. Next: '
@@ -2087,14 +2098,14 @@ class WebApp:
             broker = Step(
                 "Connect a paper account",
                 False,
-                f"No account yet: {snap.error or 'no broker'}. Add Alpaca paper keys with "
+                f"No account yet: {escape(snap.error or 'no broker')}. Add Alpaca paper keys with "
                 "<code>opentrader connect alpaca:paper</code>, then start the UI with "
                 "<code>--broker alpaca:paper</code>.",
             )
-        elif mode == "live":
+        elif mode == "live" or is_live_ref(account.account_ref):
             broker = Step(
                 "Connect a paper account",
-                True,
+                False,
                 "This desk runs a real-money account. Practise on paper first: start the UI with "
                 "a paper broker, such as <code>--broker alpaca:paper</code>.",
             )
@@ -2141,24 +2152,7 @@ class WebApp:
             else 'Run the checks in <a href="/settings/doctor">Settings → Doctor</a>: the '
             "broker, market data, keychain, journal and risk file, with real calls.",
         )
-        has_file = self.risk_path is not None and self.risk_path.is_file()
-        limits = self.limits()
-        shown = ", ".join(
-            f"{k.replace('_', ' ')} {limits[k]}"
-            for k in ("max_order_notional", "max_position_pct", "max_daily_loss_pct")
-            if k in limits
-        )
-        risk = Step(
-            "Set your risk limits",
-            has_file,
-            (
-                "Your limits are saved in risk.toml"
-                if has_file
-                else "You're on the defaults" + (f" ({escape(shown)})" if shown else "")
-            )
-            + '. Every order is checked against them: <a href="/settings/risk">review them in '
-            "Settings → Risk limits</a>.",
-        )
+        risk = self._risk_step()
         idea = Step(
             "Ask for a first trade idea",
             bool(self.journal.count("proposal")),
@@ -2169,7 +2163,17 @@ class WebApp:
             if self.chat is not None
             else "",
         )
-        decided = bool(self.journal.count("approval") or self.journal.count("decline"))
+        decided = (
+            any(
+                not str(e.payload.get("approval", {}).get("approved_by", "")).startswith("rule:")
+                for e in self.journal.events(kind="approval")
+            )
+            or any(e.payload.get("by") != "system" for e in self.journal.events(kind="decline"))
+            or any(
+                e.payload.get("status") == "declined"
+                for e in self.journal.events(kind="inbox_resolved")
+            )
+        )
         decide = Step(
             "Approve or decline it",
             decided,
@@ -2178,6 +2182,45 @@ class WebApp:
             '/inbox">Inbox</a>.',
         )
         return [broker, ai, checks, risk, idea, decide]
+
+    def _risk_step(self) -> Step:
+        """Done once risk.toml holds limits the risk checks accept. A file that's empty or
+        that they refuse doesn't count, and a broken one never breaks the page."""
+        review = (
+            '. Every order is checked against them: <a href="/settings/risk">review them in '
+            "Settings → Risk limits</a>."
+        )
+        path = self.risk_path
+        if path is not None and path.is_file():
+            try:
+                saved = riskfile.read_file(path)
+                RiskLimits.from_mapping(saved)
+            except Exception as exc:  # noqa: BLE001 - shown to the user, the page still works
+                return Step(
+                    "Set your risk limits",
+                    False,
+                    f"Can't read risk.toml ({escape(_mask(str(exc)))}), so every order is "
+                    'refused until it\'s fixed: <a href="/settings/risk">fix it in Settings → '
+                    "Risk limits</a>.",
+                )
+            if saved:
+                return Step(
+                    "Set your risk limits", True, "Your limits are saved in risk.toml" + review
+                )
+        try:
+            limits = self.limits()
+        except Exception:  # noqa: BLE001 - the defaults just aren't listed
+            limits = {}
+        shown = ", ".join(
+            f"{k.replace('_', ' ')} {limits[k]}"
+            for k in ("max_order_notional", "max_position_pct", "max_daily_loss_pct")
+            if k in limits
+        )
+        return Step(
+            "Set your risk limits",
+            False,
+            "You're on the defaults" + (f" ({escape(shown)})" if shown else "") + review,
+        )
 
     def _start_page(self, query: dict[str, str]) -> tuple[str, str]:
         steps = self._onboarding(self.snapshot())
@@ -2236,7 +2279,7 @@ class WebApp:
             "<button>Check it</button></form>"
         )
         if url:
-            parts.append(self._pack_preview(url, lib, desks))
+            parts.append(self._pack_preview(url, lib, desks, where))
         packs = installed_packs_safe(where)
         if packs:
             parts.append("<h2>Installed packs</h2>")
@@ -2269,9 +2312,9 @@ class WebApp:
             )
         return "Playbooks, skills and packs", "\n".join(parts)
 
-    def _pack_preview(self, url: str, lib: Library, desks: DeskLibrary) -> str:
+    def _pack_preview(self, url: str, lib: Library, desks: DeskLibrary, where: Path) -> str:
         try:
-            data = fetch_pack(url)
+            data = fetch_pack(url, public_only=True)
             with read_pack(data, lib, desks, label=url) as pack:
                 items = "".join(
                     f"<li><strong>{escape(i.kind)} {escape(i.name)}</strong>"
@@ -2291,11 +2334,13 @@ class WebApp:
                     f"{escape(f.text)}</li>"
                     for f in pack.flags
                 )
-                yours = any(i.replaces == "yours" for i in pack.items)
+                taken = conflicts(pack, where)  # what install would refuse to go over
                 replace = (
+                    f'<p class="warn">You already have {escape(", ".join(taken))}.</p>'
                     '<label class="check"><input type="checkbox" name="replace" value="1"> '
-                    "Install over the ones I have</label>"
-                    if yours
+                    "Install over the ones I have (they're deleted for good; removing the "
+                    "pack later won't bring them back)</label>"
+                    if taken
                     else ""
                 )
                 return (
@@ -2321,11 +2366,17 @@ class WebApp:
         back = f"/settings/library?url={quote(url)}"
         where = home()
         try:
-            data = fetch_pack(url)
+            data = fetch_pack(url, public_only=True)
             with read_pack(data, load_library(where), load_desks(where), label=url) as pack:
                 if pack.sha256 != form.get("sha256", ""):
                     return _back(back, "The pack changed since you checked it. Check it again.")
                 paths = install_pack(pack, where, source=url, replace=form.get("replace") == "1")
+        except PackConflict as exc:
+            return _back(
+                back,
+                f'Not installed: you already have {", ".join(exc.taken)}. Tick "Install over '
+                'the ones I have" to replace them.',
+            )
         except PackError as exc:
             return _back(back, f"Not installed: {exc}.")
         self.journal.record("pack_installed", {"name": pack.name, "source": url, "paths": paths})
@@ -2385,9 +2436,10 @@ class WebApp:
         mode = self.broker_mode() if self.broker_mode is not None else None
         if mode != "paper":
             why = "a live account" if mode == "live" else "no broker"
-            return _empty(
-                f"Challenges run on a paper account, and this desk has {why}. Start the UI "
-                "with a paper broker, such as <code>--broker alpaca:paper</code>, to start one."
+            return (
+                f'<div class="empty">Challenges run on a paper account, and this desk has {why}. '
+                "Start the UI with a paper broker, such as <code>--broker alpaca:paper</code>, "
+                "to start one.</div>"
             )
         playbooks = '<option value="">any</option>' + "".join(
             f'<option value="{escape(p)}">{escape(p)}</option>' for p in self.playbooks
@@ -2417,8 +2469,12 @@ equity now.</p>"""
         playbook = form.get("playbook", "").strip() or None
         if playbook is not None and playbook not in self.playbooks:
             return _back(back, "No such playbook.")
+        numbers = "Check the numbers: whole days, percentages 0 to 100."
         try:
             days = int(form.get("days", "").strip())
+        except ValueError:
+            return _back(back, numbers)
+        try:
             goal, drawdown, risk = (
                 Decimal(form.get(k, "").strip().rstrip("%") or "0")
                 for k in ("goal", "max_drawdown", "max_risk")
@@ -2440,7 +2496,7 @@ equity now.</p>"""
             text = str(exc) if isinstance(exc, ValueError) and str(exc)[:1].islower() else ""
             return _back(
                 back,
-                (text or "Check the numbers: whole days, percentages 0 to 100").capitalize() + ".",
+                text.capitalize() + "." if text else numbers,
             )
         return _back(back, f"Started {c.name} from ${c.starting_equity:,.2f}.")
 
@@ -5762,6 +5818,7 @@ _CHALLENGE_WORDS = {
     "passed": "Passed",
     "failed": "Failed",
     "missed": "Missed the goal",
+    "stopped": "Stopped early",
 }
 
 

@@ -170,8 +170,13 @@ def trade_results(
     since: datetime | None = None,
     account_ref: str | None = None,
     playbook: str | None = None,
+    book_since: datetime | None = None,
 ) -> Results:
-    """Closed trades (those closed at or after `since`) and the lots still open."""
+    """Closed trades (those closed at or after `since`) and the lots still open.
+
+    `book_since`: only fills from then on open lots, as for a challenge. A later fill closes
+    those lots first, then what was held before (unscored), so older positions don't take
+    the window's trades."""
     orders: dict[str, dict[str, Any]] = {}
     for event in journal.events(kind="order", account_ref=account_ref):
         orders[event.order_id or ""] = event.payload["order"]
@@ -180,6 +185,7 @@ def trade_results(
     desks = {e.ticket_id: e.payload.get("desk") for e in proposals}
 
     lots: dict[tuple[str, str], deque[_Lot]] = defaultdict(deque)
+    held: dict[tuple[str, str], Decimal] = defaultdict(Decimal)  # before book_since, signed
     trades: list[Trade] = []
     unmatched = 0
     for fill in journal.events(kind="fill", account_ref=account_ref):
@@ -194,6 +200,9 @@ def trade_results(
         option = intent["instrument"].get("option")
         mult = int(option.get("multiplier", 100)) if option else 1
         buying = intent["side"] == "buy"
+        if book_since is not None and fill.ts < book_since:
+            held[key] += qty if buying else -qty
+            continue
         book = lots[key]
         exit_kind = _exit_kind(order) if not buying else "buy"
         # A buy first closes short lots, a sell long ones; what is left opens a lot.
@@ -228,6 +237,10 @@ def trade_results(
             qty -= used
             if not lot.quantity:
                 book.popleft()
+        if qty > 0 and held[key] and (held[key] < 0) == buying:
+            used = min(qty, abs(held[key]))
+            held[key] += used if buying else -used
+            qty -= used
         if qty <= 0:
             continue
         if buying or option:

@@ -5,7 +5,7 @@ from opentrader import cli
 from opentrader.core import Account
 from opentrader.journal import Journal
 from opentrader.surfaces.chat import WebChat
-from opentrader.surfaces.web import Snapshot, WebApp
+from opentrader.surfaces.web import Snapshot, Step, WebApp
 
 D = Decimal
 HEADERS = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
@@ -110,3 +110,58 @@ def test_the_desk_shows_get_started_until_hidden_or_done(tmp_path):
     assert post(web, "/start/hide") == "/?msg=Hidden. Get started is still under Settings."
     assert "card started" not in get(web, "/")
     assert "Get started" in get(web, "/start")  # still there
+
+
+def test_a_live_desk_is_not_a_paper_account_even_without_a_broker_mode(tmp_path):
+    for web in (
+        app(tmp_path, account="alpaca:live", mode="live"),
+        app(tmp_path, account="alpaca:live", mode=None),
+    ):
+        assert dict(steps(web))["Connect a paper account"] is False
+        assert "Practise on paper first" in get(web, "/start")
+
+
+def test_a_broken_or_empty_risk_file_never_breaks_the_desk(tmp_path):
+    risk = tmp_path / "risk.toml"
+
+    def limits():
+        raise ValueError("bad risk.toml")
+
+    web = app(tmp_path, risk=risk)
+    web.limits = limits
+    risk.write_text("max_order_notional = = 5\n")
+    assert "Get started" in get(web, "/")
+    page = get(web, "/start")
+    assert "Can't read risk.toml" in page and dict(steps(web))["Set your risk limits"] is False
+    risk.write_text("max_order_notional = -5\n")
+    assert dict(steps(web))["Set your risk limits"] is False
+    risk.write_text("")
+    assert dict(steps(web))["Set your risk limits"] is False
+    assert "You're on the defaults." in get(web, "/start")
+    risk.write_text("max_order_notional = 5000\n")
+    assert dict(steps(web))["Set your risk limits"] is True
+
+
+def test_only_your_own_decisions_tick_the_last_step(tmp_path):
+    web = app(tmp_path)
+    web.journal.record("decline", {"by": "system", "reason": "no approver"}, ticket_id="t-1")
+    web.journal.record("approval", {"approval": {"approved_by": "rule:r-1"}}, ticket_id="t-2")
+    assert dict(steps(web))["Approve or decline it"] is False
+    web.journal.record("inbox_resolved", {"status": "declined", "by": "web:local"}, ticket_id="t-3")
+    assert dict(steps(web))["Approve or decline it"] is True
+
+
+def test_the_broker_error_is_escaped(tmp_path):
+    web = app(tmp_path, account=None)
+    web.snapshot = lambda: Snapshot(error="<script>alert(1)</script>")
+    page = get(web, "/start")
+    assert "<script>alert(1)" not in page and "&lt;script&gt;" in page
+
+
+def test_the_card_stays_gone_once_every_step_was_done(tmp_path):
+    web = app(tmp_path)
+    web._onboarding = lambda snap: [Step("a", True, "")]
+    assert "card started" not in get(web, "/")
+    assert web.journal.count("onboarding_done") == 1
+    web._onboarding = lambda snap: [Step("a", False, "")]
+    assert "card started" not in get(web, "/")

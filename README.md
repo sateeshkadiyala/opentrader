@@ -429,8 +429,9 @@ Before anything is written, a pack is checked:
 
 Links must be https. Installing never overwrites a playbook, skill or desk of yours unless
 you pass `--replace`; one with a built-in's name shadows it without touching it.
-`~/.opentrader/packs.toml` records what each pack put in, so `remove` takes out exactly
-that. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
+`--replace` is permanent: what it installs over isn't kept. `~/.opentrader/packs.toml`
+records each file a pack put in, so `remove` takes out exactly those, and keeps any
+you changed or added since. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
 link to check a pack, install it, or remove one.
 
 ## Desks
@@ -832,7 +833,7 @@ again on fresh prices, and refuses when the price moved more than 2% from the ti
 ticket can't be placed twice, even if you approve it in the browser, the terminal and
 Telegram at once. The Halt button is the kill switch.
 
-Settings has six pages:
+Settings has seven pages, and a Get started card that opens the first-run checklist:
 
 - **Doctor** runs the checks `opentrader doctor` does (the risk file, the keychain, the
   journal, the broker's keys and account, a quote) when you press Run; the model check, a real
@@ -853,6 +854,9 @@ Settings has six pages:
   turned off here but not back on, and live trading itself is turned on only with
   `opentrader live enable` in the terminal; the page lists live accounts.
 
+- **Playbooks, skills and packs** lists every playbook, skill and desk and where each comes
+  from, checks a pack from a link before installing it, and removes installed packs (see
+  [Sharing them as packs](#sharing-them-as-packs)).
 - **MCP servers** lists the servers in mcp.toml: up, down or connecting (the page never
   waits on a slow server; it connects them in the background and looks again), each tool's
   tier and where it comes from, which tools are hidden and why, each `${NAME}` secret by name
@@ -911,6 +915,7 @@ checklist at `/start`. Each step is ticked off from what has really happened:
 6. You approved or declined a ticket.
 
 Hide puts the card away for good. The checklist stays under Settings.
+
 ## Run it on your own server
 
 > **This puts your trading desk on the internet.** Anyone who gets your password and your
@@ -1019,12 +1024,14 @@ opentrader challenge list     # every challenge and how it went
 ```
 
 The defaults are +5% in 30 days, at most a 5% fall from the account's high, at most 2% of the
-starting equity risked on one trade (entry to stop-loss, or an option's whole premium), and a
-stop-loss on every buy (`--no-stop` drops that rule; a limit of 0 drops the others).
+starting equity risked on one trade (entry to stop-loss, an option's whole premium, or the
+whole cost of a buy with no stop, as crypto takes none), and a stop-loss on every stock buy
+(`--no-stop` drops that rule; a limit of 0 drops the others). A written put risks its strike
+less the premium; a written call needs the shares to cover it.
 `--playbook` makes every buy go through that playbook. Breaking a rule or falling past the
 drawdown limit fails the challenge at once, the way funded-trader challenges work; reaching
 the goal by the end passes it, and ending short misses it. `opentrader challenge stop NAME`
-ends one early.
+ends one early; a stopped challenge shows as stopped, never passed.
 
 Only trades opened during the challenge count, and it is scored from the journal: the closed
 trades, the daily equity snapshots and, while it runs, the paper account's equity now. In the

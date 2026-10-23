@@ -95,6 +95,7 @@ from .journal.challenges import (
     Challenge,
     Score,
     challenges,
+    parse_name,
     score,
     start_challenge,
     stop_challenge,
@@ -104,10 +105,12 @@ from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
 from .playbooks.packs import (
     PackError,
+    conflicts,
     export_pack,
     fetch_pack,
     install_pack,
     installed_packs,
+    printable,
     read_pack,
     remove_pack,
 )
@@ -1837,8 +1840,13 @@ def pack_command(args: argparse.Namespace) -> int:
         if what == "list":
             return list_packs(where)
         if what == "remove":
-            removed = remove_pack(args.name, where)
+            removed, kept = remove_pack(args.name, where)
             print(f"removed {args.name}: " + (", ".join(removed) or "nothing was left to remove"))
+            if kept:
+                print(
+                    f"kept {', '.join(kept)}: you changed or added files there since the "
+                    "install, so they're yours now; delete them yourself if you don't want them"
+                )
             return 0
         if what == "export":
             data = export_pack(
@@ -1854,9 +1862,10 @@ def pack_command(args: argparse.Namespace) -> int:
             if out.exists() and not args.force:
                 print(f"error: {out} exists; --force writes over it", file=sys.stderr)
                 return 2
-            out.write_bytes(data)
             with read_pack(data, Library(), label=str(out)) as pack:  # as others will see it
-                print("\n".join(pack.describe()))
+                described = pack.describe()
+            out.write_bytes(data)  # only once it reads back as a pack
+            print("\n".join(described))
             print(f"wrote {out}; anyone can check it with `opentrader pack show {out.name}`")
             return 0
         source = args.source
@@ -1865,7 +1874,14 @@ def pack_command(args: argparse.Namespace) -> int:
             print("\n".join(pack.describe()))
             if what == "show":
                 return 0
-            if not args.yes and not _confirm(f"install {pack.name}? [y/N] "):
+            taken = conflicts(pack, where)
+            question = f"install {pack.name}? [y/N] "
+            if taken and args.replace:
+                question = (
+                    f"install {pack.name} over {', '.join(taken)}? What it replaces is deleted "
+                    "for good: `pack remove` won't bring it back. [y/N] "
+                )
+            if not args.yes and not _confirm(question):
                 print("nothing installed")
                 return 1
             paths = install_pack(pack, where, source=source, replace=args.replace)
@@ -1883,9 +1899,11 @@ def list_packs(where: Path) -> int:
         print("no packs installed; `opentrader pack install FILE_OR_LINK` adds one")
         return 0
     for name, e in sorted(packs.items()):
-        print(f"  {name}  {e.get('description', '')}")
-        print(f"    from {e.get('source', '?')} on {str(e.get('installed_at', ''))[:10]}")
-        print(f"    {', '.join(e.get('paths', [])) or '(nothing left)'}")
+        print(printable(f"  {name}  {e.get('description', '')}"))
+        print(
+            printable(f"    from {e.get('source', '?')} on {str(e.get('installed_at', ''))[:10]}")
+        )
+        print(printable(f"    {', '.join(e.get('paths', [])) or '(nothing left)'}"))
     return 0
 
 
@@ -2208,6 +2226,12 @@ def challenge_command(args: argparse.Namespace, journal_path: str | None) -> int
         print(f"error: {exc}", file=sys.stderr)
         return 2
     every = challenges(journal)
+    if args.name and what == "status":
+        try:
+            args.name = parse_name(args.name)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if what == "list":
         if not every:
             print("no challenges yet; start one with `opentrader challenge start NAME`")
@@ -2287,7 +2311,8 @@ def _challenge_state(s: Score) -> str:
     if s.state == "running":
         days = max(left.days, 0)
         return f"running, {days} day{'s' * (days != 1)} left"
-    return {"passed": "passed", "failed": "failed", "missed": "missed the goal"}[s.state]
+    words = {"passed": "passed", "failed": "failed", "missed": "missed the goal"}
+    return {**words, "stopped": "stopped early"}[s.state]
 
 
 def _print_score(s: Score) -> None:
@@ -4320,7 +4345,9 @@ def main(argv: list[str] | None = None) -> int:
     pack_install.add_argument("source", help="a .zip file or an https link")
     pack_install.add_argument("--yes", action="store_true", help="don't ask before installing")
     pack_install.add_argument(
-        "--replace", action="store_true", help="install over items you already have"
+        "--replace",
+        action="store_true",
+        help="install over items you already have (what it replaces is gone for good)",
     )
     pack_sub.add_parser("list", help="installed packs")
     pack_remove = pack_sub.add_parser("remove", help="take out what a pack installed")
@@ -4383,16 +4410,26 @@ def main(argv: list[str] | None = None) -> int:
     journal_cmd.add_argument("--ticket", help="show every event for one ticket")
     journal_cmd.add_argument("--all", action="store_true", help="include model turns and tool runs")
 
-    def desk_flags(cmd: argparse.ArgumentParser) -> None:
-        cmd.add_argument("--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
-        cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
-        cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
+    def desk_flags(cmd: argparse.ArgumentParser, *, copy: bool = False) -> None:
+        """`copy`: a subcommand's copy of its parent's flags, with no defaults of its own,
+        so a flag given before the subcommand isn't overwritten."""
+
+        def given(value: Any) -> Any:
+            return argparse.SUPPRESS if copy else value
+
+        cmd.add_argument(
+            "--broker", default=given(os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
+        )
+        cmd.add_argument("--data", default=given(os.environ.get("OPENTRADER_DATA") or None))
+        cmd.add_argument(
+            "--data-dir", default=given(None), help="folder of <SYMBOL>.csv files, for --data csv"
+        )
         cmd.add_argument(
             "--paper-state",
-            default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
+            default=given(os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json"))),
         )
-        cmd.add_argument("--risk", default=risk_default)
-        cmd.add_argument("--reviewer", metavar="MODEL", help=REVIEWER_HELP)
+        cmd.add_argument("--risk", default=given(risk_default))
+        cmd.add_argument("--reviewer", metavar="MODEL", default=given(None), help=REVIEWER_HELP)
 
     signal_cmd = sub.add_parser("signal", help="hand the agent a trade idea to look at")
     signal_cmd.add_argument("side", choices=["buy", "sell"])
@@ -4590,9 +4627,12 @@ def main(argv: list[str] | None = None) -> int:
     ch_stop = ch_sub.add_parser("stop", help="end a challenge early; it is scored as it stands")
     ch_stop.add_argument("name")
     ch_list = ch_sub.add_parser("list", help="every challenge and how it went")
-    for c in (ch_cmd, ch_start, ch_status, ch_stop, ch_list):
-        desk_flags(c)  # the broker: a start reads its equity, status its equity now
-        c.add_argument("--journal", default=journal_default)
+    # the broker: a start reads its equity, status its equity now; before or after the subcommand
+    desk_flags(ch_cmd)
+    ch_cmd.add_argument("--journal", default=journal_default)
+    for c in (ch_start, ch_status, ch_stop, ch_list):
+        desk_flags(c, copy=True)
+        c.add_argument("--journal", default=argparse.SUPPRESS)
     ch_cmd.set_defaults(name=None)
     brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
     desk_flags(brief_cmd)

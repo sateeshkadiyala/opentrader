@@ -4,27 +4,32 @@ A challenge sets a goal ("+5% in 30 days") and the rules to reach it by: the mos
 may fall from its high (max drawdown), the most one trade may risk (as a share of the
 starting equity), whether every buy needs a stop-loss, and optionally the one playbook to
 trade with. It is recorded as a `challenge_started` event with the account's equity at the
-start, and `challenge_ended` when it is stopped early.
+start, and `challenge_ended` when it is stopped early, and `challenge_failed` when it failed on the
+broker's equity (open positions at today's prices), which the journal alone can't show again.
 
 Scoring reads only the journal, so it needs no broker: trades opened during the challenge
-(first in, first out, as `trade_results` matches them), the buys made during it for the rules,
-and equity from the start, each closed trade and the daily snapshots, plus the account's
-equity now when the caller has it. Positions held before the challenge don't count.
+(first in, first out over the fills from its start, as `trade_results` matches them), the
+trades opened during it for the rules, and equity from the start, the daily snapshots and the
+P&L realized since the last one, plus the account's equity now when the caller has it.
+Positions held before the challenge don't count.
 
-The outcome: a rule broken or the drawdown limit passed fails it at once, as a funded-trader
-challenge would; otherwise it passes when the window ends with the goal reached, and misses
-when it ends without. Challenges are for paper accounts only: callers refuse a live one.
+The outcome: a rule broken or the drawdown limit passed fails it at once and for good, as a
+funded-trader challenge would; otherwise it passes when the window ends with the goal
+reached, and misses when it ends without. One stopped early is "stopped", never passed.
+Challenges are for paper accounts only: callers refuse a live one.
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from decimal import Decimal
 from typing import Any
 
+from ..governance.calendar import MARKET_TZ
 from .results import ZERO, Summary, Trade, summarize, trade_results
-from .sqlite import Journal
+from .sqlite import Journal, JournalEvent
 
 NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_")
 MAX_DAYS = 366
@@ -51,7 +56,7 @@ class Challenge:
     def over(self, now: datetime) -> bool:
         return now >= self.end
 
-    def rules(self, tz: tzinfo = UTC) -> list[str]:
+    def rules(self, tz: tzinfo = MARKET_TZ) -> list[str]:
         """The rules in words, for the CLI and the UI, with the end date's day in `tz`."""
         ends = self.ends_at.astimezone(tz)
         out = [f"reach +{self.goal_pct.normalize():f}% by {ends:%b} {ends.day}"]
@@ -74,7 +79,7 @@ class Score:
     max_drawdown_pct: Decimal
     trades: Summary
     breaks: tuple[str, ...] = ()
-    state: str = "running"  # running, passed, failed, missed
+    state: str = "running"  # running, passed, failed, missed, stopped
     why: str = ""  # what failed it, or "" otherwise
 
     @property
@@ -124,11 +129,15 @@ def start_challenge(
             raise ValueError(f"{label} must be above 0% and at most 100%")
     if not starting_equity > 0:
         raise ValueError("the account has no equity to start from")
-    for c in challenges(journal):
-        if c.name == name:
-            raise ValueError(f"there's already a challenge called {name}")
-        if c.account_ref == account_ref and not c.over(now):
-            raise ValueError(f"{account_ref} already has a challenge running: {c.name}")
+
+    def free() -> bool:
+        for c in challenges(journal):
+            if c.name == name:
+                raise ValueError(f"there's already a challenge called {name}")
+            if c.account_ref == account_ref and not c.over(now):
+                raise ValueError(f"{account_ref} already has a challenge running: {c.name}")
+        return True
+
     payload: dict[str, Any] = {
         "name": name,
         "ends_at": (now + timedelta(days=days)).isoformat(),
@@ -139,7 +148,8 @@ def start_challenge(
         "require_stop": require_stop,
         "playbook": playbook,
     }
-    journal.record("challenge_started", payload, account_ref=account_ref)
+    # checked and recorded in one transaction: two starts at once can't both pass
+    journal.record_when("challenge_started", payload, account_ref=account_ref, allow=free)
     return next(c for c in challenges(journal) if c.name == name)
 
 
@@ -181,11 +191,11 @@ def challenges(journal: Journal) -> list[Challenge]:
 
 def score(journal: Journal, c: Challenge, now: datetime, equity: Decimal | None = None) -> Score:
     """How `c` stands at `now`. `equity`: the account's equity now, open positions included,
-    when the caller has the broker; without it, the last snapshot or the closed trades."""
+    when the caller has the broker; without it (and once it's over), the last snapshot plus
+    what was realized since. A fail seen with the broker's equity is recorded, and stays."""
     end = min(c.end, now)
-    results = trade_results(journal, account_ref=c.account_ref)
-    trades = [t for t in results.trades if c.started_at <= t.opened_at and t.closed_at <= end]
-    realized = sum((t.pnl for t in trades), ZERO)
+    results = trade_results(journal, account_ref=c.account_ref, book_since=c.started_at)
+    trades = [t for t in results.trades if t.closed_at <= end]
     snaps = [
         (e.ts, Decimal(e.payload["equity"]))
         for e in journal.events(
@@ -193,42 +203,61 @@ def score(journal: Journal, c: Challenge, now: datetime, equity: Decimal | None 
         )
         if e.ts <= end
     ]
-    if equity is None or c.over(now):
-        equity = snaps[-1][1] if snaps and not trades_after(trades, snaps[-1][0]) else None
-        if equity is None:
-            equity = c.starting_equity + realized
-    curve = _curve(c, trades, snaps) + [equity]
+    failed = _failed(journal, c, end)
+    if failed is not None and "equity" in failed.payload:
+        snaps.append((failed.ts, Decimal(failed.payload["equity"])))  # the equity it failed at
+    curve = _curve(c, trades, snaps)
+    marked = equity is not None and not c.over(now)
+    if marked:
+        curve.append(equity)
+    else:
+        equity = curve[-1]
     drawdown = _max_drawdown(curve)
     ret = (equity - c.starting_equity) / c.starting_equity * 100
-    breaks = tuple(_breaks(journal, c, end, results.trades))
+    breaks = tuple(_breaks(journal, c, end))
     state, why = "running", ""
-    if breaks:
+    if failed is not None:
+        drawdown = max(drawdown, Decimal(str(failed.payload.get("drawdown", 0))))
+        state, why = "failed", str(failed.payload.get("why", ""))
+    elif breaks:
         state, why = "failed", f"a rule was broken: {breaks[0]}"
     elif c.max_drawdown_pct is not None and drawdown > c.max_drawdown_pct:
         state = "failed"
         why = f"it fell {drawdown:.1f}% from its high, past the {c.max_drawdown_pct:f}% limit"
+    elif c.stopped_at is not None and c.stopped_at < c.ends_at and c.over(now):
+        state = "stopped"
     elif c.over(now):
         state = "passed" if ret >= c.goal_pct else "missed"
+    if state == "failed" and marked and failed is None:
+        # the broker's equity isn't in the journal: keep the fail, so it can't pass later
+        journal.record_when(
+            "challenge_failed",
+            {"name": c.name, "why": why, "drawdown": str(drawdown), "equity": str(equity)},
+            account_ref=c.account_ref,
+            allow=lambda: _failed(journal, c, c.end) is None,
+        )
     return Score(c, equity, ret, drawdown, summarize(trades), breaks, state, why)
 
 
-def trades_after(trades: list[Trade], ts: datetime) -> bool:
-    """Whether a trade closed after `ts`, so a snapshot then is out of date."""
-    return any(t.closed_at > ts for t in trades)
+def _failed(journal: Journal, c: Challenge, end: datetime) -> JournalEvent | None:
+    """The recorded fail of `c` by `end`, if any."""
+    for e in journal.events(kind="challenge_failed", account_ref=c.account_ref):
+        if e.payload.get("name") == c.name and c.started_at <= e.ts <= end:
+            return e
+    return None
 
 
 def _curve(
     c: Challenge, trades: list[Trade], snaps: list[tuple[datetime, Decimal]]
 ) -> list[Decimal]:
-    """Equity through the challenge: the start, after each closed trade (on what's closed),
-    and each snapshot (open positions at their price then), in time order."""
-    points: list[tuple[datetime, Decimal]] = [(c.started_at, c.starting_equity)]
-    running = c.starting_equity
-    for t in sorted(trades, key=lambda t: t.closed_at):
-        running += t.pnl
-        points.append((t.closed_at, running))
-    points += snaps
-    return [v for _, v in sorted(points, key=lambda p: p[0])]
+    """Equity through the challenge, in time order: the start, each snapshot (open positions
+    at their price then), and after each closed trade the last snapshot (or the start) plus
+    what was realized since. The last point is the equity at the end."""
+    steps = [(t.closed_at, 0, t.pnl) for t in trades] + [(ts, 1, v) for ts, v in snaps]
+    points = [c.starting_equity]
+    for _, is_snap, value in sorted(steps, key=lambda s: (s[0], s[1])):
+        points.append(value if is_snap else points[-1] + value)
+    return points
 
 
 def _max_drawdown(curve: list[Decimal]) -> Decimal:
@@ -240,48 +269,80 @@ def _max_drawdown(curve: list[Decimal]) -> Decimal:
     return worst
 
 
-def _breaks(journal: Journal, c: Challenge, end: datetime, every: tuple[Trade, ...]) -> list[str]:
-    """Each buy during the challenge that broke one of its rules, in words."""
+def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
+    """Each trade opened during the challenge that broke one of its rules, in words: a buy,
+    or a sale that writes an option."""
     orders = {
         e.order_id or "": e.payload["order"]
         for e in journal.events(kind="order", account_ref=c.account_ref)
     }
     playbooks = {
         e.ticket_id: e.payload.get("playbook")
-        for e in journal.events(kind="proposal", account_ref=c.account_ref, since=c.started_at)
+        for e in journal.events(kind="proposal", account_ref=c.account_ref)
     }
-    # a buy that closes a written option isn't a new trade
-    covering = {(t.symbol, t.closed_at) for t in every if t.short}
+    held: dict[str, Decimal] = defaultdict(Decimal)  # net, from every fill on the account
+    calls: dict[str, set[str]] = defaultdict(set)  # call contracts, by underlying
+    closed: dict[str, Decimal] = defaultdict(Decimal)  # per order: what closed a position
     out: list[str] = []
     seen: set[str] = set()
-    for fill in journal.events(kind="fill", account_ref=c.account_ref, since=c.started_at):
+    for fill in journal.events(kind="fill", account_ref=c.account_ref):
         order = orders.get(fill.order_id or "")
-        if fill.ts > end or order is None or fill.order_id in seen:
+        if fill.ts > end:
+            break
+        if order is None or fill.payload.get("price") is None:
+            continue
+        filled = Decimal(fill.payload["quantity"])
+        if filled <= 0:
             continue
         intent = order["intent"]
-        symbol = intent["instrument"]["symbol"]
-        if intent["side"] != "buy" or (symbol, fill.ts) in covering:
+        instrument = intent["instrument"]
+        symbol = instrument["symbol"]
+        option = instrument.get("option")
+        buying = intent["side"] == "buy"
+        if option and option.get("right") == "call":
+            calls[option["underlying"]].add(symbol)
+        before = held[symbol]
+        held[symbol] += filled if buying else -filled
+        # what it opened: a buy past a short, a sale past a long (a written option)
+        if buying:
+            opened = max(held[symbol], ZERO) - max(before, ZERO)
+        else:
+            opened = max(-held[symbol], ZERO) - max(-before, ZERO)
+        oid = fill.order_id or ""
+        closed[oid] += filled - opened
+        if fill.ts < c.started_at or opened <= 0 or oid in seen:
             continue
-        if intent.get("source") == "expiry" or fill.payload.get("price") is None:
-            continue
-        seen.add(fill.order_id or "")
-        option = intent["instrument"].get("option")
-        qty = Decimal(str(intent["quantity"]))  # what the order set out to risk
+        if intent.get("source") == "expiry" or not (buying or option):
+            continue  # a stock sale past what's held isn't scored
+        seen.add(oid)
+        qty = Decimal(str(intent["quantity"])) - closed[oid]  # what the order set out to risk
         price = Decimal(fill.payload["price"])
-        stop = _dec(intent.get("stop_loss"))
-        day = f"{fill.ts:%b} {fill.ts.day}"
+        when = fill.ts.astimezone(MARKET_TZ)
+        day = f"{when:%b} {when.day}"
+        did = "bought" if buying else "sold"
         if c.playbook and playbooks.get(fill.ticket_id) != c.playbook:
             used = playbooks.get(fill.ticket_id)
             how = f"with the {used} playbook" if used else "with no playbook"
-            out.append(f"{day} {symbol}: bought {how}, not {c.playbook}")
+            out.append(f"{day} {symbol}: {did} {how}, not {c.playbook}")
+        stop = _dec(intent.get("stop_loss"))
+        risk: Decimal | None = None
         if option:
-            risk: Decimal | None = price * qty * int(option.get("multiplier", 100))
-        elif stop is None:
-            risk = None
-            if c.require_stop:
-                out.append(f"{day} {symbol}: bought with no stop-loss")
-        else:
+            mult = int(option.get("multiplier", 100))
+            if buying:
+                risk = price * qty * mult  # the premium can all be lost
+            elif option.get("right") == "put":
+                risk = max(Decimal(str(option["strike"])) - price, ZERO) * qty * mult
+            else:
+                underlying = option["underlying"]
+                short = sum((max(-held[s], ZERO) for s in calls[underlying]), ZERO)
+                if held[underlying] < short * mult:
+                    out.append(f"{day} {symbol}: sold a call not covered by shares")
+        elif stop is not None:
             risk = max(price - stop, ZERO) * qty
+        elif c.require_stop and instrument.get("asset_class") != "crypto":
+            out.append(f"{day} {symbol}: bought with no stop-loss")
+        else:
+            risk = price * qty  # no stop (crypto takes none): the whole cost is at risk
         if risk is not None and c.max_risk_pct is not None:
             pct = risk / c.starting_equity * 100
             if pct > c.max_risk_pct:
