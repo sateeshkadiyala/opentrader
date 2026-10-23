@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 BUILTIN_DESKS = BUILTIN_DIR / "desks"
 DESK_KEYS = {"description", "playbook", "model", "roles"}
 ROLE_KEYS = {"model", "description", "instructions", "tools"}
-ROLE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")  # it becomes a tool name: ask_<role>
+ROLE_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")  # it becomes a tool name: ask_<role>
 MODEL = re.compile(r"^[\w.-]+:[\w.:/@-]{1,100}$")
 MAX_ROLES = 6
 MAX_INSTRUCTIONS = 8000
@@ -129,7 +129,7 @@ def _model(value: Any, where: str) -> str | None:
 
 def _role(name: str, raw: Any, where: Path) -> Role:
     at = f"{where}: [roles.{name}]"
-    if not ROLE_NAME.match(name):
+    if not ROLE_NAME.fullmatch(name):
         raise DeskError(f"{at}: a role's name must be lowercase letters, digits and _")
     if not isinstance(raw, Mapping):
         raise DeskError(f"{at} must be a table")
@@ -178,7 +178,7 @@ def _role(name: str, raw: Any, where: Path) -> Role:
 def read_desk(path: Path, source: str = "builtin") -> DeskConfig:
     """One desk file. A bad file raises DeskError naming the file and what is wrong."""
     name = path.stem
-    if not NAME.match(name):
+    if not NAME.fullmatch(name):
         raise DeskError(f"{path}: the file name {name!r} must be lowercase letters, digits and -")
     try:
         with path.open("rb") as fh:
@@ -194,7 +194,7 @@ def read_desk(path: Path, source: str = "builtin") -> DeskConfig:
     if not isinstance(description, str) or not description.strip():
         raise DeskError(f"{path}: needs a description")
     playbook = data.get("playbook")
-    if playbook is not None and (not isinstance(playbook, str) or not NAME.match(playbook)):
+    if playbook is not None and (not isinstance(playbook, str) or not NAME.fullmatch(playbook)):
         raise DeskError(f'{path}: playbook must be a playbook\'s name, such as "swing"')
     roles = data.get("roles")
     if not isinstance(roles, Mapping) or not roles:

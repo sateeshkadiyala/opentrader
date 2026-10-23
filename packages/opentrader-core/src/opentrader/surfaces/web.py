@@ -87,7 +87,9 @@ from ..journal.challenges import Score as ChallengeScore
 from ..journal.challenges import challenges, score, start_challenge, stop_challenge
 from ..playbooks import Library, load_library
 from ..playbooks.packs import (
+    PackConflict,
     PackError,
+    conflicts,
     fetch_pack,
     install_pack,
     installed_packs,
@@ -1083,10 +1085,16 @@ class WebApp:
         if path == "/settings/library/remove":
             back = "/settings/library"
             try:
-                removed = remove_pack(form.get("name", "")[:64], home())
+                removed, kept = remove_pack(form.get("name", "")[:64], home())
             except PackError as exc:
                 return _back(back, f"Nothing removed: {exc}.")
-            return _back(back, f"Removed {len(removed)} item{'s' * (len(removed) != 1)}.")
+            said = f"Removed {len(removed)} item{'s' * (len(removed) != 1)}."
+            if kept:
+                said += (
+                    f" Kept {', '.join(kept)}: you changed or added files there since the "
+                    "install, so they're yours now."
+                )
+            return _back(back, said)
         if path == "/settings/doctor/run":
             return self._run_doctor(form.get("model") == "1")
         if path == "/settings/notify/test":
@@ -2271,7 +2279,7 @@ class WebApp:
             "<button>Check it</button></form>"
         )
         if url:
-            parts.append(self._pack_preview(url, lib, desks))
+            parts.append(self._pack_preview(url, lib, desks, where))
         packs = installed_packs_safe(where)
         if packs:
             parts.append("<h2>Installed packs</h2>")
@@ -2304,9 +2312,9 @@ class WebApp:
             )
         return "Playbooks, skills and packs", "\n".join(parts)
 
-    def _pack_preview(self, url: str, lib: Library, desks: DeskLibrary) -> str:
+    def _pack_preview(self, url: str, lib: Library, desks: DeskLibrary, where: Path) -> str:
         try:
-            data = fetch_pack(url)
+            data = fetch_pack(url, public_only=True)
             with read_pack(data, lib, desks, label=url) as pack:
                 items = "".join(
                     f"<li><strong>{escape(i.kind)} {escape(i.name)}</strong>"
@@ -2326,11 +2334,13 @@ class WebApp:
                     f"{escape(f.text)}</li>"
                     for f in pack.flags
                 )
-                yours = any(i.replaces == "yours" for i in pack.items)
+                taken = conflicts(pack, where)  # what install would refuse to go over
                 replace = (
+                    f'<p class="warn">You already have {escape(", ".join(taken))}.</p>'
                     '<label class="check"><input type="checkbox" name="replace" value="1"> '
-                    "Install over the ones I have</label>"
-                    if yours
+                    "Install over the ones I have (they're deleted for good; removing the "
+                    "pack later won't bring them back)</label>"
+                    if taken
                     else ""
                 )
                 return (
@@ -2356,11 +2366,17 @@ class WebApp:
         back = f"/settings/library?url={quote(url)}"
         where = home()
         try:
-            data = fetch_pack(url)
+            data = fetch_pack(url, public_only=True)
             with read_pack(data, load_library(where), load_desks(where), label=url) as pack:
                 if pack.sha256 != form.get("sha256", ""):
                     return _back(back, "The pack changed since you checked it. Check it again.")
                 paths = install_pack(pack, where, source=url, replace=form.get("replace") == "1")
+        except PackConflict as exc:
+            return _back(
+                back,
+                f'Not installed: you already have {", ".join(exc.taken)}. Tick "Install over '
+                'the ones I have" to replace them.',
+            )
         except PackError as exc:
             return _back(back, f"Not installed: {exc}.")
         self.journal.record("pack_installed", {"name": pack.name, "source": url, "paths": paths})

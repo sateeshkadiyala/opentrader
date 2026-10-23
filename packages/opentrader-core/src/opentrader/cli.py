@@ -105,10 +105,12 @@ from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
 from .playbooks.packs import (
     PackError,
+    conflicts,
     export_pack,
     fetch_pack,
     install_pack,
     installed_packs,
+    printable,
     read_pack,
     remove_pack,
 )
@@ -1838,8 +1840,13 @@ def pack_command(args: argparse.Namespace) -> int:
         if what == "list":
             return list_packs(where)
         if what == "remove":
-            removed = remove_pack(args.name, where)
+            removed, kept = remove_pack(args.name, where)
             print(f"removed {args.name}: " + (", ".join(removed) or "nothing was left to remove"))
+            if kept:
+                print(
+                    f"kept {', '.join(kept)}: you changed or added files there since the "
+                    "install, so they're yours now; delete them yourself if you don't want them"
+                )
             return 0
         if what == "export":
             data = export_pack(
@@ -1855,9 +1862,10 @@ def pack_command(args: argparse.Namespace) -> int:
             if out.exists() and not args.force:
                 print(f"error: {out} exists; --force writes over it", file=sys.stderr)
                 return 2
-            out.write_bytes(data)
             with read_pack(data, Library(), label=str(out)) as pack:  # as others will see it
-                print("\n".join(pack.describe()))
+                described = pack.describe()
+            out.write_bytes(data)  # only once it reads back as a pack
+            print("\n".join(described))
             print(f"wrote {out}; anyone can check it with `opentrader pack show {out.name}`")
             return 0
         source = args.source
@@ -1866,7 +1874,14 @@ def pack_command(args: argparse.Namespace) -> int:
             print("\n".join(pack.describe()))
             if what == "show":
                 return 0
-            if not args.yes and not _confirm(f"install {pack.name}? [y/N] "):
+            taken = conflicts(pack, where)
+            question = f"install {pack.name}? [y/N] "
+            if taken and args.replace:
+                question = (
+                    f"install {pack.name} over {', '.join(taken)}? What it replaces is deleted "
+                    "for good: `pack remove` won't bring it back. [y/N] "
+                )
+            if not args.yes and not _confirm(question):
                 print("nothing installed")
                 return 1
             paths = install_pack(pack, where, source=source, replace=args.replace)
@@ -1884,9 +1899,11 @@ def list_packs(where: Path) -> int:
         print("no packs installed; `opentrader pack install FILE_OR_LINK` adds one")
         return 0
     for name, e in sorted(packs.items()):
-        print(f"  {name}  {e.get('description', '')}")
-        print(f"    from {e.get('source', '?')} on {str(e.get('installed_at', ''))[:10]}")
-        print(f"    {', '.join(e.get('paths', [])) or '(nothing left)'}")
+        print(printable(f"  {name}  {e.get('description', '')}"))
+        print(
+            printable(f"    from {e.get('source', '?')} on {str(e.get('installed_at', ''))[:10]}")
+        )
+        print(printable(f"    {', '.join(e.get('paths', [])) or '(nothing left)'}"))
     return 0
 
 
@@ -4328,7 +4345,9 @@ def main(argv: list[str] | None = None) -> int:
     pack_install.add_argument("source", help="a .zip file or an https link")
     pack_install.add_argument("--yes", action="store_true", help="don't ask before installing")
     pack_install.add_argument(
-        "--replace", action="store_true", help="install over items you already have"
+        "--replace",
+        action="store_true",
+        help="install over items you already have (what it replaces is gone for good)",
     )
     pack_sub.add_parser("list", help="installed packs")
     pack_remove = pack_sub.add_parser("remove", help="take out what a pack installed")

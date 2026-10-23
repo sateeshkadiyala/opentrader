@@ -129,6 +129,9 @@ class RiskLimits:
                     raise ValueError(f"{name} must be a number") from None
                 if not number.is_finite() or number < 0:
                     raise ValueError(f"{name} must be zero or more")
+                cap = HARD_LIMITS.get(name)
+                if cap is not None and number > cap:  # before int(): 1E10000000 takes minutes
+                    raise ValueError(f"{name} can be at most {cap} (a hard limit)")
                 if isinstance(default, int):
                     if number != number.to_integral_value():
                         raise ValueError(f"{name} must be a whole number")
