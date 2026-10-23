@@ -117,7 +117,7 @@ def test_sells_close_the_oldest_lots_first_and_unmatched_sells_are_counted():
 def test_results_tool_for_the_agent():
     gate, data, _, journal = desk()
     play_a_week(gate, data)
-    (tool,) = results_tools(journal, clock=lambda: gate._clock())
+    tool, _ = results_tools(journal, clock=lambda: gate._clock())
     out = tool(days=30)
     assert out["summary"]["trades"] == 2 and out["summary"]["win_rate_pct"] == 50.0
     assert out["by_playbook"]["swing"]["pnl"] == "100.00"

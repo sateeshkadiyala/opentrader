@@ -91,6 +91,14 @@ from .governance.live import DEFAULT_MAX_ORDER as DEFAULT_LIVE_MAX_ORDER
 from .governance.live import DEFAULT_MAX_ORDERS_PER_DAY as DEFAULT_LIVE_ORDERS_PER_DAY
 from .governance.live import HARD_MAX_ORDER as HARD_LIVE_MAX_ORDER
 from .journal import Journal, JournalEvent, results_tools, trade_results
+from .journal.challenges import (
+    Challenge,
+    Score,
+    challenges,
+    score,
+    start_challenge,
+    stop_challenge,
+)
 from .journal.results import Summary, review_summary
 from .models.gateway import AisuiteGateway, AssistantTurn, ToolCall
 from .playbooks import Library, Playbook, PlaybookError, load_library, skill_tools, system_prompt
@@ -2111,6 +2119,127 @@ def show_report(
     return 0
 
 
+# -- paper challenges ------------------------------------------------------------------------
+
+
+def challenge_command(args: argparse.Namespace, journal_path: str | None) -> int:
+    journal = _need_journal(journal_path)
+    if journal is None:
+        return 2
+    now = datetime.now(UTC)
+    what = args.challenge_command or "status"
+    try:
+        if what == "start":
+            return start_challenge_cmd(args, journal, now)
+        if what == "stop":
+            c = stop_challenge(journal, args.name, now)
+            print(f"stopped {c.name}")
+            _print_score(score(journal, c, now))
+            return 0
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    every = challenges(journal)
+    if what == "list":
+        if not every:
+            print("no challenges yet; start one with `opentrader challenge start NAME`")
+        for c in reversed(every):
+            s = score(journal, c, now)
+            print(
+                f"  {c.name:<20} {c.account_ref:<14} {_challenge_state(s):<22} {s.return_pct:+.2f}%"
+            )
+        return 0
+    wanted = [c for c in every if (c.name == args.name if args.name else not c.over(now))]
+    if not wanted:
+        print(
+            f"no challenge called {args.name}"
+            if args.name
+            else "no challenge running; `opentrader challenge list` shows past ones"
+        )
+        return 0 if not args.name else 2
+    equity = _challenge_equity(args, wanted)
+    for c in wanted:
+        _print_score(score(journal, c, now, equity.get(c.account_ref)))
+    return 0
+
+
+def start_challenge_cmd(args: argparse.Namespace, journal: Journal, now: datetime) -> int:
+    if is_live_ref(args.broker):
+        print("error: challenges are for paper accounts only", file=sys.stderr)
+        return 2
+    _, broker = open_connectors(args.data, args.data_dir, _path(args.paper_state), args.broker)
+    if broker is None:
+        print(f"error: can't open {args.broker}", file=sys.stderr)
+        return 2
+    account = broker.account()
+    if is_live_ref(account.account_ref):
+        print("error: challenges are for paper accounts only", file=sys.stderr)
+        return 2
+    if args.playbook:
+        try:
+            library().get_playbook(args.playbook)
+        except PlaybookError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    c = start_challenge(
+        journal,
+        name=args.name,
+        account_ref=account.account_ref,
+        starting_equity=account.equity,
+        days=args.days,
+        goal_pct=args.goal,
+        max_drawdown_pct=args.max_drawdown or None,
+        max_risk_pct=args.max_risk or None,
+        require_stop=not args.no_stop,
+        playbook=args.playbook,
+        now=now,
+    )
+    print(f"started {c.name} on {c.account_ref} from ${c.starting_equity:,.2f}")
+    for rule in c.rules(MARKET_TZ):
+        print(f"  {rule}")
+    print("trades opened from now on count; `opentrader challenge` shows how it stands")
+    return 0
+
+
+def _challenge_equity(args: argparse.Namespace, wanted: list[Challenge]) -> dict[str, Decimal]:
+    """The broker's equity now, for a running challenge on its account (open positions at
+    today's prices); empty when it can't be read."""
+    try:
+        _, broker = open_connectors(args.data, args.data_dir, _path(args.paper_state), args.broker)
+        account = broker.account() if broker is not None else None
+    except Exception:
+        return {}
+    if account is None or account.account_ref not in {c.account_ref for c in wanted}:
+        return {}
+    return {account.account_ref: account.equity}
+
+
+def _challenge_state(s: Score) -> str:
+    left = s.challenge.end - datetime.now(UTC)
+    if s.state == "running":
+        days = max(left.days, 0)
+        return f"running, {days} day{'s' * (days != 1)} left"
+    return {"passed": "passed", "failed": "failed", "missed": "missed the goal"}[s.state]
+
+
+def _print_score(s: Score) -> None:
+    c = s.challenge
+    print(f"{c.name} on {c.account_ref}: {_challenge_state(s)}")
+    print(
+        f"  equity ${s.equity:,.2f} ({s.return_pct:+.2f}% of +{c.goal_pct.normalize():f}%), "
+        f"max drawdown {s.max_drawdown_pct:.2f}%"
+    )
+    if s.trades.trades:
+        print(f"  {_summary_line(s.trades)}, P&L {_signed(s.trades.pnl)}")
+    if s.why:
+        print(f"  failed: {s.why}")
+    elif s.state == "running" and s.goal_reached:
+        print("  goal reached: keep to the rules until it ends to pass")
+    for b in s.breaks[1:]:
+        print(f"  also: {b}")
+    print("  rules: " + "; ".join(c.rules(MARKET_TZ)))
+
+
 # -- backtests ------------------------------------------------------------------------------
 
 
@@ -2142,6 +2271,17 @@ def open_data(data_ref: str | None, data_dir: str | None, broker_ref: str) -> Ma
         return _open(connectors, data_ref, {"directory": data_dir} if data_dir else {})
     except Exception as exc:
         raise SetupError(f"no market data from {data_ref}: {exc}") from None
+
+
+def _percent(text: str) -> Decimal:
+    """A percentage on the command line: 5 or 2.5, from 0 to 100."""
+    try:
+        value = Decimal(text.strip().rstrip("%"))
+    except ArithmeticError:
+        raise argparse.ArgumentTypeError(f"not a percentage: {text}") from None
+    if not (value.is_finite() and 0 <= value <= 100):
+        raise argparse.ArgumentTypeError("a percentage is 0 to 100")
+    return value
 
 
 def _day(text: str) -> date:
@@ -4336,6 +4476,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     options_cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
     options_cmd.add_argument("--data-dir", help=argparse.SUPPRESS)
+    ch_cmd = sub.add_parser("challenge", help="paper challenges: a goal with rules, scored")
+    ch_sub = ch_cmd.add_subparsers(dest="challenge_command")
+    ch_start = ch_sub.add_parser("start", help="start a challenge on the paper account")
+    ch_start.add_argument("name", help="such as october-swing")
+    ch_start.add_argument("--goal", type=_percent, default=Decimal(5), help="gain to reach, in %%")
+    ch_start.add_argument("--days", type=int, default=30, help="how long it runs")
+    ch_start.add_argument(
+        "--max-drawdown",
+        type=_percent,
+        default=Decimal(5),
+        help="fail past this fall from the high, %% (0: none)",
+    )
+    ch_start.add_argument(
+        "--max-risk",
+        type=_percent,
+        default=Decimal(2),
+        help="most one trade may risk, %% (0: none)",
+    )
+    ch_start.add_argument("--no-stop", action="store_true", help="allow buys without a stop-loss")
+    ch_start.add_argument("--playbook", help="count only trades made with this playbook")
+    ch_status = ch_sub.add_parser("status", help="how a challenge stands (default: running ones)")
+    ch_status.add_argument("name", nargs="?")
+    ch_stop = ch_sub.add_parser("stop", help="end a challenge early; it is scored as it stands")
+    ch_stop.add_argument("name")
+    ch_list = ch_sub.add_parser("list", help="every challenge and how it went")
+    for c in (ch_cmd, ch_start, ch_status, ch_stop, ch_list):
+        desk_flags(c)  # the broker: a start reads its equity, status its equity now
+        c.add_argument("--journal", default=journal_default)
+    ch_cmd.set_defaults(name=None)
     brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
     desk_flags(brief_cmd)
     brief_cmd.add_argument("--journal", default=journal_default)
@@ -4464,8 +4633,20 @@ def main(argv: list[str] | None = None) -> int:
         return run_backtest_cmd(args)
     if args.command == "parse":
         return show_parse(args.text)
-    if args.command in ("signal", "alerts", "run", "jobs", "inbox", "brief", "ui", "notify"):
+    if args.command in (
+        "signal",
+        "alerts",
+        "run",
+        "jobs",
+        "inbox",
+        "brief",
+        "ui",
+        "notify",
+        "challenge",
+    ):
         path = _path(args.journal)
+        if args.command == "challenge":
+            return challenge_command(args, path)
         if args.command == "notify":
             return notify_command(args, path)
         if args.command == "ui":

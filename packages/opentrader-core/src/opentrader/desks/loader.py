@@ -61,6 +61,7 @@ READ_ONLY_TOOLS = frozenset(
         "get_orders",
         "get_risk_limits",
         "get_trade_results",
+        "get_challenge",
         "position_size",
         "risk_reward",
         "backtest",
