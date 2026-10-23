@@ -993,6 +993,31 @@ localhost, so firewall port 11434), or at an `ollama` service you uncomment in t
 user on 127.0.0.1 behind a Caddy on the same machine, with its files in
 `/var/lib/opentrader`; its comments list the setup commands.
 
+## Paper challenges
+
+A challenge is a goal on your paper account with rules to reach it by, so you can practise a
+playbook before real money is on the line:
+
+```bash
+opentrader challenge start october-swing --goal 5 --days 30 --max-drawdown 5 --max-risk 2 --playbook swing
+opentrader challenge          # how the running one stands
+opentrader challenge list     # every challenge and how it went
+```
+
+The defaults are +5% in 30 days, at most a 5% fall from the account's high, at most 2% of the
+starting equity risked on one trade (entry to stop-loss, or an option's whole premium), and a
+stop-loss on every buy (`--no-stop` drops that rule; a limit of 0 drops the others).
+`--playbook` makes every buy go through that playbook. Breaking a rule or falling past the
+drawdown limit fails the challenge at once, the way funded-trader challenges work; reaching
+the goal by the end passes it, and ending short misses it. `opentrader challenge stop NAME`
+ends one early.
+
+Only trades opened during the challenge count, and it is scored from the journal: the closed
+trades, the daily equity snapshots and, while it runs, the paper account's equity now. In the
+web UI it lives under Results → Challenges, with a progress bar, the rules and any breaks, a
+form to start one and the past ones. The agent can read it with its `get_challenge` tool, so
+it knows the rules it is trading under. Challenges are for paper accounts only.
+
 ## Backtesting
 
 Test a strategy on daily history before trusting it with an order. A backtest sizes every
@@ -1125,6 +1150,7 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | `opentrader desks` | Lists installed desks with their roles, models and tools |
 | `opentrader pack` | Share playbooks, skills and desks: `export`, `show`, `install`, `list`, `remove` |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
+| `opentrader challenge` | Paper challenges: `start NAME`, `status`, `stop NAME`, `list` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
 | `opentrader journal --ticket <id>` | Everything recorded for one ticket |
 | `opentrader journal --all` | Also shows each model turn and tool run |

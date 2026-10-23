@@ -1,4 +1,5 @@
-"""A read tool so the agent can answer "how did my trades do" from the journal."""
+"""Read tools so the agent can answer "how did my trades do" and how a paper challenge
+stands, from the journal."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from ..tools.registry import Tier, tool
+from .challenges import Score, challenges, score
 from .results import Summary, Trade, trade_results
 from .sqlite import Journal
 
@@ -87,4 +89,45 @@ def results_tools(
             out["by_desk"] = {name or "none": summary_json(s) for name, s in desks.items()}
         return out
 
-    return [get_trade_results]
+    @tool(Tier.READ)
+    def get_challenge() -> dict:
+        """The paper challenge running now, if any: its goal and rules, and how it stands
+        (return, max drawdown, rule breaks). Keep to its rules when proposing trades on
+        that account; a broken rule fails it at once.
+        """
+        now = clock()
+        every = challenges(journal)
+        running = [c for c in every if not c.over(now)]
+        if not running:
+            last = every[-1] if every else None
+            return {
+                "running": None,
+                "last": None
+                if last is None
+                else {"name": last.name, "result": score(journal, last, now).state},
+            }
+        return {"running": [_challenge_json(score(journal, c, now)) for c in running]}
+
+    return [get_trade_results, get_challenge]
+
+
+def _challenge_json(s: Score) -> dict[str, Any]:
+    c = s.challenge
+    return {
+        "name": c.name,
+        "account": c.account_ref,
+        "state": s.state,
+        "ends": c.ends_at.date().isoformat(),
+        "rules": c.rules(),
+        "starting_equity": _money(c.starting_equity),
+        "equity": _money(s.equity),
+        "return_pct": round(float(s.return_pct), 2),
+        "goal_pct": float(c.goal_pct),
+        "max_drawdown_pct": round(float(s.max_drawdown_pct), 2),
+        "max_drawdown_limit_pct": None if c.max_drawdown_pct is None else float(c.max_drawdown_pct),
+        "max_risk_per_trade_pct": None if c.max_risk_pct is None else float(c.max_risk_pct),
+        "stop_loss_required": c.require_stop,
+        "playbook": c.playbook,
+        "rule_breaks": list(s.breaks),
+        "closed_trades": summary_json(s.trades),
+    }
