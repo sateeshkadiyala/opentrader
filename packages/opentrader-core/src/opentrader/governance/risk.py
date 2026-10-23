@@ -684,7 +684,7 @@ def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     oldest = min((q for q in quotes if q is not None), key=lambda q: _aware(q.ts))
     ts = _aware(oldest.ts)
     minutes = (ctx.now - ts).total_seconds() / 60
-    if minutes > limits.max_quote_age_minutes:
+    if minutes >= limits.max_quote_age_minutes:  # a 15-minute delayed feed is too old
         return CheckResult(
             "quote_age",
             False,

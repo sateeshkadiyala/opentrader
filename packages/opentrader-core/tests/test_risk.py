@@ -229,6 +229,13 @@ def test_old_quotes_block_while_the_market_is_open():
     )
 
 
+def test_a_quote_exactly_at_the_age_limit_is_too_old():
+    # IBKR stamps a delayed quote exactly 15 minutes old; that must not pass the 15 limit
+    delayed = Quote(AAPL, D(100), D(100), D(100), datetime(2026, 10, 15, 15, 45, tzinfo=UTC))
+    assert "15 minutes old" in failures(ctx(quote=delayed))["quote_age"]
+    assert "quote_age" not in failures(ctx(quote=delayed), max_quote_age_minutes=16)
+
+
 def test_quote_age_tightens_and_has_a_hard_cap():
     with pytest.raises(ValueError, match="hard limit"):
         RiskLimits(max_quote_age_minutes=600)
