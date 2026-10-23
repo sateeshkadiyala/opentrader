@@ -1023,12 +1023,14 @@ opentrader challenge list     # every challenge and how it went
 ```
 
 The defaults are +5% in 30 days, at most a 5% fall from the account's high, at most 2% of the
-starting equity risked on one trade (entry to stop-loss, or an option's whole premium), and a
-stop-loss on every buy (`--no-stop` drops that rule; a limit of 0 drops the others).
+starting equity risked on one trade (entry to stop-loss, an option's whole premium, or the
+whole cost of a buy with no stop, as crypto takes none), and a stop-loss on every stock buy
+(`--no-stop` drops that rule; a limit of 0 drops the others). A written put risks its strike
+less the premium; a written call needs the shares to cover it.
 `--playbook` makes every buy go through that playbook. Breaking a rule or falling past the
 drawdown limit fails the challenge at once, the way funded-trader challenges work; reaching
 the goal by the end passes it, and ending short misses it. `opentrader challenge stop NAME`
-ends one early.
+ends one early; a stopped challenge shows as stopped, never passed.
 
 Only trades opened during the challenge count, and it is scored from the journal: the closed
 trades, the daily equity snapshots and, while it runs, the paper account's equity now. In the

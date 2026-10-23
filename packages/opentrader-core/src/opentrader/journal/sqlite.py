@@ -125,6 +125,31 @@ class Journal:
             self._db.commit()
             return event_id
 
+    def record_when(
+        self,
+        kind: str,
+        payload: dict[str, Any] | None,
+        *,
+        account_ref: str | None,
+        allow: Callable[[], bool],
+    ) -> int | None:
+        """Record `kind` only if `allow` passes, in one write-locked transaction like
+        `record_if`, so `allow` can read the journal and no other writer gets in between.
+        Returns the new event's id, or None when `allow` refused; what `allow` raises is
+        raised, with nothing recorded."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if not allow():
+                    self._db.rollback()
+                    return None
+                event_id = self._insert(kind, payload, account_ref, None, None)
+            except BaseException:
+                self._db.rollback()
+                raise
+            self._db.commit()
+            return event_id
+
     def record_order_if(
         self,
         order_id: str,

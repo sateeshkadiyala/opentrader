@@ -95,6 +95,7 @@ from .journal.challenges import (
     Challenge,
     Score,
     challenges,
+    parse_name,
     score,
     start_challenge,
     stop_challenge,
@@ -2208,6 +2209,12 @@ def challenge_command(args: argparse.Namespace, journal_path: str | None) -> int
         print(f"error: {exc}", file=sys.stderr)
         return 2
     every = challenges(journal)
+    if args.name and what == "status":
+        try:
+            args.name = parse_name(args.name)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if what == "list":
         if not every:
             print("no challenges yet; start one with `opentrader challenge start NAME`")
@@ -2287,7 +2294,8 @@ def _challenge_state(s: Score) -> str:
     if s.state == "running":
         days = max(left.days, 0)
         return f"running, {days} day{'s' * (days != 1)} left"
-    return {"passed": "passed", "failed": "failed", "missed": "missed the goal"}[s.state]
+    words = {"passed": "passed", "failed": "failed", "missed": "missed the goal"}
+    return {**words, "stopped": "stopped early"}[s.state]
 
 
 def _print_score(s: Score) -> None:
@@ -4383,16 +4391,26 @@ def main(argv: list[str] | None = None) -> int:
     journal_cmd.add_argument("--ticket", help="show every event for one ticket")
     journal_cmd.add_argument("--all", action="store_true", help="include model turns and tool runs")
 
-    def desk_flags(cmd: argparse.ArgumentParser) -> None:
-        cmd.add_argument("--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
-        cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
-        cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
+    def desk_flags(cmd: argparse.ArgumentParser, *, copy: bool = False) -> None:
+        """`copy`: a subcommand's copy of its parent's flags, with no defaults of its own,
+        so a flag given before the subcommand isn't overwritten."""
+
+        def given(value: Any) -> Any:
+            return argparse.SUPPRESS if copy else value
+
+        cmd.add_argument(
+            "--broker", default=given(os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
+        )
+        cmd.add_argument("--data", default=given(os.environ.get("OPENTRADER_DATA") or None))
+        cmd.add_argument(
+            "--data-dir", default=given(None), help="folder of <SYMBOL>.csv files, for --data csv"
+        )
         cmd.add_argument(
             "--paper-state",
-            default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
+            default=given(os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json"))),
         )
-        cmd.add_argument("--risk", default=risk_default)
-        cmd.add_argument("--reviewer", metavar="MODEL", help=REVIEWER_HELP)
+        cmd.add_argument("--risk", default=given(risk_default))
+        cmd.add_argument("--reviewer", metavar="MODEL", default=given(None), help=REVIEWER_HELP)
 
     signal_cmd = sub.add_parser("signal", help="hand the agent a trade idea to look at")
     signal_cmd.add_argument("side", choices=["buy", "sell"])
@@ -4590,9 +4608,12 @@ def main(argv: list[str] | None = None) -> int:
     ch_stop = ch_sub.add_parser("stop", help="end a challenge early; it is scored as it stands")
     ch_stop.add_argument("name")
     ch_list = ch_sub.add_parser("list", help="every challenge and how it went")
-    for c in (ch_cmd, ch_start, ch_status, ch_stop, ch_list):
-        desk_flags(c)  # the broker: a start reads its equity, status its equity now
-        c.add_argument("--journal", default=journal_default)
+    # the broker: a start reads its equity, status its equity now; before or after the subcommand
+    desk_flags(ch_cmd)
+    ch_cmd.add_argument("--journal", default=journal_default)
+    for c in (ch_start, ch_status, ch_stop, ch_list):
+        desk_flags(c, copy=True)
+        c.add_argument("--journal", default=argparse.SUPPRESS)
     ch_cmd.set_defaults(name=None)
     brief_cmd = sub.add_parser("brief", help="show the morning brief now, or send it")
     desk_flags(brief_cmd)

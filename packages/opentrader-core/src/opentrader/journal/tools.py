@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from ..governance.calendar import MARKET_TZ
 from ..tools.registry import Tier, tool
 from .challenges import Score, challenges, score
 from .results import Summary, Trade, trade_results
@@ -117,8 +118,8 @@ def _challenge_json(s: Score) -> dict[str, Any]:
         "name": c.name,
         "account": c.account_ref,
         "state": s.state,
-        "ends": c.ends_at.date().isoformat(),
-        "rules": c.rules(),
+        "ends": c.ends_at.astimezone(MARKET_TZ).date().isoformat(),
+        "rules": c.rules(MARKET_TZ),
         "starting_equity": _money(c.starting_equity),
         "equity": _money(s.equity),
         "return_pct": round(float(s.return_pct), 2),

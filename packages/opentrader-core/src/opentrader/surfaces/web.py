@@ -2420,9 +2420,10 @@ class WebApp:
         mode = self.broker_mode() if self.broker_mode is not None else None
         if mode != "paper":
             why = "a live account" if mode == "live" else "no broker"
-            return _empty(
-                f"Challenges run on a paper account, and this desk has {why}. Start the UI "
-                "with a paper broker, such as <code>--broker alpaca:paper</code>, to start one."
+            return (
+                f'<div class="empty">Challenges run on a paper account, and this desk has {why}. '
+                "Start the UI with a paper broker, such as <code>--broker alpaca:paper</code>, "
+                "to start one.</div>"
             )
         playbooks = '<option value="">any</option>' + "".join(
             f'<option value="{escape(p)}">{escape(p)}</option>' for p in self.playbooks
@@ -2452,8 +2453,12 @@ equity now.</p>"""
         playbook = form.get("playbook", "").strip() or None
         if playbook is not None and playbook not in self.playbooks:
             return _back(back, "No such playbook.")
+        numbers = "Check the numbers: whole days, percentages 0 to 100."
         try:
             days = int(form.get("days", "").strip())
+        except ValueError:
+            return _back(back, numbers)
+        try:
             goal, drawdown, risk = (
                 Decimal(form.get(k, "").strip().rstrip("%") or "0")
                 for k in ("goal", "max_drawdown", "max_risk")
@@ -2475,7 +2480,7 @@ equity now.</p>"""
             text = str(exc) if isinstance(exc, ValueError) and str(exc)[:1].islower() else ""
             return _back(
                 back,
-                (text or "Check the numbers: whole days, percentages 0 to 100").capitalize() + ".",
+                text.capitalize() + "." if text else numbers,
             )
         return _back(back, f"Started {c.name} from ${c.starting_equity:,.2f}.")
 
@@ -5797,6 +5802,7 @@ _CHALLENGE_WORDS = {
     "passed": "Passed",
     "failed": "Failed",
     "missed": "Missed the goal",
+    "stopped": "Stopped early",
 }
 
 
