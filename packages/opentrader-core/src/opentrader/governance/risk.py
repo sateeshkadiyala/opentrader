@@ -981,7 +981,10 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def _spread_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
-    """A spread's max loss, as a share of equity."""
+    """A spread's max loss, as a share of equity, with what is already at stake in its
+    contracts: long legs held at their value, what the shorts held can still lose, and open
+    spreads on them at their max loss. Otherwise the same spread placed again and again
+    could add up to a position far over the limit."""
     if ctx.reduces():
         return CheckResult("position_size", True, "closes a spread")
     risk, equity = ctx.max_loss, ctx.account.equity
@@ -989,14 +992,34 @@ def _spread_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult("position_size", False, "cannot value the spread")
     if equity <= 0:
         return CheckResult("position_size", False, "cannot size against zero equity")
-    pct = risk / equity * 100
+    legs = {inst.symbol for inst, _, _ in ctx.intent.leg_orders()}
+    current = sum(
+        (_value(p) for p in ctx.positions if p.instrument.symbol in legs and p.quantity > 0),
+        Decimal(0),
+    )
+    pairs, _ = pair_shorts(_holdings(ctx))
+    current += sum((p.collateral for p in pairs if p.short.symbol in legs), Decimal(0))
+    for o in ctx.open_spreads():
+        theirs = o.intent.leg_orders()
+        if not legs & {inst.symbol for inst, _, _ in theirs}:
+            continue
+        if all(not ctx.leg_opens(inst.symbol, side) for inst, side, _ in theirs):
+            continue  # closing a spread
+        try:
+            shape = analyze(o.intent)
+        except ValueError:
+            continue
+        current += shape.max_loss * (o.intent.quantity - o.filled_quantity) / o.intent.quantity
+    pct = (current + risk) / equity * 100
+    also = f", with {_money(current)} already at stake in its contracts" if current else ""
     if pct > limits.max_position_pct:
         return CheckResult(
             "position_size",
             False,
-            f"its max loss would be {pct:.1f}% of equity; the limit is {limits.max_position_pct}%",
+            f"its max loss would be {pct:.1f}% of equity{also}; the limit is "
+            f"{limits.max_position_pct}%",
         )
-    return CheckResult("position_size", True, f"max loss {pct:.1f}% of equity")
+    return CheckResult("position_size", True, f"max loss {pct:.1f}% of equity{also}")
 
 
 def check_open_positions(ctx: RiskContext, limits: RiskLimits) -> CheckResult:

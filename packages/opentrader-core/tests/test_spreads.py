@@ -291,6 +291,25 @@ def test_live_caps_and_buying_power_apply():
     )
 
 
+def test_the_same_spread_again_counts_toward_the_position_limit():
+    # one credit spread risks $830, under 1% of $100,000; a second on the same contracts,
+    # resting or held, would put $1,660 at stake
+    tight = {"max_position_pct": D(1)}
+    assert "position_size" not in failures(context(credit()), **tight)
+    resting = [Order("o1", credit("1.75"), OrderStatus.OPEN)]
+    assert (
+        "already at stake"
+        in failures(context(credit(), open_orders=resting), **tight)["position_size"]
+    )
+    held = [position(P180, -1, "2.95"), position(P170, 1, "1.25")]  # $1,000 wide plus the long
+    assert (
+        "already at stake" in failures(context(credit(), positions=held), **tight)["position_size"]
+    )
+    # a spread on other contracts is a position of its own
+    other = [Order("o1", spread([C210], [C200], "0.50"), OrderStatus.OPEN)]
+    assert "position_size" not in failures(context(credit(), open_orders=other), **tight)
+
+
 def test_a_spread_opens_every_leg_or_closes_every_leg():
     held = [position(C190, 1, "2.00")]  # the 190 call alone
     closes_one = spread([C200], [C190], "1.40")  # sells the 190 call held, opens a short 200
