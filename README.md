@@ -438,7 +438,9 @@ price comes back. A wider gap fills more often but can sell lower.
 - **On a buy**: give it a stop-loss, in the chat or on the pair's order ticket. The buy goes
   first, alone. Once it has filled, opentrader places the stop-limit sell for the coins it
   bought, linked to the buy in the journal, with no second approval: you approved the buy
-  with its stop. A partly filled buy waits until it is done filling. The stop is placed once,
+  with its stop. A partly filled buy waits until it is done filling. A buy that rests (a
+  limit) gets its stop when opentrader next sees it filled: `opentrader run` checks each
+  minute while a stop waits, and a chat checks after every turn. The stop is placed once,
   even across restarts. If it can't be placed (the broker refuses it or can't be reached),
   the journal says so, the Desk shows "has no stop" with an Add stop button, and destinations
   in `[[notify]]` that take `failures` get an alert. It is never tried again on its own, so it

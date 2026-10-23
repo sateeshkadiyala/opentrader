@@ -80,6 +80,15 @@ def _same_price(price: Decimal | None, journaled: Any) -> bool:
         return False
 
 
+def stops_waiting(journal: Journal) -> bool:
+    """Whether a crypto buy's stop-loss is still to be placed: its buy not done filling, or
+    the stop being sent. Only a `sync` that sees the fill places it."""
+    latest: dict[str, Any] = {}
+    for event in journal.events(kind="protective_stop"):
+        latest[event.order_id or ""] = event.payload.get("state")
+    return any(state in ("waiting", "placing") for state in latest.values())
+
+
 def sync_note(order: Order) -> str | None:
     """An order `sync` journaled, in words: what happened to an option at expiry ("AAPL 190
     call exercised: bought 100 AAPL at 190"), else its new status. None for the share order

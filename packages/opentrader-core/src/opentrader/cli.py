@@ -86,6 +86,7 @@ from .governance import (
     StandingRules,
     Ticket,
     is_live_ref,
+    stops_waiting,
     sync_note,
     trade_tools,
 )
@@ -3136,6 +3137,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
             if outbox is not None:
                 outbox.saw(outcomes)
                 notify_pass(args, journal, inbox, config, approvals, calendar, outbox, sync)
+            else:  # no alerts to send, but a crypto buy's stop-loss may wait on its fill
+                check_fills(sync)
             if args.once:
                 return 0
             clock.sleep(max(args.every, 1))
@@ -3172,17 +3175,19 @@ def ui_inbox_url() -> str | None:
 
 def order_sync(
     args: argparse.Namespace, journal: Journal, config: AutomationConfig
-) -> Callable[[], None] | None:
-    """When a destination wants fills, exits or expiries: a call that asks the broker what
-    filled since the last call (stops and targets fill, and options expire, while nobody is
-    watching), at most once a minute. None when no destination wants them."""
-    if not any(n.alerts & {"fills", "exits", "expiries"} for n in config.notifiers):
-        return None
+) -> Callable[[], None]:
+    """A call that asks the broker what filled since the last call, at most once a minute:
+    when a destination wants fills, exits or expiries (stops and targets fill, and options
+    expire, while nobody is watching), and while a crypto buy's stop-loss waits for its buy
+    to fill (the gate places it only once a sync sees the fill). Otherwise it does nothing."""
+    alerts = any(n.alerts & {"fills", "exits", "expiries"} for n in config.notifiers)
     gate: list[OrderGate] = []
     last = [0.0]
 
     def sync() -> None:
         if clock.monotonic() - last[0] < SYNC_EVERY and last[0]:
+            return
+        if not alerts and not stops_waiting(journal):
             return
         last[0] = clock.monotonic()
         if not gate:
@@ -3222,12 +3227,7 @@ def notify_pass(
         outbox = Outbox(journal, inbox, [(config.notify, approvals.notifier)], clock=journal.clock)
     if outbox is None:
         return
-    if sync is not None:
-        try:
-            sync()
-        except Exception as exc:  # the broker being down must not stop the alerts
-            error = safe_error(f"{type(exc).__name__}: {exc}")
-            print(f"{stamp}  couldn't check for fills: {error}", flush=True)
+    check_fills(sync)
     try:
         lines = outbox.run_once()
         lines += outbox.briefs(calendar, lambda: build_brief(args, journal, inbox))
@@ -3235,6 +3235,16 @@ def notify_pass(
         lines = [f"alerts: failed, {safe_error(f'{type(exc).__name__}: {exc}')}"]
     for line in lines:
         print(f"{stamp}  {line}", flush=True)
+
+
+def check_fills(sync: Callable[[], None] | None) -> None:
+    if sync is None:
+        return
+    try:
+        sync()
+    except Exception as exc:  # the broker being down must not stop the run
+        error = safe_error(f"{type(exc).__name__}: {exc}")
+        print(f"{datetime.now():%H:%M:%S}  couldn't check for fills: {error}", flush=True)
 
 
 def list_jobs(config_path: str, journal_path: str | None) -> int:

@@ -465,3 +465,58 @@ def test_challenges_measure_a_crypto_stop_to_its_limit():
     assert "risked 1.1%" in broke
     gate.propose(intent("buy", "0.01"))  # no stop: the whole $600.05 counts
     assert any("risked 0.6%" in b for b in score(journal, c, NOW).breaks)
+
+
+# -- the run loop -----------------------------------------------------------------------------
+
+
+def test_the_run_loop_syncs_while_a_crypto_stop_waits_for_its_fill(monkeypatch, tmp_path):
+    """The gate places a crypto buy's stop only once a sync sees the buy filled, so the run
+    loop syncs while one waits, even with no destination that wants fill alerts."""
+    import argparse
+
+    from opentrader import cli
+    from opentrader.triggers import AutomationConfig, runner
+
+    opened, synced = [], []
+
+    class Gate:
+        def __init__(self, *args):
+            pass
+
+        def sync(self):
+            synced.append(1)
+
+    def open_connectors(*args, **kw):
+        opened.append(1)
+        return "data", "broker"
+
+    now = [1000.0]
+    monkeypatch.setattr(cli, "open_connectors", open_connectors)
+    monkeypatch.setattr(cli, "OrderGate", Gate)
+    monkeypatch.setattr(cli.clock, "monotonic", lambda: now[0])
+    args = argparse.Namespace(data=None, data_dir=None, paper_state=None, broker="alpaca:paper")
+    journal = Journal(clock=lambda: NOW)
+    sync = cli.order_sync(args, journal, AutomationConfig.from_mapping({}))
+    sync()
+    assert opened == [] and synced == []  # nothing waits: the broker isn't even opened
+    plan = {"state": "waiting", "symbol": "BTC/USD", "stop_price": "57000"}
+    journal.record("protective_stop", plan, account_ref="alpaca:paper", order_id="buy-1")
+    now[0] += cli.SYNC_EVERY + 1
+    sync()
+    assert synced == [1]
+    placed = {**plan, "state": "placed"}
+    journal.record("protective_stop", placed, account_ref="alpaca:paper", order_id="buy-1")
+    now[0] += cli.SYNC_EVERY + 1
+    sync()
+    assert synced == [1]
+
+    # and `opentrader run` calls it with no [[notify]] at all
+    calls = []
+    monkeypatch.setattr(cli, "order_sync", lambda *a: lambda: calls.append(1))
+    monkeypatch.setattr(runner.Automation, "run_once", lambda self: [])
+    config = str(tmp_path / "none.toml")
+    path = str(tmp_path / "journal.db")
+    argv = ["run", "--once", "--config", config, "--journal", path, "--paper-state", ""]
+    assert cli.main(argv) == 0
+    assert calls == [1]
