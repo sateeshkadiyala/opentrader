@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from ..core.models import Signal
+from ..core.models import AssetClass, Signal
 from ..core.ports import SignalSource
 from ..governance.calendar import MarketCalendar
 from ..governance.tools import GATE_APPROVED
@@ -55,7 +55,11 @@ class Automation:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         feeds: Sequence[tuple[Source, SignalSource]] = (),
         on_signal: Callable[[Signal], None] | None = None,
+        asset_classes: frozenset[AssetClass] | None = None,
     ) -> None:
+        """`asset_classes` are risk.toml's, when known: a signal for any other kind of
+        instrument is still handed to the agent, told that the risk checks refuse it."""
+        self.asset_classes = asset_classes
         self.feeds = list(feeds)
         self.on_signal = on_signal
         self.journal = journal
@@ -79,7 +83,10 @@ class Automation:
                 outcomes.append(RunOutcome(origin, tuple(queued), "", error))
                 continue
             outcome = self._run(
-                self.config.signal_playbook, self.config.signal_model, origin, signal_prompt(signal)
+                self.config.signal_playbook,
+                self.config.signal_model,
+                origin,
+                signal_prompt(signal, self.asset_classes),
             )
             if outcome.error and outcome.tickets:
                 # It failed after queuing a ticket: retrying would queue the same trade again.
@@ -122,7 +129,7 @@ class Automation:
             for message in messages:
                 if not source.accepts(message.chat_id, message.author_handle):
                     continue
-                call = parse_call(message.text)
+                call = parse_call(message.text, message.ts, crypto=source.crypto)
                 if call is None:
                     continue
                 signal = message_signal(message, call)

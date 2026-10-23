@@ -10,6 +10,8 @@ Only a hash of each secret is kept, in the journal with the rest of the alert's 
 the secret is shown once when the alert is added. A body is accepted only for a known, live
 alert with the right secret, only for the alert's symbols if it has any, and its free text is
 kept as the signal's untrusted raw text. The secret never reaches the signal or the model.
+The ticker may be a stock, a US dollar crypto pair (BTCUSD, BTC/USD) or an option contract
+(its OCC symbol, or TradingView's AAPL261120C190.0); `webhook_symbol` says which forms.
 
 ```json
 {"alert": "nvda-breakout", "secret": "...", "ticker": "{{ticker}}", "action": "buy",
@@ -31,14 +33,17 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ..core.models import Instrument, Side, Signal
+from ..core.crypto import crypto_pair
+from ..core.models import OptionRight, Side, Signal
+from ..core.options import is_option_symbol, occ_symbol, parse_occ, resolve_instrument
 from ..journal import Journal
+from .chat import COINS
 from .signals import SignalQueue
 
 WEBHOOK_PATH = "/tradingview"
@@ -49,10 +54,21 @@ TIMEOUT = 10  # seconds a client may take to send its request
 MAX_PRICE = Decimal(1_000_000)
 PRICE = re.compile(r"^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)$")  # plain decimals, no 1_000 or 1e9
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
-SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")  # a stock ticker
 SIDES = {"buy": Side.BUY, "long": Side.BUY, "sell": Side.SELL, "short": Side.SELL}
 # TradingView prefixes the exchange ("NASDAQ:NVDA") in some placeholders; keep the ticker.
-EXCHANGE_PREFIX = re.compile(r"^[A-Z_]+:")
+EXCHANGE_PREFIX = re.compile(r"^([A-Z_]+):")
+# Exchanges whose tickers are crypto pairs run together: BINANCE:BTCUSDT, COINBASE:SOLUSD.
+CRYPTO_EXCHANGES = frozenset(
+    "BINANCE BINANCEUS COINBASE KRAKEN BITSTAMP GEMINI BYBIT OKX BITFINEX KUCOIN BITGET MEXC "
+    "CRYPTO CRYPTOCAP".split()
+)
+# TradingView's own name for an option contract: AAPL261120C190.0 (the strike in dollars)
+TV_OPTION = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{1,5}(?:\.\d{1,3})?)$")
+PAIR = re.compile(r"^([A-Z][A-Z0-9]{1,9})[/-]([A-Z]{3,4})$")
+# Quotes a pair may be in. Only US dollar pairs are traded, so the rest are refused, never
+# read as dollars: a USDT price is not a dollar price, and the broker trades BTC/USD.
+QUOTES = ("USDT", "USDC", "BUSD", "DAI", "USD", "EUR", "GBP", "BTC", "ETH")
 
 
 class AlertError(ValueError):
@@ -85,9 +101,10 @@ class Alerts:
             )
         if name in self._live():
             raise ValueError(f"alert {name} already exists; revoke it first to get a new secret")
-        bad = sorted(s for s in symbols if not SYMBOL.match(s))
-        if bad:
-            raise ValueError(f"not a ticker: {', '.join(bad)}")
+        try:
+            symbols = frozenset(webhook_symbol(s) for s in symbols)
+        except AlertError as exc:
+            raise ValueError(str(exc)) from None
         secret = secrets.token_urlsafe(24)
         self.journal.record(
             "tv_alert_added",
@@ -145,10 +162,7 @@ def parse_alert(body: bytes, alerts: Alerts, now: datetime) -> Signal:
     alert = alerts.verify(name, secret)
     if alert is None:
         raise AlertError("unknown alert or wrong secret", 401)
-    ticker = str(data.get("ticker") or data.get("symbol") or "").strip().upper()
-    ticker = EXCHANGE_PREFIX.sub("", ticker)
-    if not SYMBOL.match(ticker):
-        raise AlertError(f"not a ticker: {ticker[:20]!r}")
+    ticker = webhook_symbol(str(data.get("ticker") or data.get("symbol") or ""))
     if alert.symbols and ticker not in alert.symbols:
         raise AlertError(f"alert {name} is only for {', '.join(sorted(alert.symbols))}")
     action = str(data.get("action") or "").strip().lower()
@@ -169,7 +183,7 @@ def parse_alert(body: bytes, alerts: Alerts, now: datetime) -> Signal:
     return Signal(
         signal_id,
         f"tradingview:{name}",
-        Instrument(ticker),
+        resolve_instrument(ticker),
         side,
         now,
         entry,
@@ -178,6 +192,56 @@ def parse_alert(body: bytes, alerts: Alerts, now: datetime) -> Signal:
         None,
         raw,
     )
+
+
+def webhook_symbol(raw: str) -> str:
+    """The symbol a TradingView ticker names, as signals spell it: NVDA, an OCC option symbol
+    (AAPL261120C00190000, also from TradingView's AAPL261120C190.0) or a crypto pair
+    (BTC/USD, from BTCUSD, BTC-USD or COINBASE:BTCUSD). Raises AlertError for anything
+    else, and for a pair quoted in anything but dollars (BINANCE:BTCUSDT)."""
+    text = raw.strip().upper()[:40]
+    m = EXCHANGE_PREFIX.match(text)
+    exchange = m.group(1) if m else ""
+    ticker = text[m.end() :] if m else text
+    if is_option_symbol(ticker):
+        try:
+            parse_occ(ticker)
+        except ValueError as exc:
+            raise AlertError(str(exc)) from None
+        return ticker
+    if m := TV_OPTION.match(ticker):
+        root, yy, mm, dd, right, strike = m.groups()
+        try:
+            expiry = date(2000 + int(yy), int(mm), int(dd))
+            kind = OptionRight.CALL if right == "C" else OptionRight.PUT
+            return occ_symbol(root, expiry, kind, Decimal(strike))
+        except (ValueError, InvalidOperation):
+            raise AlertError(f"not a valid option contract: {ticker[:21]!r}") from None
+    if m := PAIR.match(ticker):
+        base, quote = m.groups()
+        if quote in QUOTES:
+            return _usd_pair(base, quote, ticker)
+    crypto = exchange in CRYPTO_EXCHANGES
+    for quote in QUOTES:
+        base = ticker.removesuffix(quote)
+        if base != ticker and 2 <= len(base) <= 10 and (crypto or base in COINS):
+            return _usd_pair(base, quote, ticker)
+    if crypto:
+        raise AlertError(f"not a US dollar crypto pair: {ticker[:20]!r}")
+    if not SYMBOL.match(ticker):
+        raise AlertError(f"not a ticker: {ticker[:20]!r}")
+    return ticker
+
+
+def _usd_pair(base: str, quote: str, ticker: str) -> str:
+    if quote != "USD":
+        raise AlertError(
+            f"{ticker[:20]} is quoted in {quote}; only US dollar pairs are traded, so send "
+            f"the {base}USD chart's alerts (or the ticker {base}/USD)"
+        )
+    if not base.isalnum() or not base[0].isalpha():
+        raise AlertError(f"not a crypto pair: {ticker[:20]!r}")
+    return crypto_pair(f"{base}/USD")
 
 
 def _price(data: dict[str, Any], *keys: str) -> Decimal | None:

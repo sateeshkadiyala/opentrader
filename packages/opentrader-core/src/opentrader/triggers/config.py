@@ -15,6 +15,7 @@ token_budget = 200000       # per signal or job, so one runaway run can't spend 
 ref = "telegram:main"       # a connector added with `opentrader connect`
 chats = ["-1001234567890"]  # only these chats or channels are read
 authors = ["@caller"]       # optional: only these usernames or numeric user ids
+crypto = true               # optional: a bare $BTC or ETH here is the coin, not a stock
 
 [[notify]]                  # where alerts and the morning brief go; repeat for each
 ref = "telegram:main"       # a Telegram bot connector
@@ -102,6 +103,7 @@ class Source:
     ref: str
     chats: frozenset[str]
     authors: frozenset[str] = frozenset()  # usernames or user ids; empty reads everyone
+    crypto: bool = False  # a crypto group: a bare coin ticker ($BTC, ETH) means the coin
 
     def accepts(self, chat_id: str, author_handle: str | None) -> bool:
         """`author_handle` is the poster's username or id as the app gives it, never a
@@ -285,7 +287,7 @@ def _job(raw: Any) -> Job:
 def _source(raw: Any) -> Source:
     if not isinstance(raw, Mapping):
         raise ValueError("each [[sources]] entry must be a table")
-    unknown = set(raw) - {"ref", "chats", "authors"}
+    unknown = set(raw) - {"ref", "chats", "authors", "crypto"}
     if unknown:
         raise ValueError(f"unknown source settings: {', '.join(sorted(unknown))}")
     ref = raw.get("ref")
@@ -295,7 +297,10 @@ def _source(raw: Any) -> Source:
     if not chats:
         raise ValueError(f"source {ref} needs the chats to read, so it never reads them all")
     authors = _names(raw.get("authors", []), f"source {ref}: authors")
-    return Source(ref, frozenset(chats), frozenset(a.lower().lstrip("@") for a in authors))
+    crypto = raw.get("crypto", False)
+    if not isinstance(crypto, bool):
+        raise ValueError(f"source {ref}: crypto must be true or false")
+    return Source(ref, frozenset(chats), frozenset(a.lower().lstrip("@") for a in authors), crypto)
 
 
 def _names(value: Any, what: str) -> list[str]:
