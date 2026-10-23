@@ -180,7 +180,12 @@ def test_a_long_call_in_the_money_buys_the_shares_at_the_strike():
 
 @pytest.mark.parametrize(
     ("close", "kind"),
-    [("190.01", "option_exercise"), ("190.009", "option_expired"), ("185", "option_expired")],
+    [
+        ("190.01", "option_exercise"),
+        ("190.004", "option_expired"),
+        ("185", "option_expired"),
+        ("190.009995", "option_exercise"),  # a feed's float noise for 190.01: to the cent
+    ],
 )
 def test_a_cent_in_the_money_is_exercised_and_less_expires(close, kind):
     broker, data, clock = paper()
@@ -196,6 +201,19 @@ def test_a_cent_in_the_money_is_exercised_and_less_expires(close, kind):
         assert held(broker) == {"AAPL": 100}
 
 
+def test_a_contract_past_its_expiry_close_takes_no_new_orders():
+    broker, data, clock = paper()
+    submit(broker, Side.BUY, 1, C190)
+    data.closes[("AAPL", EXPIRY)] = D(195)
+    clock.now = AFTER_CLOSE
+    for side in (Side.SELL, Side.BUY):  # not closed or opened at the quote left at the close
+        intent = OrderIntent("paper:main", resolve_instrument(C190), side, D(1))
+        order = broker.submit(issue(intent, Approval("user:test", AFTER_CLOSE, ())))
+        assert order.status is OrderStatus.REJECTED
+        assert "stopped trading" in order.broker_payload["reason"]
+    assert held(broker) == {"AAPL": 100}  # exercised, as it would have been
+
+
 def test_without_a_close_the_last_price_settles_it():
     broker, data, clock = paper()
     submit(broker, Side.BUY, 1, C190)
@@ -204,6 +222,26 @@ def test_without_a_close_the_last_price_settles_it():
     broker.account()
     (event,) = events(broker)
     assert event["kind"] == "option_expired" and event["settlement_price"] == "189"
+
+
+def test_a_close_from_csv_files_is_the_expiry_days_not_the_next_days(tmp_path):
+    from opentrader.builtin.csvdata import CsvMarketData
+
+    # CSV bars are stamped at midnight UTC: the evening before in New York
+    (tmp_path / "AAPL.csv").write_text(
+        "date,open,high,low,close,volume\n"
+        "2026-11-17,190,190,190,190,1\n"
+        "2026-11-18,195,195,195,195,1\n"
+        "2026-11-19,185,185,185,185,1\n"
+    )
+    weekly = "AAPL261118C00190000"  # a Wednesday expiry
+    broker, data, clock = paper(**{weekly: "2.50"})
+    data.bars = CsvMarketData(tmp_path).bars
+    submit(broker, Side.BUY, 1, weekly)
+    data.prices["AAPL"] = D(185)
+    clock.now = AFTER_CLOSE
+    (event,) = events(broker)
+    assert event["settlement_price"] == "195" and event["kind"] == "option_exercise"
 
 
 def test_a_long_put_sells_the_shares_held_and_settles_in_cash_without_them():
@@ -276,6 +314,19 @@ def test_shares_that_cant_be_paid_for_settle_in_cash():
     assert held(broker) == {} and broker.cash == cash + 2 * 500
     (event,) = events(broker)
     assert event["settled"] == "cash" and "not enough cash" in event["message"]
+
+
+def test_cash_set_aside_for_a_later_put_cant_pay_for_the_shares():
+    later = "AAPL261218P00180000"  # written, so 18000 stays set aside after this expiry
+    broker, data, clock = paper(cash="30000", **{later: "5"})
+    submit(broker, Side.SELL, 1, later)
+    submit(broker, Side.BUY, 1, C190)
+    cash = broker.cash
+    expire(broker, data, clock, 195)  # 19000 for the shares: only 12000 or so is free
+    assert held(broker) == {later: -1} and broker.cash == cash + 500
+    (event,) = events(broker)
+    assert event["settled"] == "cash" and "not enough cash" in event["message"]
+    assert broker.account().buying_power >= 0
 
 
 @pytest.mark.parametrize(

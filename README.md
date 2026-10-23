@@ -339,7 +339,7 @@ New York time, 1 p.m. on an early-close day) is settled the next time the accoun
 against the stock's close that day (its daily bar; the last price when the feed has none).
 It follows OCC's rule: a contract $0.01 or more in the money is exercised, anything less
 expires worthless. There is no setting to stop it, so close a contract before the bell if
-you don't want the shares.
+you don't want the shares: after it, the paper broker takes no orders on the contract.
 
 | Held at expiry, in the money | What happens |
 | --- | --- |
@@ -353,7 +353,8 @@ money on both legs nets out: a 190/200 call spread with the stock at 205 buys 10
 delivers them at 200. The paper broker never sells short, so a put exercised without the
 shares, or a written call whose shares aren't there (a spread's short leg left uncovered when
 the long one ended out of the money), settles in cash at its intrinsic value instead; so does
-everything on a stock whose shares the cash can't pay for. Each contract settled is journaled
+everything on a stock whose shares the cash can't pay for (cash set aside for puts and spreads
+you still hold doesn't count). Each contract settled is journaled
 as `option_exercise`, `option_assignment` or `option_expired`, with the fills, and shown on
 the desk and in the journal ("AAPL 190 call exercised: bought 100 AAPL at 190"); the
 `expiries` alert sends it. Results score an exercised or assigned contract at its intrinsic
