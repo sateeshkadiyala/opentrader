@@ -50,6 +50,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..backtest import STRATEGIES, BacktestError, BacktestStore, journal_signals, symbols_from
+from ..core.crypto import QUANTITY_STEP, floor_quantity
 from ..core.models import (
     Account,
     AssetClass,
@@ -81,7 +82,7 @@ from ..desks.loader import DeskLibrary, load_desks
 from ..governance import riskfile
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import LiveAccounts, is_live_ref
-from ..governance.risk import HARD_LIMITS, REVIEWER_KEYS, RiskLimits
+from ..governance.risk import HARD_LIMITS, MAX_CRYPTO_STOP_LIMIT_PCT, REVIEWER_KEYS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
 from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
@@ -104,7 +105,16 @@ from ..triggers.inbox import Inbox, InboxItem
 from ..triggers.notify import PlaceTicket
 from ..triggers.signals import SignalQueue, manual_signal
 from .charts import pnl_calendar, responsive_chart, sparkline
-from .chat import ChatState, ChatSummary, Entry, WebChat, missing_key, order_card, shorten
+from .chat import (
+    ChatState,
+    ChatSummary,
+    Entry,
+    WebChat,
+    missing_key,
+    order_card,
+    redact,
+    shorten,
+)
 from .markdown import render as markdown
 from .mcp_ui import McpPanel, ServerView
 from .remote import RemoteAuth, Session
@@ -1411,6 +1421,7 @@ class WebApp:
             parts.append(f'<p class="bad">No account: {escape(snap.error or "no broker")}</p>')
         else:
             parts.append(self._tiles(snap, now))
+            parts.append(self._stops_not_placed(snap, now))
             parts.append("<h2>Positions</h2>")
             trade = self.trading is not None
             parts.append(
@@ -1433,6 +1444,35 @@ class WebApp:
             f'{_signed(month.pnl)}. <a href="/report">Results</a></p>'
         )
         return "Desk", "\n".join(parts)
+
+    def _stops_not_placed(self, snap: Snapshot, now: datetime) -> str:
+        """A warning for each crypto buy whose stop-loss the gate couldn't place, while the
+        coins are still held with no stop."""
+        held = {p.instrument.symbol for p in snap.positions if p.quantity > 0}
+        stopped = {
+            o.intent.instrument.symbol
+            for o in snap.open_orders
+            if o.intent.side is Side.SELL and o.intent.stop_price is not None
+        }
+        latest: dict[str, JournalEvent] = {}
+        for e in self.journal.events(kind="protective_stop", since=now - timedelta(days=30)):
+            latest[e.order_id or ""] = e
+        out = []
+        for e in latest.values():
+            p = e.payload
+            symbol = str(p.get("symbol", ""))
+            if p.get("state") != "failed" or symbol not in held or symbol in stopped:
+                continue
+            error = shorten(redact(str(p.get("error") or "no reason given")), 200)
+            page = f"/symbol?s={quote(symbol)}&amp;exit=stop#exit"
+            out.append(
+                f'<div class="card confirm" role="alert"><p><strong>{escape(symbol)} has no '
+                f"stop.</strong> Its buy filled, but its stop-loss (a stop-limit sell, stop "
+                f"{escape(str(p.get('stop_price')))}, limit {escape(str(p.get('limit_price')))}) "
+                f"wasn't placed: {escape(error)}</p>"
+                f'<a class="btn" href="{page}">Add stop</a></div>'
+            )
+        return "".join(out)
 
     def _expiries(self) -> str:
         """Options exercised, assigned or expired in the last week, newest first ("" when
@@ -1580,10 +1620,16 @@ class WebApp:
         if self.backtest is not None:
             parts.append(f'<p><a href="/backtest?s={symbol}">Backtest {symbol}</a></p>')
         trading = self.trading if snap.account is not None else None
-        stock = resolve_instrument(symbol).asset_class is AssetClass.EQUITY
-        if trading is not None and stock:
+        asset = resolve_instrument(symbol).asset_class
+        stock = asset is AssetClass.EQUITY
+        # crypto's stop-limit gap, from risk.toml: the ticket and the stop form say it
+        pct = None
+        if trading is not None and asset is AssetClass.CRYPTO:
+            pct = trading.crypto_stop_limit_pct()
+        tradable = stock or pct is not None
+        if trading is not None and tradable:
             typed = draft.form if draft is not None and draft.kind == "order" else {}
-            parts.append(_trade_form(symbol, typed))
+            parts.append(_trade_form(symbol, typed, pct))
         parts.append("<h2>Position</h2>")
         if position is None:
             parts.append(_empty(f"You don't hold {symbol}."))
@@ -1609,8 +1655,8 @@ class WebApp:
                     f'<button class="danger">Yes, close {symbol}</button></form> '
                     f'<a href="/symbol?s={symbol}">Keep it</a></div>'
                 )
-            if trading is not None and position.quantity > 0 and stock:
-                parts.append(self._exit_part(symbol, position, snap, query, draft))
+            if trading is not None and position.quantity > 0 and tradable:
+                parts.append(self._exit_part(symbol, position, snap, query, draft, pct))
         if listed:
             parts.append("<h2>Open orders</h2>")
             changes = _changeable(snap) if trading is not None else {}
@@ -1639,16 +1685,18 @@ class WebApp:
         snap: Snapshot,
         query: dict[str, str],
         draft: Draft | None,
+        crypto_pct: Decimal | None = None,
     ) -> str:
         """Add stop / Add target for a long position without one, and the form for a new or
-        changed stop or target (from those links, Change on an open order, or a review)."""
+        changed stop or target (from those links, Change on an open order, or a review).
+        `crypto_pct`: for coins, how far below its stop a stop-limit's limit goes."""
         exits = _exit_orders(snap, symbol)
-        has = {"stop": OrderType.STOP, "target": OrderType.LIMIT}
+        has = {"stop": _STOPS, "target": (OrderType.LIMIT,)}
         links = [
             f'<a class="btn" href="/symbol?s={quote(symbol)}&amp;exit={what}#exit">Add {what}</a>'
-            for what, kind in has.items()
+            for what, kinds in has.items()
             # a target would have to cancel the stop for its shares; that is never offered
-            if not any(o.intent.order_type in (kind, OrderType.STOP) for o in exits)
+            if not any(o.intent.order_type in (*kinds, *_STOPS) for o in exits)
         ]
         typed: dict[str, str] = {}
         if draft is not None and draft.kind == "exit":
@@ -1659,8 +1707,8 @@ class WebApp:
             return out
         order_id = typed.get("order") if typed else query.get("order", "")
         old = next((o for o in exits if o.order_id == order_id), None)
-        quantity = _remaining(old) if old is not None else position.quantity
-        return out + _exit_card(symbol, what, old, quantity, typed)
+        quantity = _remaining(old) if old is not None else _exit_quantity(position)
+        return out + _exit_card(symbol, what, old, quantity, typed, crypto_pct)
 
     def _options_part(
         self, symbol: str, snap: Snapshot, query: dict[str, str], draft: Draft | None
@@ -4766,18 +4814,34 @@ def _shares(text: str | None, what: str = "Shares") -> Decimal | None:
     return Decimal(int(text))
 
 
+def _coins(text: str | None) -> Decimal | None:
+    """A crypto quantity: a fraction such as 0.015, to QUANTITY_STEP."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"\d{1,9}(\.\d{1,12})?|\.\d{1,12}", text):
+        raise ValueError(f"Coins is a number, such as 0.015, not {text!r}.")
+    value = Decimal(text)
+    if value <= 0 or value != floor_quantity(value):
+        raise ValueError(f"Coins is more than 0, to {QUANTITY_STEP} at most, not {text}.")
+    return value
+
+
 def _order_form(symbol: str, account: str, form: dict[str, str]) -> tuple[OrderIntent, Any]:
     """The order ticket's fields as the intent `propose_order` would build, and the $ at
-    risk to size it by (None: sized in shares)."""
-    if resolve_instrument(symbol).asset_class is not AssetClass.EQUITY:
-        raise ValueError("The order ticket is for stocks; ask the agent for crypto.")
+    risk to size it by (None: sized in shares or coins)."""
+    asset = resolve_instrument(symbol).asset_class
+    if asset not in _EXITS_ON:
+        raise ValueError("The order ticket is for stocks and crypto pairs.")
+    crypto = asset is AssetClass.CRYPTO
     side = form.get("side", "")
     if side not in ("buy", "sell"):
         raise ValueError("Pick buy or sell.")
-    quantity = _shares(form.get("quantity"))
+    quantity = _coins(form.get("quantity")) if crypto else _shares(form.get("quantity"))
     risk = _price(form.get("risk"))
     if (quantity is None) == (risk is None):
-        raise ValueError("Give the number of shares or the $ to risk at the stop, not both.")
+        units = "coins" if crypto else "shares"
+        raise ValueError(f"Give the number of {units} or the $ to risk at the stop, not both.")
     kind = form.get("order_type", "market")
     if kind not in ("market", "limit"):
         raise ValueError("The order type is market or limit.")
@@ -4787,6 +4851,12 @@ def _order_form(symbol: str, account: str, form: dict[str, str]) -> tuple[OrderI
     if kind == "market" and limit is not None:
         raise ValueError("A market order takes no limit price; pick Limit to use one.")
     stop, target = _price(form.get("stop_loss")), _price(form.get("take_profit"))
+    if crypto and target:
+        raise ValueError(
+            "Crypto takes no target: there are no one-cancels-other orders for crypto, so a "
+            "target and the stop would each hold the same coins. Sell at your target later "
+            "with a limit order."
+        )
     if side == "sell" and (stop or target):
         raise ValueError(
             "A stop-loss and target go with a buy. To protect shares you hold, use Add stop "
@@ -4819,15 +4889,29 @@ def _order_form(symbol: str, account: str, form: dict[str, str]) -> tuple[OrderI
     return intent, risk
 
 
+# a stop as the broker holds it: a crypto stop is a stop-limit sell
+_STOPS = (OrderType.STOP, OrderType.STOP_LIMIT)
+# positions the web UI adds and changes stops and targets for
+_EXITS_ON = (AssetClass.EQUITY, AssetClass.CRYPTO)
+
+
 def _exit_orders(snap: Snapshot, symbol: str) -> list[Order]:
-    """Open orders that sell shares of a long `symbol` position: its stops and targets."""
+    """Open orders that sell shares or coins of a long `symbol` position: its stops (a
+    crypto stop is a stop-limit) and targets."""
     return [
         o
         for o in snap.open_orders
         if o.intent.instrument.symbol == symbol
         and o.intent.side is Side.SELL
-        and o.intent.order_type in (OrderType.STOP, OrderType.LIMIT)
+        and o.intent.order_type in (*_STOPS, OrderType.LIMIT)
     ]
+
+
+def _exit_quantity(position: Position) -> Decimal:
+    """What a new stop or target sells: the whole position, coins cut to QUANTITY_STEP."""
+    if position.instrument.asset_class is AssetClass.CRYPTO:
+        return floor_quantity(position.quantity)
+    return position.quantity
 
 
 def _remaining(o: Order) -> Decimal:
@@ -4848,8 +4932,10 @@ def _exit_form(
     )
     if position is None:
         raise ValueError(f"You hold no {symbol} to protect.")
-    if position.quantity < 0 or position.instrument.asset_class is not AssetClass.EQUITY:
-        raise ValueError("Stops and targets here are for shares you hold, not shorts or coins.")
+    if position.quantity < 0 or position.instrument.asset_class not in _EXITS_ON:
+        raise ValueError(
+            "Stops and targets here are for shares or coins you hold, not shorts or options."
+        )
     what = form.get("what", "")
     if what not in ("stop", "target"):
         raise ValueError("Pick a stop or a target.")
@@ -4868,7 +4954,7 @@ def _exit_form(
         raise ValueError(
             f"A target sells above the price ({last:,.2f}); at {price} it would sell at once."
         )
-    quantity = _remaining(old) if old is not None else position.quantity
+    quantity = _remaining(old) if old is not None else _exit_quantity(position)
     cancels = [old] if old is not None else []
     others = [o for o in exits if o is not old]
     held: dict[str, Decimal] = {}
@@ -4877,7 +4963,7 @@ def _exit_form(
         held[group] = max(held.get(group, Decimal(0)), _remaining(o))
     replaced = ""
     if others and quantity > position.quantity - sum(held.values(), Decimal(0)):
-        if what == "target" and any(o.intent.order_type is OrderType.STOP for o in others):
+        if what == "target" and any(o.intent.order_type in _STOPS for o in others):
             # a target never takes the place of a stop: the downside stays covered
             raise ValueError(
                 "The position's stop holds these shares, and a broker keeps each share for "
@@ -4944,7 +5030,9 @@ def _order_brief(o: Order) -> str:
     """An open order in a few words: "sell 4 ABC stop 9"."""
     i = o.intent
     how = (
-        f"stop {i.stop_price}"
+        f"stop {i.stop_price} limit {i.limit_price}"
+        if i.stop_price is not None and i.limit_price is not None
+        else f"stop {i.stop_price}"
         if i.stop_price is not None
         else limit_words(i)
         if i.limit_price is not None
@@ -4986,9 +5074,18 @@ def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -
         equity=p.equity,
         review=t.review,
     )
-    if i.order_type is OrderType.STOP and i.stop_price is not None and t.ref_price is not None:
-        # a protective stop: what the shares lose from here if it fills
-        loss = max(t.ref_price - i.stop_price, Decimal(0)) * i.quantity
+    if i.order_type in _STOPS and i.stop_price is not None and t.ref_price is not None:
+        # a protective stop: what the shares lose from here if it fills (a stop-limit at
+        # worst at its limit)
+        worst = i.limit_price if i.order_type is OrderType.STOP_LIMIT else i.stop_price
+        assert worst is not None
+        loss = max(t.ref_price - worst, Decimal(0)) * i.quantity
+        card["risk"] = _money(loss)
+        if p.equity:
+            card["risk_pct"] = f"{loss / p.equity:.2%} of equity"
+    elif t.stop_exit is not None and t.est_price is not None and t.stop_exit != i.stop_loss:
+        # a crypto buy's stop-loss is a stop-limit: measured to its limit, as the checks do
+        loss = max(t.est_price - t.stop_exit, Decimal(0)) * i.quantity
         card["risk"] = _money(loss)
         if p.equity:
             card["risk_pct"] = f"{loss / p.equity:.2%} of equity"
@@ -5017,6 +5114,15 @@ def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -
             "unprotected.</p></div>"
         )
     note = f'<p class="muted">{escape(p.note)}</p>' if p.note else ""
+    crypto_stop = i.order_type is OrderType.STOP_LIMIT and i.limit_price is not None
+    if i.instrument.asset_class is AssetClass.CRYPTO and (crypto_stop or t.stop_exit):
+        stop, limit = (i.stop_price, i.limit_price) if crypto_stop else (i.stop_loss, t.stop_exit)
+        when = "" if crypto_stop else " It is placed once the buy fills, with no second approval."
+        note += (
+            f'<p class="warn">The stop is a stop-limit sell (crypto takes no plain stops): '
+            f"when the price falls to {stop}, a sell limit at {limit} is placed. In a fast drop "
+            f"past {limit} it may not fill, and the coins stay unsold.{when}</p>"
+        )
     banner = f'<div class="live">LIVE: real money in {escape(i.account_ref)}</div>' if live else ""
     if failures:
         change = "on its page" if inbox else "below"
@@ -5064,9 +5170,11 @@ def _chosen(typed: dict[str, str], name: str, value: str, default: str) -> str:
     return " selected" if typed.get(name, default) == value else ""
 
 
-def _trade_form(symbol: str, typed: dict[str, str]) -> str:
+def _trade_form(symbol: str, typed: dict[str, str], crypto_pct: Decimal | None = None) -> str:
     """The order ticket: buy or sell, shares or $ at risk, market or limit, a stop-loss and
-    a target for a buy, time in force. It goes to a review, never straight to the broker."""
+    a target for a buy, time in force. It goes to a review, never straight to the broker.
+    With `crypto_pct` it is a crypto pair's: coins in fractions, a stop-loss placed as a
+    stop-limit that far below it, no target, always good until cancelled."""
 
     def v(name: str) -> str:
         return escape(typed.get(name, ""))
@@ -5086,6 +5194,36 @@ def _trade_form(symbol: str, typed: dict[str, str]) -> str:
         "order_type", "limit", "Limit", "market"
     )
     tif = opt("tif", "day", "Day", "day") + opt("tif", "gtc", "Good until cancelled", "day")
+    note = (
+        '<label class="wide">Note <input name="note" maxlength="300" '
+        f'placeholder="Why, for the journal" value="{v("note")}"></label>'
+    )
+    if crypto_pct is not None:
+        fields = "".join(
+            [
+                f'<label>Side <select name="side">{side}</select></label>',
+                field("Coins", "quantity", "decimal", "0.01"),
+                field("Or $ at risk", "risk", "decimal", "200"),
+                f'<label>Order type <select name="order_type">{kind}</select></label>',
+                field("Limit price", "limit_price", "decimal"),
+                field("Stop-loss", "stop_loss", "decimal"),
+                note,
+            ]
+        )
+        return f"""
+<h2 id="trade">Trade {symbol}</h2>
+<form method="post" action="/trade/preview" class="card tradeform">
+  <input type="hidden" name="kind" value="order">
+  <input type="hidden" name="page" value="{symbol}">
+  <div class="grid">{fields}</div>
+  <p class="muted">Give coins (fractions such as 0.015), or the dollars you'd lose at the
+  stop-loss and the ticket sizes the buy, never past your risk limits. Crypto orders are good
+  until cancelled. A buy's stop-loss is placed once it fills, as a stop-limit sell with its
+  limit {crypto_pct}% below the stop: in a fast drop past that limit it may not fill, and the
+  coins stay unsold. Crypto takes no target here; sell at your target later with a limit order.
+  Review shows the ticket and every risk check; nothing is sent until you approve it.</p>
+  <button class="primary">Review order</button>
+</form>"""
     fields = "".join(
         [
             f'<label>Side <select name="side">{side}</select></label>',
@@ -5096,8 +5234,7 @@ def _trade_form(symbol: str, typed: dict[str, str]) -> str:
             field("Stop-loss", "stop_loss", "decimal"),
             field("Target", "take_profit", "decimal"),
             f'<label>Time in force <select name="tif">{tif}</select></label>',
-            '<label class="wide">Note <input name="note" maxlength="300" '
-            f'placeholder="Why, for the journal" value="{v("note")}"></label>',
+            note,
         ]
     )
     return f"""
@@ -5115,21 +5252,38 @@ def _trade_form(symbol: str, typed: dict[str, str]) -> str:
 
 
 def _exit_card(
-    symbol: str, what: str, old: Order | None, quantity: Decimal, typed: dict[str, str]
+    symbol: str,
+    what: str,
+    old: Order | None,
+    quantity: Decimal,
+    typed: dict[str, str],
+    crypto_pct: Decimal | None = None,
 ) -> str:
-    """Add or change a long position's stop or target: one price, then a review."""
+    """Add or change a long position's stop or target: one price, then a review. With
+    `crypto_pct`, for coins: a stop is a stop-limit sell with its limit that far below."""
     now = ""
     if old is not None:
         price = old.intent.stop_price if what == "stop" else old.intent.limit_price
         now = f" It replaces the {what} at {price} ({escape(old.order_id)})."
-    how = (
-        f"A sell stop for {quantity.normalize():f} shares: once the price falls to it, they "
-        "sell at market. Good until cancelled."
-        if what == "stop"
-        else f"A sell limit for {quantity.normalize():f} shares at this price or better. Good "
-        "until cancelled. A limit far from the price can be blocked by the price check "
-        "(price_band_pct in risk limits)."
-    )
+    units = "coins" if crypto_pct is not None else "shares"
+    if what == "stop" and crypto_pct is not None:
+        how = (
+            f"A stop-limit sell for {quantity.normalize():f} coins (crypto takes no plain "
+            f"stops): once the price falls to the stop, a sell limit {crypto_pct}% below it is "
+            "placed. In a fast drop past that limit it may not fill, and the coins stay "
+            "unsold. Good until cancelled."
+        )
+    elif what == "stop":
+        how = (
+            f"A sell stop for {quantity.normalize():f} shares: once the price falls to it, they "
+            "sell at market. Good until cancelled."
+        )
+    else:
+        how = (
+            f"A sell limit for {quantity.normalize():f} {units} at this price or better. Good "
+            "until cancelled. A limit far from the price can be blocked by the price check "
+            "(price_band_pct in risk limits)."
+        )
     order = escape(old.order_id) if old is not None else ""
     title = f"{'Change the' if old is not None else 'Add a'} {what}"
     price, note = escape(typed.get("price", "")), escape(typed.get("note", ""))
@@ -5148,16 +5302,16 @@ def _exit_card(
 
 
 def _changeable(snap: Snapshot) -> dict[str, str]:
-    """Exit orders of long stock positions, by order id: "stop" or "target"."""
+    """Exit orders of long stock and crypto positions, by order id: "stop" or "target"."""
     longs = {
         p.instrument.symbol
         for p in snap.positions
-        if p.quantity > 0 and p.instrument.asset_class is AssetClass.EQUITY
+        if p.quantity > 0 and p.instrument.asset_class in _EXITS_ON
     }
     out = {}
     for o in snap.open_orders:
         if o.intent.instrument.symbol in longs and o.intent.side is Side.SELL:
-            if o.intent.order_type is OrderType.STOP:
+            if o.intent.order_type in _STOPS:
                 out[o.order_id] = "stop"
             elif o.intent.order_type is OrderType.LIMIT:
                 out[o.order_id] = "target"
@@ -5712,6 +5866,8 @@ _RISK_HELP = {
     "max_options_pct": "long option premium, of equity",
     "option_price_band_pct": "limit price from the midpoint",
     "max_crypto_pct": "crypto held and open buys, of equity",
+    "crypto_stop_limit_pct": "a crypto stop-limit's limit, below its stop; more than 0, at most "
+    f"{MAX_CRYPTO_STOP_LIMIT_PCT}",
     "reviewer_model": "provider:model; empty turns the reviewer off",
     "reviewer_mode": "advise shows its verdict; block also stops a reject",
     "reviewer_timeout_seconds": "0 waits 60s, or 180s for an Ollama model",
@@ -5978,7 +6134,7 @@ def _positions(snap: Snapshot, trade: bool = False) -> str:
         stop = f"{stops[0].intent.stop_price}" if stops else '<span class="bad">none</span>'
         option = p.instrument.option
         page = f"/symbol?s={quote(underlying_of(p.instrument))}"
-        if not stops and trade and p.quantity > 0 and p.instrument.asset_class is AssetClass.EQUITY:
+        if not stops and trade and p.quantity > 0 and p.instrument.asset_class in _EXITS_ON:
             stop += f' <a class="btn" href="{page}&amp;exit=stop#exit">Add stop</a>'
         if option is not None:  # an option closes at a limit, on its stock's page
             close = (

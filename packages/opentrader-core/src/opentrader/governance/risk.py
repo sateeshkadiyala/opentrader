@@ -25,7 +25,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ..core.crypto import floor_quantity
+from ..core.crypto import floor_quantity, stop_limit_price
 from ..core.models import (
     Account,
     AssetClass,
@@ -59,8 +59,10 @@ HARD_LIMITS: dict[str, Decimal] = {
     "max_spread_pct": Decimal("50"),
 }
 # Limits where a higher value is the stricter one, so tightening keeps the higher.
-HIGHER_IS_STRICTER = frozenset({"market_gap_pct"})
+HIGHER_IS_STRICTER = frozenset({"market_gap_pct", "crypto_stop_limit_pct"})
 MAX_MARKET_GAP_PCT = Decimal("100")
+# A crypto stop-limit's limit this far below its stop is as good as a market sell.
+MAX_CRYPTO_STOP_LIMIT_PCT = Decimal("25")
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,9 @@ class RiskLimits:
     allow_same_day_expiry: bool = False  # open positions in contracts expiring today
     # Crypto, once "crypto" is in asset_classes:
     max_crypto_pct: Decimal = Decimal("10")  # crypto held plus open buys, as % of equity
+    # A crypto stop goes to the broker as a stop-limit sell (crypto takes no plain stops),
+    # with its limit this far below the stop. A fast drop past the limit leaves it unfilled.
+    crypto_stop_limit_pct: Decimal = Decimal("2")
     # The reviewer, from risk.toml's [reviewer] table: "" is off; "block" lets a reject stop
     # the order, "advise" only shows the verdict
     reviewer_model: str = ""
@@ -104,6 +109,12 @@ class RiskLimits:
         for name, cap in HARD_LIMITS.items():
             if getattr(self, name) > cap:
                 raise ValueError(f"{name} can be at most {cap} (a hard limit)")
+        pct = self.crypto_stop_limit_pct
+        if not 0 < pct <= MAX_CRYPTO_STOP_LIMIT_PCT:
+            raise ValueError(
+                f"crypto_stop_limit_pct must be more than 0 and at most "
+                f"{MAX_CRYPTO_STOP_LIMIT_PCT} (a limit at the stop rarely fills in a drop)"
+            )
         if self.market_gap_pct > MAX_MARKET_GAP_PCT:
             raise ValueError(f"market_gap_pct can be at most {MAX_MARKET_GAP_PCT}")
         if self.reviewer_mode not in REVIEWER_MODES:
@@ -172,9 +183,10 @@ class RiskLimits:
     def tightened(self, data: Mapping[str, Any]) -> RiskLimits:
         """These limits with `data` applied only where it is stricter, as a playbook's are.
 
-        Numbers take the lower value, switches can only turn on (kill switch, market hours) or
-        off (live trading), allow lists narrow and block lists grow. The reviewer can only be
-        turned on (risk.toml's model stays when it has one) or from advise to block.
+        Numbers take the lower value (the higher for HIGHER_IS_STRICTER), switches can only
+        turn on (kill switch, market hours) or off (live trading), allow lists narrow and block
+        lists grow. The reviewer can only be turned on (risk.toml's model stays when it has
+        one) or from advise to block.
         """
         other = RiskLimits.from_mapping(data)
         given = _flatten_reviewer(data)
@@ -506,7 +518,7 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult("price", False, f"no quote for {ctx.intent.instrument.symbol}")
     limit = ctx.intent.limit_price
     i = ctx.intent
-    if i.order_type is OrderType.STOP and i.stop_price is not None:
+    if i.order_type in (OrderType.STOP, OrderType.STOP_LIMIT) and i.stop_price is not None:
         wrong_side = i.stop_price >= ref if i.side is Side.SELL else i.stop_price <= ref
         if wrong_side:
             where = "at or above" if i.side is Side.SELL else "at or below"
@@ -515,6 +527,18 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
                 False,
                 f"a {i.side.value} stop at {i.stop_price} is {where} the quote {ref} and would "
                 "trigger at once",
+            )
+        if i.order_type is OrderType.STOP_LIMIT and limit is not None:
+            if (limit > i.stop_price) if i.side is Side.SELL else (limit < i.stop_price):
+                where = "above" if i.side is Side.SELL else "below"
+                return CheckResult(
+                    "price", False, f"the limit {limit} is {where} the stop {i.stop_price}"
+                )
+            return CheckResult(
+                "price",
+                True,
+                f"stop {i.stop_price}, limit {limit}, quote {ref}; it may not fill if the "
+                "price falls past the limit",
             )
         return CheckResult("price", True, f"stop {i.stop_price}, quote {ref}")
     if ctx.is_option and (limit is None or i.order_type is not OrderType.LIMIT):
@@ -710,8 +734,7 @@ def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         )
     if i.stop_loss is None:
         if limits.require_stop_loss:
-            why = " (crypto can't carry one yet)" if ctx.is_crypto else ""
-            return CheckResult("risk_at_stop", False, f"buys need a stop-loss on this account{why}")
+            return CheckResult("risk_at_stop", False, "buys need a stop-loss on this account")
         return CheckResult("risk_at_stop", True, "no stop-loss; not measured")
     if i.stop_loss >= entry:
         return CheckResult(
@@ -720,16 +743,29 @@ def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     equity = ctx.account.equity
     if equity <= 0:
         return CheckResult("risk_at_stop", False, "cannot size against zero equity")
-    risk = (entry - i.stop_loss) * i.quantity
+    exit_at = protective_exit(ctx, limits)
+    how = f", its stop-limit filling at its limit {exit_at}" if exit_at != i.stop_loss else ""
+    risk = (entry - exit_at) * i.quantity
     pct = risk / equity * 100
     if pct > limits.max_risk_per_trade_pct:
         return CheckResult(
             "risk_at_stop",
             False,
-            f"risks {_money(risk)} ({pct:.2f}% of equity) if the stop is hit; the limit is "
-            f"{limits.max_risk_per_trade_pct}%",
+            f"risks {_money(risk)} ({pct:.2f}% of equity) if the stop is hit{how}; the limit "
+            f"is {limits.max_risk_per_trade_pct}%",
         )
-    return CheckResult("risk_at_stop", True, f"risks {_money(risk)} ({pct:.2f}% of equity)")
+    return CheckResult("risk_at_stop", True, f"risks {_money(risk)} ({pct:.2f}% of equity){how}")
+
+
+def protective_exit(ctx: RiskContext, limits: RiskLimits) -> Decimal:
+    """The worst price a buy's stop-loss sells at, as the checks measure it: the stop for
+    shares, and for crypto the limit of the stop-limit sell it goes as (it fills there at
+    worst, or not at all)."""
+    stop = ctx.intent.stop_loss
+    assert stop is not None
+    if ctx.is_crypto:
+        return stop_limit_price(stop, limits.crypto_stop_limit_pct)
+    return stop
 
 
 def check_order_notional(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
@@ -786,14 +822,16 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
         caps["max_options_exposure"] = (
             equity * limits.max_options_pct / 100 - _long_premium(ctx)
         ) / price
-    elif ctx.is_crypto:
-        caps["max_crypto_exposure"] = (
-            equity * limits.max_crypto_pct / 100 - _crypto_exposure(ctx)
-        ) / price
-    elif stop is not None:
-        if stop >= unit:
-            return {"error": f"stop-loss {stop} is not below the price {unit}"}
-        caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / (unit - stop)
+    else:
+        if ctx.is_crypto:
+            caps["max_crypto_exposure"] = (
+                equity * limits.max_crypto_pct / 100 - _crypto_exposure(ctx)
+            ) / price
+        if stop is not None:
+            if stop >= unit:
+                return {"error": f"stop-loss {stop} is not below the price {unit}"}
+            per_unit = unit - protective_exit(ctx, limits)
+            caps["max_loss_at_stop"] = equity * limits.max_risk_per_trade_pct / 100 / per_unit
     if ctx.is_crypto:  # coins trade in fractions
         shares = {name: floor_quantity(cap) for name, cap in caps.items()}
     else:
@@ -1243,10 +1281,18 @@ def check_options_exposure(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_crypto(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
-    """Crypto only: no short selling, and all crypto together capped at max_crypto_pct."""
+    """Crypto only: no short selling, no take-profit, and all crypto together capped at
+    max_crypto_pct."""
     if not ctx.is_crypto:
         return CheckResult("crypto", True, "not crypto")
     i = ctx.intent
+    if i.take_profit is not None:
+        return CheckResult(
+            "crypto",
+            False,
+            "crypto takes no take-profit: there are no one-cancels-other orders for crypto, so "
+            "a target and a stop would each hold the same coins",
+        )
     held = ctx.held_quantity(i.instrument.symbol)
     if i.side is Side.SELL:
         if i.quantity > held:

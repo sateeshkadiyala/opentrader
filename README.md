@@ -397,6 +397,7 @@ Crypto is off until you allow it in `~/.opentrader/risk.toml`:
 ```toml
 asset_classes = ["equity", "crypto"]
 max_crypto_pct = 10             # all crypto held plus open buys, as % of equity (cap 100)
+crypto_stop_limit_pct = 2       # a crypto stop's limit, this far below the stop (more than 0, at most 25)
 ```
 
 Then ask for "buy $500 of bitcoin" or "what's ETH doing this week?". Pairs are named
@@ -409,10 +410,34 @@ from Yahoo Finance or Alpaca's crypto data, which is free.
 - **Fractions.** Quantities can be fractions of a coin, such as 0.015. `get_risk_limits`
   gives `max_quantity` cut to 6 decimals.
 - **Cash only.** Crypto can't be bought on margin or sold short.
-- **Market and limit orders only**, as good-till-canceled orders. Stops and brackets aren't
-  supported for crypto yet. That means an account with `require_stop_loss` (the swing
-  playbook) refuses crypto buys.
+- **Market and limit orders**, as good-till-canceled orders, and stop-losses (below).
 - **You always approve.** Standing rules never approve crypto.
+
+### Crypto stop-losses
+
+Brokers take no plain stop orders and no brackets for crypto, so a crypto stop is a
+**stop-limit sell**: once the price falls to the stop, a sell limit `crypto_stop_limit_pct`
+(2% by default) below it is placed. It sells at that limit or better. **In a fast drop past
+the limit it may not fill, and the coins stay unsold**, resting as a limit order until the
+price comes back. A wider gap fills more often but can sell lower.
+
+- **On coins you hold**: ask the agent for a stop ("protect my bitcoin with a stop at
+  57,000"), or use Add stop under Position on the pair's page in the web UI. A stop at 57,000
+  goes in as a stop-limit with its limit at 55,860.
+- **On a buy**: give it a stop-loss, in the chat or on the pair's order ticket. The buy goes
+  first, alone. Once it has filled, opentrader places the stop-limit sell for the coins it
+  bought, linked to the buy in the journal, with no second approval: you approved the buy
+  with its stop. A partly filled buy waits until it is done filling. The stop is placed once,
+  even across restarts. If it can't be placed (the broker refuses it or can't be reached),
+  the journal says so, the Desk shows "has no stop" with an Add stop button, and destinations
+  in `[[notify]]` that take `failures` get an alert. It is never tried again on its own, so it
+  can't end up placed twice.
+- **Sizing measures to the limit.** `max_risk_per_trade_pct` (and `max_loss_at_stop` in
+  `get_risk_limits`) counts the loss down to the stop-limit's limit, the worst it fills at,
+  so `require_stop_loss` (the swing playbook) now takes crypto buys that carry a stop-loss.
+- **No take-profit on crypto.** With no one-cancels-other orders, a target and a stop would
+  each hold the same coins. Sell at your target later with a limit order.
+- A playbook can widen `crypto_stop_limit_pct`, never narrow it.
 
 ## Standing approval rules
 
@@ -1104,8 +1129,9 @@ opentrader challenge list     # every challenge and how it went
 ```
 
 The defaults are +5% in 30 days, at most a 5% fall from the account's high, at most 2% of the
-starting equity risked on one trade (entry to stop-loss, an option's whole premium, or the
-whole cost of a buy with no stop, as crypto takes none), and a stop-loss on every stock buy
+starting equity risked on one trade (entry to stop-loss, to a crypto stop-limit's limit, an
+option's whole premium, or the whole cost of a buy with no stop), and a stop-loss on every
+stock buy (a crypto buy without one isn't a break, but its whole cost counts as its risk)
 (`--no-stop` drops that rule; a limit of 0 drops the others). A written put risks its strike
 less the premium; a written call needs the shares to cover it.
 `--playbook` makes every buy go through that playbook. Breaking a rule or falling past the

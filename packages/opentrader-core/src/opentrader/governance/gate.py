@@ -10,6 +10,13 @@ checks pass. It can only make things stricter: its reject or silence keeps a sta
 from approving, and in block mode its reject blocks the order like a failed check.
 Each step lands in the journal under one ticket id. Orders that rest at the broker are picked
 up by `sync`, which journals their fills.
+
+Crypto has no plain stops and no brackets at the broker. A crypto stop goes as a stop-limit
+sell, its limit risk.toml's crypto_stop_limit_pct below the stop. A crypto buy's stop-loss is
+sent without the buy: once the buy has filled, `sync` places that stop-limit sell for the
+coins it bought, as part of the approved buy (no second approval). Each step is a
+`protective_stop` event on the buy's order (waiting, placing, then placed, failed or dropped),
+so it is placed once, across restarts and processes, and a failure is journaled for the user.
 """
 
 from __future__ import annotations
@@ -23,11 +30,20 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..core.approval import Approval, issue
-from ..core.models import AssetClass, Order, OrderIntent, OrderStatus
+from ..core.crypto import floor_quantity, stop_limit_price
+from ..core.models import (
+    AssetClass,
+    Order,
+    OrderIntent,
+    OrderStatus,
+    OrderType,
+    Side,
+    TimeInForce,
+)
 from ..core.options import EXPIRY_EVENTS, SETTLEMENT_SOURCES
 from ..core.ports import BrokerPort, MarketDataPort
 from ..core.spreads import spread_fills
-from ..journal import Journal
+from ..journal import Journal, JournalEvent
 from .calendar import MARKET_TZ
 from .live import LiveAccounts
 from .reviewer import (
@@ -46,10 +62,15 @@ from .risk import (
     RiskReport,
     RiskRule,
     max_buy_shares,
+    protective_exit,
 )
 from .standing import StandingRule, StandingRules
 
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
+# A crypto buy's stop-loss being placed this long ago, with no outcome, was cut short.
+PLACING_TIMEOUT = timedelta(minutes=2)
+# How long after its buy filled a stop waits for coins to sell (a position listed late).
+FREE_WAIT = timedelta(minutes=10)
 
 
 def sync_note(order: Order) -> str | None:
@@ -79,6 +100,8 @@ class Ticket:
     ref_price: Decimal | None = None  # the market price the checks saw, even for a limit order
     review: Review | None = None  # the reviewer's verdict, when the reviewer is on
     desk: str | None = None  # the desk whose lead proposed it
+    # where a buy's stop-loss sells at worst: its stop, or a crypto stop-limit's limit
+    stop_exit: Decimal | None = None
 
 
 TicketApprover = Callable[[Ticket], bool]
@@ -151,6 +174,7 @@ class OrderGate:
         this order (the web UI's review, an inbox ticket), used again instead of asking the
         reviewer twice while it is fresh."""
         self.sync()
+        intent = self._shape(intent)
         ticket_id = f"t-{uuid.uuid4().hex[:10]}"
         account = intent.account_ref
         proposal: dict[str, Any] = {"intent": intent, "playbook": self.playbook}
@@ -188,6 +212,7 @@ class OrderGate:
             self.playbook,
             ctx.reference_price,
             desk=self.desk,
+            stop_exit=self._stop_exit(ctx),
         )
         review = self._review(ticket, ctx, replacing, reviewed)
         if review is not None:
@@ -286,8 +311,19 @@ class OrderGate:
         self.journal.record(
             "approval", {"approval": approval}, account_ref=account, ticket_id=ticket_id
         )
+        sent, plan = intent, None
+        if intent.instrument.asset_class is AssetClass.CRYPTO and intent.stop_loss is not None:
+            # no crypto brackets: the gate places the stop once the buy fills (see `sync`)
+            plan = {
+                "state": "waiting",
+                "symbol": intent.instrument.symbol,
+                "stop_price": intent.stop_loss,
+                "limit_price": ticket.stop_exit,
+                "approved_by": approved_by,
+            }
+            sent = replace(intent, stop_loss=None, take_profit=None)
         try:
-            order = self.broker.submit(issue(intent, approval))
+            order = self.broker.submit(issue(sent, approval))
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
             self.journal.record(
@@ -298,6 +334,16 @@ class OrderGate:
         message = f"order {order.status.value}"
         if rule is not None:
             message += f" (auto-approved by standing rule {rule.rule_id})"
+        if plan is not None and order.status is not OrderStatus.REJECTED:
+            self.journal.record(
+                "protective_stop",
+                plan,
+                account_ref=account,
+                ticket_id=ticket_id,
+                order_id=order.order_id,
+            )
+            self._protect([order])
+            message += self._protection_words(order.order_id)
         return ProposalResult(ticket_id, "submitted", report, order, message, approved_by, review)
 
     def cancel(self, order_id: str) -> Order:
@@ -323,7 +369,16 @@ class OrderGate:
         if not known:
             return []
         changed = []
-        for order in self.broker.orders():
+        orders = self.broker.orders()
+        # a crypto buy's stop, placed by `_protect`: the broker doesn't know it is linked
+        parents = {
+            str(e.payload.get("stop_order_id")): buy_id
+            for buy_id, e in self._protection_plans().items()
+            if e.payload.get("state") == "placed"
+        }
+        for order in orders:
+            if order.parent_id is None and order.order_id in parents:
+                order = replace(order, parent_id=parents[order.order_id])
             if order.order_id in known:
                 status, ticket_id = known[order.order_id]
                 if OrderStatus(status) in TERMINAL:
@@ -334,7 +389,7 @@ class OrderGate:
                 continue
             if self._record_order(order, ticket_id):
                 changed.append(order)
-        return changed
+        return changed + self._protect(orders)
 
     def check(self, intent: OrderIntent, *, replacing: Sequence[str] = ()) -> Ticket:
         """The ticket `propose` would show for `intent` right now, with every risk check and
@@ -342,6 +397,7 @@ class OrderGate:
         journaled, approved or sent: for a screen that shows the user the ticket before they
         approve it. `propose` runs every check again when they do; pass it the ticket's
         review to use that verdict again."""
+        intent = self._shape(intent)
         ctx = self._context(intent, replacing)
         report = self._engine(ctx).check(ctx)
         ticket = Ticket(
@@ -355,10 +411,218 @@ class OrderGate:
             self.playbook,
             ctx.reference_price,
             desk=self.desk,
+            stop_exit=self._stop_exit(ctx),
         )
         if not report.passed:
             return ticket
         return replace(ticket, review=self._review(ticket, ctx, replacing, None))
+
+    # -- crypto stops ----------------------------------------------------------------
+    def _shape(self, intent: OrderIntent) -> OrderIntent:
+        """A crypto stop as brokers take it: a GTC stop-limit sell, its limit
+        crypto_stop_limit_pct below the stop. Every other order is left as it is."""
+        if (
+            intent.instrument.asset_class is not AssetClass.CRYPTO
+            or intent.order_type is not OrderType.STOP
+            or intent.stop_price is None
+        ):
+            return intent
+        pct = self.limits_for(intent.account_ref).crypto_stop_limit_pct
+        return replace(
+            intent,
+            order_type=OrderType.STOP_LIMIT,
+            limit_price=stop_limit_price(intent.stop_price, pct),
+            time_in_force=TimeInForce.GTC,
+        )
+
+    def _stop_exit(self, ctx: RiskContext) -> Decimal | None:
+        if ctx.intent.stop_loss is None or ctx.intent.side is not Side.BUY:
+            return None
+        return protective_exit(ctx, self._engine(ctx).limits)
+
+    def _protection_plans(self) -> dict[str, JournalEvent]:
+        """The latest `protective_stop` event of each crypto buy with a stop-loss, by the
+        buy's order id."""
+        latest: dict[str, JournalEvent] = {}
+        for event in self.journal.events(kind="protective_stop"):
+            latest[event.order_id or ""] = event
+        return latest
+
+    def _protect(self, orders: Sequence[Order]) -> list[Order]:
+        """Place the stop-loss of each crypto buy in `orders` that is done filling (a partial
+        fill waits for the rest), for the coins it bought. Returns the stops placed."""
+        placed = []
+        listed = {o.order_id: o for o in orders}
+        for buy_id, event in self._protection_plans().items():
+            state = event.payload.get("state")
+            if state == "placing":
+                if self.journal.clock() - event.ts > PLACING_TIMEOUT:
+                    self._placing_cut_short(event, orders)
+                continue
+            buy = listed.get(buy_id)
+            if state != "waiting" or buy is None or buy.status not in TERMINAL:
+                continue
+            if buy.filled_quantity <= 0:
+                why = f"the buy was {buy.status.value} with nothing filled"
+                self._protection_step(event, "dropped", reason=why)
+            else:
+                try:
+                    quantity, why = self._free_to_protect(buy)
+                except Exception:
+                    continue  # the broker can't be read now: tried again on the next sync
+                if quantity <= 0:
+                    # the position may not be listed yet just after the fill; past
+                    # FREE_WAIT the user hears of it
+                    fills = self.journal.events(kind="fill", order_id=buy_id, limit=1)
+                    since = fills[0].ts if fills else self.journal.clock()
+                    if self.journal.clock() - since > FREE_WAIT:
+                        self._protection_step(event, "failed", error=why)
+                elif self._protection_step(event, "placing"):  # False: another process has it
+                    stop = self._place_stop(buy, event, quantity)
+                    if stop is not None:
+                        placed.append(stop)
+        return placed
+
+    def _free_to_protect(self, buy: Order) -> tuple[Decimal, str]:
+        """How much of what `buy` filled a stop can sell now, and why it is none when it is:
+        other open sells hold coins too, and a fee taken in coins can leave fewer than the
+        buy filled."""
+        symbol = buy.intent.instrument.symbol
+        held = sum(
+            (x.quantity for x in self.broker.positions() if x.instrument.symbol == symbol),
+            Decimal(0),
+        )
+        selling = sum(
+            (
+                o.intent.quantity - o.filled_quantity
+                for o in self.broker.orders()
+                if o.intent.instrument.symbol == symbol
+                and o.intent.side is Side.SELL
+                and o.status not in TERMINAL
+            ),
+            Decimal(0),
+        )
+        free = floor_quantity(min(buy.filled_quantity, held - selling))
+        return free, f"no {symbol} is free to sell: {held:f} held, {selling:f} on open sells"
+
+    def _place_stop(self, buy: Order, event: JournalEvent, quantity: Decimal) -> Order | None:
+        """Send a filled crypto buy's stop-loss as a stop-limit sell for `quantity`, approved
+        with the buy. Every outcome is journaled; a failure as `failed`, for the user."""
+        p = event.payload
+        inst = buy.intent.instrument
+        try:
+            intent = OrderIntent(
+                buy.intent.account_ref,
+                inst,
+                Side.SELL,
+                quantity,
+                OrderType.STOP_LIMIT,
+                limit_price=Decimal(str(p["limit_price"])),
+                stop_price=Decimal(str(p["stop_price"])),
+                time_in_force=TimeInForce.GTC,
+                rationale=f"The stop-loss of buy {buy.order_id}, placed once it filled.",
+                source="protective",
+            )
+            approval = Approval(
+                str(p.get("approved_by") or self.approved_by),
+                self._clock(),
+                (),
+                f"the stop-loss approved with buy {buy.order_id} (ticket {event.ticket_id})",
+            )
+            stop = self.broker.submit(issue(intent, approval))
+        except Exception as exc:
+            self._protection_step(event, "failed", "placing", error=f"{type(exc).__name__}: {exc}")
+            return None
+        stop = replace(stop, parent_id=buy.order_id)
+        self._record_order(stop, event.ticket_id)
+        if stop.status is OrderStatus.REJECTED:
+            why = str(stop.broker_payload.get("reason") or "the broker rejected it")
+            self._protection_step(
+                event, "failed", "placing", error=why, stop_order_id=stop.order_id
+            )
+            return None
+        self._protection_step(
+            event, "placed", "placing", stop_order_id=stop.order_id, quantity=quantity
+        )
+        return stop
+
+    def _placing_cut_short(self, event: JournalEvent, orders: Sequence[Order]) -> None:
+        """A stop left `placing` (the process stopped mid-send): placed if the broker lists
+        it, else failed. It is never sent again, so it can't be placed twice."""
+        p = event.payload
+        found = next(
+            (
+                o
+                for o in orders
+                if o.intent.instrument.symbol == p.get("symbol")
+                and o.intent.side is Side.SELL
+                and o.intent.order_type is OrderType.STOP_LIMIT
+                and str(o.intent.stop_price) == str(p.get("stop_price"))
+                and str(o.intent.limit_price) == str(p.get("limit_price"))
+                and not self.journal.events(kind="order", order_id=o.order_id, limit=1)
+            ),
+            None,
+        )
+        if found is None:
+            self._protection_step(
+                event,
+                "failed",
+                "placing",
+                error="cut short while it was being placed; check the broker for the stop "
+                "before adding one",
+            )
+            return
+        self._record_order(replace(found, parent_id=event.order_id), event.ticket_id)
+        self._protection_step(
+            event,
+            "placed",
+            "placing",
+            stop_order_id=found.order_id,
+            quantity=found.intent.quantity,
+        )
+
+    def _protection_step(
+        self, event: JournalEvent, state: str, expect: str = "waiting", **extra: Any
+    ) -> bool:
+        """Journal the next state of a buy's stop-loss, only if its latest state is still
+        `expect`, in one write-locked transaction; False when another process moved it."""
+        buy_id = event.order_id
+
+        def still() -> bool:
+            last = self.journal.events(
+                kind="protective_stop", order_id=buy_id, newest_first=True, limit=1
+            )
+            return bool(last) and last[0].payload.get("state") == expect
+
+        keep = ("symbol", "stop_price", "limit_price", "approved_by")
+        payload = {k: event.payload[k] for k in keep if k in event.payload}
+        payload |= {"state": state, **extra}
+        recorded = self.journal.record_when(
+            "protective_stop",
+            payload,
+            account_ref=event.account_ref,
+            ticket_id=event.ticket_id,
+            order_id=buy_id,
+            allow=still,
+        )
+        return recorded is not None
+
+    def _protection_words(self, buy_id: str) -> str:
+        """Where a crypto buy's stop-loss stands, for the proposal's message."""
+        event = self._protection_plans().get(buy_id)
+        if event is None:
+            return ""
+        p = event.payload
+        stop = f"a stop-limit sell, stop {p['stop_price']} and limit {p['limit_price']}"
+        state = p.get("state")
+        if state == "placed":
+            return (
+                f"; its stop-loss is placed as {stop} (it may not fill in a fast drop past "
+                "the limit)"
+            )
+        if state == "failed":
+            return f"; WARNING: its stop-loss ({stop}) was not placed: {p.get('error')}"
+        return f"; its stop-loss goes in as {stop} once the buy fills"
 
     # -- helpers ---------------------------------------------------------------------
     def _review(

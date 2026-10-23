@@ -4,7 +4,10 @@ Rules, kept deliberately simple for phase 0:
 - Market orders fill in full at the ask (buys) or bid (sells), falling back to the last price.
 - Limit orders fill at the limit when marketable; otherwise they rest and are re-checked
   whenever the account is read. Sell stops rest until the price falls to the stop, then fill
-  at the bid like a market order. Buy stops and stop-limits are rejected.
+  at the bid like a market order. A sell stop-limit rests until the price falls to its stop,
+  then works as a sell limit: it fills at the bid when the bid is at or above the limit, and
+  otherwise rests at the limit (a fast drop past it leaves it unfilled). Buy stops and
+  stop-limits are rejected.
 - Brackets: when a buy with a stop-loss or take-profit fills, a sell stop and a sell limit
   are placed for the same shares. When either fills the other is canceled, and the pair
   reserves the shares once.
@@ -33,8 +36,9 @@ Rules, kept deliberately simple for phase 0:
   long one covers needs neither shares nor its strike in cash: only what the pair can still
   lose (the strikes' distance) is set aside, and the long leg can't be sold while that
   would leave the short one bare.
-- Crypto (BTC/USD): market and limit orders around the clock, in fractions, with no
-  brackets and no short selling.
+- Crypto (BTC/USD): market, limit and sell stop-limit orders around the clock, in fractions,
+  with no plain stops, no brackets and no short selling, as at Alpaca. (The order gate places
+  a crypto buy's stop-loss itself once the buy fills.)
 - No fees or slippage.
 State lives in memory, or in a JSON file when `state_path` is given. The file keeps cash,
 positions, orders and fills, so resting orders survive a restart. Another process (or another
@@ -279,16 +283,15 @@ class PaperBroker:
             return self._spread_reason(intent)
         if inst.asset_class not in (AssetClass.EQUITY, AssetClass.OPTION, AssetClass.CRYPTO):
             return f"the paper broker doesn't trade {inst.asset_class.value}"
+        stops = (OrderType.STOP, OrderType.STOP_LIMIT)
         if inst.asset_class is AssetClass.CRYPTO:
-            if intent.order_type not in (OrderType.MARKET, OrderType.LIMIT):
-                return "crypto takes market and limit orders only"
+            if intent.order_type is OrderType.STOP:
+                return "crypto takes stops as stop-limit orders only"
             if intent.bracketed:
                 return "crypto takes no stop-loss or take-profit"
-        if intent.order_type is OrderType.STOP and intent.side is Side.BUY:
+        if intent.order_type in stops and intent.side is Side.BUY:
             return "buy stop orders are not simulated yet"
-        if intent.order_type not in (OrderType.MARKET, OrderType.LIMIT, OrderType.STOP):
-            return f"{intent.order_type.value} orders are not simulated yet"
-        if inst.option is not None and intent.order_type is OrderType.STOP:
+        if inst.option is not None and intent.order_type in stops:
             return "stop orders on options are not simulated"
         if intent.side is Side.SELL or intent.order_type is OrderType.LIMIT:
             return self._shortfall(intent, intent.limit_price)
@@ -558,6 +561,17 @@ class PaperBroker:
             if touch > intent.stop_price:
                 return order  # not triggered yet
             price = touch
+        elif intent.order_type is OrderType.STOP_LIMIT:
+            triggered = bool(order.broker_payload.get("triggered"))
+            if not triggered and touch > intent.stop_price:
+                return order  # not triggered yet
+            if not triggered:
+                order = dataclasses.replace(
+                    order, broker_payload={**order.broker_payload, "triggered": True}
+                )
+            if touch < intent.limit_price:
+                return order  # triggered, resting as a limit below the market
+            price = touch  # the bid, at or above the limit
         else:
             price = touch
         reason = self._shortfall(intent, price, exclude=order)

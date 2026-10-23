@@ -283,6 +283,13 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
         e.ticket_id: e.payload.get("playbook")
         for e in journal.events(kind="proposal", account_ref=c.account_ref)
     }
+    # a crypto buy's stop-loss, placed by the gate once the buy filled: where it sells at
+    # worst is its stop-limit's limit
+    crypto_stops = {
+        e.order_id or "": _dec(e.payload.get("limit_price"))
+        for e in journal.events(kind="protective_stop", account_ref=c.account_ref)
+        if e.payload.get("state") == "placed"
+    }
     held: dict[str, Decimal] = defaultdict(Decimal)  # net, from every fill on the account
     calls: dict[str, set[str]] = defaultdict(set)  # call contracts, by underlying
     closed: dict[str, Decimal] = defaultdict(Decimal)  # per order: what closed a position
@@ -360,6 +367,8 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
             how = f"with the {used} playbook" if used else "with no playbook"
             out.append(f"{day} {symbol}: {did} {how}, not {c.playbook}")
         stop = _dec(intent.get("stop_loss"))
+        if instrument.get("asset_class") == "crypto":
+            stop = crypto_stops.get(oid)
         risk: Decimal | None = None
         if option:
             mult = int(option.get("multiplier", 100))
@@ -377,7 +386,9 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
         elif c.require_stop and instrument.get("asset_class") != "crypto":
             out.append(f"{day} {symbol}: bought with no stop-loss")
         else:
-            risk = price * qty  # no stop (crypto takes none): the whole cost is at risk
+            # no stop: the whole cost is at risk. Crypto without one isn't a break of the
+            # stop rule (it took no stops before), but its full cost counts against max risk.
+            risk = price * qty
         if risk is not None and c.max_risk_pct is not None:
             pct = risk / c.starting_equity * 100
             if pct > c.max_risk_pct:

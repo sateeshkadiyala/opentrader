@@ -122,10 +122,10 @@ def test_crypto_cannot_be_sold_short():
     assert failures(context(buy("0.1", Side.SELL), positions=[holding("0.1")])) == {}
 
 
-def test_stop_required_accounts_refuse_crypto_buys_with_a_reason():
-    assert (
-        "crypto can't carry one" in failures(context(buy()), require_stop_loss=True)["risk_at_stop"]
-    )
+def test_stop_required_accounts_take_crypto_buys_with_a_stop():
+    assert "need a stop-loss" in failures(context(buy()), require_stop_loss=True)["risk_at_stop"]
+    stopped = dataclasses.replace(buy(), stop_loss=D(57000))
+    assert failures(context(stopped), require_stop_loss=True) == {}
 
 
 # -- paper broker, gate and tools ------------------------------------------------------------
@@ -183,11 +183,8 @@ def test_crypto_through_the_tools_end_to_end():
     assert out["order"]["intent"]["time_in_force"] == "gtc"
     blocked = tools["propose_order"]("ETH-USD", "buy", 1)
     assert blocked["outcome"] == "blocked" and "price" in blocked["failed_checks"]  # no quote
-    for kwargs in ({"stop_loss": 50000}, {"order_type": "stop", "stop_price": 50000}):
-        with pytest.raises(ValueError, match="market and limit orders only"):
-            tools["propose_order"](
-                "BTC/USD", "buy" if "stop_loss" in kwargs else "sell", 0.1, **kwargs
-            )
+    with pytest.raises(ValueError, match="no take-profit"):
+        tools["propose_order"]("BTC/USD", "buy", 0.01, stop_loss=50000, take_profit=70000)
     data.prices["BTC/USD"] = D(66000)
     qty = float(sized["max_quantity"])
     assert tools["propose_order"]("BTC/USD", "sell", qty)["outcome"] == "submitted"
