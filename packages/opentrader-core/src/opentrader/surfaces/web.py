@@ -144,6 +144,16 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
+class Step:
+    """One first-run step on the Get started page. `detail` is HTML."""
+
+    title: str
+    done: bool
+    detail: str
+    ask: str = ""  # a message the Ask button sends to the chat
+
+
+@dataclass(frozen=True)
 class SymbolData:
     """A quote and bars for one symbol's page. `error` explains what's missing; `note` what
     the chart shows instead (daily closes when the feed has no intraday bars). `prev_close`
@@ -697,6 +707,7 @@ class WebApp:
     def _pages(self) -> dict[str, Callable[[dict[str, str]], tuple[str, str]]]:
         return {
             "/": self._dashboard,
+            "/start": self._start_page,
             "/inbox": self._inbox,
             "/signals": self._signals,
             "/journal": self._journal,
@@ -854,6 +865,10 @@ class WebApp:
                 self.halt_path.unlink()
                 self.journal.record("resumed", {"by": "web:local"})
             return _back("/", "Trading resumed.")
+        if path == "/start/hide":
+            self.journal.record("onboarding_hidden", {})
+            return _back("/", "Hidden. Get started is still under Settings.")
+
         if path == "/challenges/start":
             return self._start_challenge(form)
         if path == "/challenges/stop":
@@ -1210,6 +1225,7 @@ class WebApp:
             self._doctor_lock.release()
         self._doctor_last = (datetime.now(UTC), with_model, list(lines))
         failed = sum(1 for level, _ in lines if level == "fail")
+        self.journal.record("doctor_run", {"problems": failed, "model": with_model})
         return _back(
             "/settings/doctor",
             f"{_count(failed, 'problem')} found." if failed else "All good.",
@@ -1366,6 +1382,17 @@ class WebApp:
             f"{why}.</span>{switch}</div>"
         ]
         snap = self.snapshot()
+        if not self.journal.count("onboarding_hidden"):
+            steps = self._onboarding(snap)
+            done = sum(1 for st in steps if st.done)
+            if done < len(steps):
+                parts.append(
+                    '<div class="card started"><strong>Get started</strong> <span '
+                    f'class="muted">{done} of {len(steps)} done. Next: '
+                    f"{escape(next(st.title for st in steps if not st.done))}.</span> "
+                    '<a class="btn" href="/start">Continue</a>'
+                    '<form method="post" action="/start/hide"><button>Hide</button></form></div>'
+                )
         if snap.account is None:
             parts.append(f'<p class="bad">No account: {escape(snap.error or "no broker")}</p>')
         else:
@@ -2050,6 +2077,147 @@ class WebApp:
             )
         return "Results", "\n".join(parts)
 
+    def _onboarding(self, snap: Snapshot) -> list[Step]:
+        """The first-run steps, each done or not from the real state: the broker, the
+        model, the checks, risk limits, a first trade idea and a first decision."""
+        mode = self.broker_mode() if self.broker_mode is not None else None
+        account = snap.account
+        sim = account is not None and account.account_ref.split(":", 1)[0] == "paper"
+        if account is None:
+            broker = Step(
+                "Connect a paper account",
+                False,
+                f"No account yet: {snap.error or 'no broker'}. Add Alpaca paper keys with "
+                "<code>opentrader connect alpaca:paper</code>, then start the UI with "
+                "<code>--broker alpaca:paper</code>.",
+            )
+        elif mode == "live":
+            broker = Step(
+                "Connect a paper account",
+                True,
+                "This desk runs a real-money account. Practise on paper first: start the UI with "
+                "a paper broker, such as <code>--broker alpaca:paper</code>.",
+            )
+        else:
+            note = (
+                "You're on the built-in simulator. For real prices, add Alpaca paper keys with "
+                "<code>opentrader connect alpaca:paper</code> and start with "
+                "<code>--broker alpaca:paper</code>."
+                if sim
+                else f"Trading on {escape(account.account_ref)}, with paper money."
+            )
+            broker = Step("Connect a paper account", True, note)
+        model = None
+        if self.chat is not None:
+            state = self.chat.state()
+            model = state.uses or state.model
+        key = missing_key(model)
+        if self.chat is None:
+            ai = Step("Pick a model", False, "The chat is off in this UI.")
+        elif key:
+            ai = Step(
+                "Pick a model",
+                False,
+                f"{escape(model or '')} needs <code>{escape(key)}</code> set before starting "
+                "the UI, or pick a local model in the chat's model menu, such as "
+                "<code>ollama:qwen3.5</code>.",
+            )
+        else:
+            local = (model or "").startswith("ollama:")
+            tip = (
+                " Local models need a bigger context window: start Ollama with "
+                "<code>OLLAMA_CONTEXT_LENGTH=32768 ollama serve</code>."
+                if local
+                else ""
+            )
+            ai = Step("Pick a model", True, f"The chat uses {escape(model or '')}.{tip}")
+        runs = self.journal.events(kind="doctor_run", newest_first=True, limit=1)
+        ok = bool(runs) and not runs[0].payload.get("problems")
+        checks = Step(
+            "Check the setup",
+            ok,
+            "The last check found no problems."
+            if ok
+            else 'Run the checks in <a href="/settings/doctor">Settings → Doctor</a>: the '
+            "broker, market data, keychain, journal and risk file, with real calls.",
+        )
+        has_file = self.risk_path is not None and self.risk_path.is_file()
+        limits = self.limits()
+        shown = ", ".join(
+            f"{k.replace('_', ' ')} {limits[k]}"
+            for k in ("max_order_notional", "max_position_pct", "max_daily_loss_pct")
+            if k in limits
+        )
+        risk = Step(
+            "Set your risk limits",
+            has_file,
+            (
+                "Your limits are saved in risk.toml"
+                if has_file
+                else "You're on the defaults" + (f" ({escape(shown)})" if shown else "")
+            )
+            + '. Every order is checked against them: <a href="/settings/risk">review them in '
+            "Settings → Risk limits</a>.",
+        )
+        idea = Step(
+            "Ask for a first trade idea",
+            bool(self.journal.count("proposal")),
+            "Ask the agent for a plan. It looks at the chart, sizes the trade to your limits "
+            "and proposes an order, which waits for you.",
+            ask="Make a swing trade plan for AAPL with an entry, a stop-loss and a target, "
+            "sized to my risk limits."
+            if self.chat is not None
+            else "",
+        )
+        decided = bool(self.journal.count("approval") or self.journal.count("decline"))
+        decide = Step(
+            "Approve or decline it",
+            decided,
+            "Nothing is placed without you. Each order shows its risk checks first: Approve "
+            'places it on paper, Decline drops it. Tickets from signals wait in the <a href="'
+            '/inbox">Inbox</a>.',
+        )
+        return [broker, ai, checks, risk, idea, decide]
+
+    def _start_page(self, query: dict[str, str]) -> tuple[str, str]:
+        steps = self._onboarding(self.snapshot())
+        done = sum(1 for st in steps if st.done)
+        items = []
+        for n, st in enumerate(steps, 1):
+            mark = '<span class="good">Done</span>' if st.done else f"Step {n}"
+            ask = (
+                '<form method="post" action="/chat/send" class="askform">'
+                '<input type="hidden" name="back" value="/start">'
+                f'<input type="hidden" name="text" value="{escape(st.ask)}">'
+                '<button class="primary">Ask the agent</button></form>'
+                if st.ask and not st.done
+                else ""
+            )
+            cls = "card step done" if st.done else "card step"
+            items.append(
+                f'<li class="{cls}"><p><strong>{escape(st.title)}</strong> '
+                f'<span class="muted">· {mark}</span></p><p>{st.detail}</p>{ask}</li>'
+            )
+        parts = [
+            f'<p class="muted">{done} of {len(steps)} done. Paper money only, until you choose '
+            "otherwise.</p>",
+            f'<ol class="steps">{"".join(items)}</ol>',
+            "<h2>Then</h2><ul>"
+            "<li>Pick a playbook or a desk in the chat's model menu: a persona with tighter "
+            "limits, or a lead trader with specialists.</li>"
+            '<li>Send trade calls from TradingView, Telegram or Discord in <a href="'
+            '/settings/automation">Settings → Signal sources</a>; they wait in the Inbox.</li>'
+            '<li>Test an idea on history in <a href="/backtest">Backtest</a>.</li>'
+            '<li>Get alerts and a morning brief in <a href="/settings/notify">Settings → '
+            "Notifications</a>.</li></ul>",
+        ]
+        if not self.journal.count("onboarding_hidden") and done < len(steps):
+            parts.append(
+                '<form method="post" action="/start/hide"><button>Hide this from the Desk'
+                "</button></form>"
+            )
+        return "Get started", "\n".join(parts)
+
     def _library_page(self, query: dict[str, str]) -> tuple[str, str]:
         where = home()
         lib = load_library(where)
@@ -2430,7 +2598,12 @@ sell after this many days.</li></ul></details>"""
             "your computer's light or dark setting. The choice is kept in this browser.</div>"
             f"{_theme_switch(query.get('_theme', ''), '/settings')}</div>"
         )
-        return "Settings", self._signed_in_card() + cards + appearance + _NOTIFY_CARD
+        start = (
+            '<div class="card"><a href="/start"><strong>Get started</strong></a><div '
+            'class="muted">The first steps: a paper account, a model, the checks, your risk '
+            "limits and a first trade idea.</div></div>"
+        )
+        return "Settings", self._signed_in_card() + start + cards + appearance + _NOTIFY_CARD
 
     def _signed_in_card(self) -> str:
         """Remote mode: who is signed in, Sign out, and Sign out everywhere."""
@@ -3378,6 +3551,11 @@ a.btn:hover { border-color: var(--accent); color: var(--accent); }
   border-radius: 10px; padding: 9px 14px; margin: 0 0 16px; }
 .halted a { color: inherit; font-weight: 600; }
 .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+.started { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.started form { margin: 0 0 0 auto; }
+ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.step p { margin: 0 0 6px; } .step.done { opacity: .75; }
+
 .pack h2 { margin-top: 0; } .sha { overflow-wrap: anywhere; }
 
 .meter { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden;
