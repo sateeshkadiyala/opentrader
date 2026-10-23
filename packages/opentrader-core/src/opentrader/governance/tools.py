@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from typing import Any
 
 from ..connectors.tools import instrument, to_jsonable
 from ..core.models import AssetClass, OrderIntent, OrderType, Side, TimeInForce
+from ..core.spreads import analyze, legs_from, side_of
 from ..tools.registry import Tier, tool
 from .gate import OrderGate, ProposalResult
 from .live import LiveAccounts
 
 # Trade tools whose approval happens inside the gate, after the risk checks.
-GATE_APPROVED = frozenset({"propose_order", "propose_option_order"})
+GATE_APPROVED = frozenset({"propose_order", "propose_option_order", "propose_option_spread"})
 
 
 def _result(res: ProposalResult) -> dict[str, Any]:
@@ -121,6 +122,41 @@ def option_intent(
     )
 
 
+def spread_intent(
+    account_ref: str,
+    buy: Sequence[str],
+    sell: Sequence[str],
+    spreads: int | Decimal,
+    net_price: Decimal,
+    *,
+    rationale: str = "",
+    source: str = "agent",
+) -> OrderIntent:
+    """A spread as `propose_option_spread` builds it: a day limit order for whole spreads at
+    a net price, a debit or a credit as its legs make it (see `core.spreads`). Raises
+    ValueError for legs that aren't a vertical or an iron condor, or a net price that can't
+    make money."""
+    if isinstance(buy, str) or isinstance(sell, str):
+        raise ValueError("buy and sell are lists of OCC symbols, such as [AAPL250117C00190000]")
+    if isinstance(spreads, bool) or int(spreads) != spreads or spreads < 1:
+        raise ValueError("spreads must be a whole number, 1 or more")
+    legs = legs_from(buy, sell)
+    intent = OrderIntent(
+        account_ref,
+        legs[0].instrument,
+        side_of(legs),
+        Decimal(int(spreads)),
+        OrderType.LIMIT,
+        limit_price=net_price,
+        time_in_force=TimeInForce.DAY,  # brokers take options as day orders only
+        rationale=rationale,
+        source=source,
+        legs=legs,
+    )
+    analyze(intent)  # the net price must fit the legs
+    return intent
+
+
 def trade_tools(
     gate: OrderGate, account_ref: str, source: str = "agent"
 ) -> list[Callable[..., Any]]:
@@ -211,6 +247,47 @@ def trade_tools(
         )
         return _result(gate.propose(intent))
 
+    @tool(Tier.TRADE)
+    def propose_option_spread(
+        buy: list[str],
+        sell: list[str],
+        spreads: int,
+        net_price: float,
+        rationale: str = "",
+    ) -> dict:
+        """Open or close an option spread as one order: every leg fills together at a net
+        price, or none does. Risk checks run first, then the user approves the ticket.
+
+        A vertical is one call bought and one sold (or two puts), same expiry, different
+        strikes. Buying the dearer leg (the lower call, the higher put) is a debit spread:
+        it can lose the debit. Otherwise it is a credit spread: it can lose the distance
+        between the strikes less the credit. An iron condor buys a put and sells a higher
+        put, sells a call above that and buys a higher call, all one expiry, for a credit;
+        it can lose the wider wing less the credit. Debit or credit follows from the legs.
+        Each short leg is covered by its long leg, so no shares or cash-secured strike are
+        needed. To close a spread, propose the same contracts the other way round (what was
+        bought is sold). Find contracts with get_option_chain; the risk checks count the
+        spread's max loss against max_loss_at_stop, max_order_value and max_long_premium.
+
+        Args:
+            buy: OCC symbols of the legs bought, for example ["AAPL250117C00190000"].
+            sell: OCC symbols of the legs sold, for example ["AAPL250117C00200000"].
+            spreads: Number of spreads, a whole number; each leg trades that many contracts.
+            net_price: Net price per share, positive: the debit paid or the credit taken
+                in, usually near the legs' mid prices netted. One spread is 100 shares.
+            rationale: One or two sentences on why, shown on the ticket and kept in the journal.
+        """
+        intent = spread_intent(
+            account_ref,
+            buy,
+            sell,
+            spreads,
+            Decimal(str(net_price)),
+            rationale=rationale,
+            source=source,
+        )
+        return _result(gate.propose(intent))
+
     @tool(Tier.READ)
     def get_risk_limits(
         symbol: str | None = None,
@@ -252,6 +329,8 @@ def trade_tools(
         if AssetClass.OPTION in limits.asset_classes:
             out["options"] = {
                 "max_long_premium": (equity * limits.max_options_pct / 100).quantize(cents),
+                "spreads": "a spread's max loss counts against max_loss_at_stop, "
+                "max_order_value and max_long_premium",
                 "covered_calls_and_cash_secured_puts": limits.allow_covered_options,
                 "open_on_expiry_day": limits.allow_same_day_expiry,
             }
@@ -288,5 +367,5 @@ def trade_tools(
 
     tools = [propose_order, get_risk_limits, cancel_order]
     if AssetClass.OPTION in gate.risk.limits.asset_classes:
-        tools.insert(1, propose_option_order)
+        tools[1:1] = [propose_option_order, propose_option_spread]
     return tools

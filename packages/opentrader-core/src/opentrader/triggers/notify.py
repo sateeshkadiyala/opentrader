@@ -19,6 +19,7 @@ from decimal import Decimal
 from ..core.models import Account, Position, Quote
 from ..core.options import describe_contract, multiplier
 from ..core.ports import Action, Notification, Notifier, Reply, ReplyChannel
+from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import is_live_ref
 from ..journal import Journal
@@ -46,9 +47,9 @@ BRIEF_LIVE_NOTE = (
 def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
     i = item.intent
     qty = f"{i.quantity.normalize():f}"
-    how = f"limit {i.limit_price}" if i.limit_price is not None else i.order_type.value
+    how = limit_words(i) if i.limit_price is not None else i.order_type.value
     est = f", about ${item.est_notional:,.2f}" if item.est_notional is not None else ""
-    lines = [f"{i.side.value.upper()} {qty} {describe_contract(i.instrument)} {how}{est}"]
+    lines = [f"{i.side.value.upper()} {qty} {describe_intent(i)} {how}{est}"]
     stops = [
         f"{name} {value}"
         for name, value in (("stop-loss", i.stop_loss), ("take-profit", i.take_profit))
@@ -56,6 +57,10 @@ def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
     ]
     if stops:
         lines.append(", ".join(stops))
+    if i.legs:
+        lines.append(f"Legs: {describe_legs(i)}")
+        if risk_words(i):
+            lines.append(f"At expiry: {risk_words(i)}")
     lines.append(f"From {item.origin}" + (f", {item.playbook} playbook" if item.playbook else ""))
     if i.rationale:
         lines.append(f"Why: {i.rationale}")

@@ -23,7 +23,7 @@ chat = "123456789"          # your private chat with the bot (`opentrader chats 
 approvals = true            # Approve and Decline buttons on every new ticket (default true)
 brief = "09:00"             # a morning brief at this New York time (optional)
 brief_days = "market"       # market, weekdays or daily (default market)
-alerts = ["tickets", "exits", "failures", "halts", "loss_limit"]   # the default
+alerts = ["tickets", "exits", "expiries", "failures", "halts", "loss_limit"]   # the default
 
 [[notify]]
 ref = "discord:main"        # the Discord bot: channel = "<channel id>" or dm = "<user id>"
@@ -120,6 +120,7 @@ ALERT_KINDS = {
     "tickets": "tickets waiting in the inbox",
     "fills": "orders that filled",
     "exits": "stop-losses and take-profits that filled",
+    "expiries": "options exercised, assigned or expired",
     "failures": "signals, jobs and the signal loop failing",
     "halts": "trading halted or resumed",
     "loss_limit": "the daily loss limit blocking buys",

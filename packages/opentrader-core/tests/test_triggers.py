@@ -11,6 +11,7 @@ from opentrader.governance import (
     GATE_APPROVED,
     MarketCalendar,
     OrderGate,
+    RiskLimits,
     StandingRules,
     trade_tools,
 )
@@ -425,8 +426,14 @@ def test_max_shares_uses_the_price_the_checks_use():
     clock = Clock()
     data = WideAsk()
     journal = Journal(clock=clock)
-    gate = OrderGate(
+    wide = OrderGate(
         PaperBroker(data, clock=clock), data, journal, None, lambda t: True, clock=clock
+    )
+    tool = next(t for t in trade_tools(wide, "paper:main") if t.__name__ == "get_risk_limits")
+    assert tool(symbol="NVDA", stop_loss=208)["buy"]["error"].startswith("the spread is 6.0%")
+    limits = RiskLimits(max_spread_pct=D(10))  # a market order may cross this 6% spread
+    gate = OrderGate(
+        PaperBroker(data, clock=clock), data, journal, limits, lambda t: True, clock=clock
     )
     tool = next(t for t in trade_tools(gate, "paper:main") if t.__name__ == "get_risk_limits")
     buy_info = tool(symbol="NVDA", stop_loss=208)["buy"]

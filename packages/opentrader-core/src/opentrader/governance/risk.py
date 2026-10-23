@@ -38,7 +38,8 @@ from ..core.models import (
     Quote,
     Side,
 )
-from ..core.options import expiry_date, multiplier, underlying_of
+from ..core.options import expiry_date, multiplier, resolve_instrument, underlying_of
+from ..core.spreads import SpreadShape, analyze, net_mid, net_natural, pair_shorts
 from .calendar import MARKET_TZ, MarketCalendar
 
 # The loosest each limit may be set, whatever risk.toml says.
@@ -55,7 +56,11 @@ HARD_LIMITS: dict[str, Decimal] = {
     "max_options_pct": Decimal("100"),
     "option_price_band_pct": Decimal("50"),
     "max_crypto_pct": Decimal("100"),
+    "max_spread_pct": Decimal("50"),
 }
+# Limits where a higher value is the stricter one, so tightening keeps the higher.
+HIGHER_IS_STRICTER = frozenset({"market_gap_pct"})
+MAX_MARKET_GAP_PCT = Decimal("100")
 
 
 @dataclass(frozen=True)
@@ -75,6 +80,11 @@ class RiskLimits:
     price_band_pct: Decimal = Decimal("5")  # limit price distance from the latest quote
     check_quote_age: bool = True  # while the market is open, refuse to price off an old quote
     max_quote_age_minutes: int = 15
+    # Market orders: refused when the bid/ask spread is wider than this (% of the midpoint),
+    # and, placed while the regular session is closed, checked as if the price had moved
+    # market_gap_pct against you by the open, where they fill.
+    max_spread_pct: Decimal = Decimal("2")
+    market_gap_pct: Decimal = Decimal("5")
     max_risk_per_trade_pct: Decimal = Decimal("2")  # of equity, lost if the stop-loss is hit
     require_stop_loss: bool = False  # refuse buys that come without a stop-loss
     # Options, once "option" is in asset_classes:
@@ -94,6 +104,8 @@ class RiskLimits:
         for name, cap in HARD_LIMITS.items():
             if getattr(self, name) > cap:
                 raise ValueError(f"{name} can be at most {cap} (a hard limit)")
+        if self.market_gap_pct > MAX_MARKET_GAP_PCT:
+            raise ValueError(f"market_gap_pct can be at most {MAX_MARKET_GAP_PCT}")
         if self.reviewer_mode not in REVIEWER_MODES:
             raise ValueError("reviewer mode must be advise or block")
         if self.reviewer_model and not REVIEWER_MODEL.match(self.reviewer_model):
@@ -186,6 +198,8 @@ class RiskLimits:
                 values[f.name] = mine and theirs
             elif isinstance(mine, bool):
                 values[f.name] = mine or theirs
+            elif f.name in HIGHER_IS_STRICTER:
+                values[f.name] = max(mine, theirs)
             elif isinstance(mine, Decimal | int):
                 values[f.name] = min(mine, theirs)
             elif f.name == "asset_classes":
@@ -276,9 +290,35 @@ class RiskContext:
     now: datetime
     halted: bool = False  # the kill switch file is present
     live: Any = None  # the account's LiveAccount when live trading is on for it
+    leg_quotes: Sequence[Quote | None] = ()  # a spread: each leg's quote, as its legs
+    broker_takes_spreads: bool = False  # the broker's `supports_spreads`
+    gap_pct: Decimal = Decimal(0)  # a market order's cushion while the session is closed
+
+    @property
+    def is_spread(self) -> bool:
+        return self.intent.is_spread
+
+    @property
+    def spread(self) -> SpreadShape | None:
+        """A spread's shape and max loss and gain; None when it isn't a spread one can
+        trade (check_option says why)."""
+        if not self.intent.legs:
+            return None
+        try:
+            return analyze(self.intent)
+        except ValueError:
+            return None
+
+    @property
+    def max_loss(self) -> Decimal | None:
+        """What a spread can lose at expiry, in dollars for the whole order."""
+        shape = self.spread
+        return None if shape is None else shape.max_loss
 
     @property
     def reference_price(self) -> Decimal | None:
+        if self.is_spread:  # the net price trading every leg at its touch would get
+            return net_natural(self.intent, self.leg_quotes)
         q = self.quote
         if q is None:
             return None
@@ -287,9 +327,18 @@ class RiskContext:
 
     @property
     def order_price(self) -> Decimal | None:
+        """The price the checks size the order at: its limit, else the quote it would trade
+        at, a market buy's moved up by `gap_pct` when it waits for the open."""
         if self.intent.limit_price is not None:
             return self.intent.limit_price
-        return self.reference_price
+        ref = self.reference_price
+        if ref is None or not self.gap_pct or self.intent.side is not Side.BUY:
+            return ref
+        return ref * (1 + self.gap_pct / 100)
+
+    def market_order(self) -> bool:
+        i = self.intent
+        return i.order_type is OrderType.MARKET and i.limit_price is None
 
     @property
     def multiplier(self) -> int:
@@ -312,44 +361,56 @@ class RiskContext:
         held = self.held(symbol)
         return held.quantity if held is not None else Decimal(0)
 
+    def leg_opens(self, symbol: str, side: Side) -> bool:
+        held = self.held_quantity(symbol)
+        return held == 0 or (held > 0) == (side is Side.BUY)
+
     def opens(self) -> bool:
-        """Whether the order opens or adds to a position, rather than closing one."""
-        held = self.held_quantity(self.intent.instrument.symbol)
-        return held == 0 or (held > 0) == (self.intent.side is Side.BUY)
+        """Whether the order opens or adds to a position, rather than closing one. A spread
+        opens unless every one of its legs closes."""
+        return any(self.leg_opens(inst.symbol, side) for inst, side, _ in self.intent.leg_orders())
 
     def reduces(self) -> bool:
         """Whether the order only shrinks a position: against what is held, and for no more
         than is held less what open orders on the same side already take off it. Such an order
-        can't open or grow anything, whatever it is worth."""
+        can't open or grow anything, whatever it is worth. A spread, only if each leg does."""
         if self.opens():
             return False
-        i = self.intent
-        held = abs(self.held_quantity(i.instrument.symbol))
-        return i.quantity <= held - self.pending(i.instrument.symbol, i.side)
+        return all(
+            qty <= abs(self.held_quantity(inst.symbol)) - self.pending(inst.symbol, side)
+            for inst, side, qty in self.intent.leg_orders()
+        )
 
     def pending(self, symbol: str, side: Side) -> Decimal:
-        """What open orders on this side of `symbol` would still fill. A bracket's stop and
-        target legs count once: when one fills, the other is cancelled."""
+        """What open orders on this side of `symbol` would still fill, the legs of open
+        spreads included. A bracket's stop and target legs count once: when one fills, the
+        other is cancelled."""
         legs: dict[str, Decimal] = {}
         for o in self.open_orders:
-            if o.intent.instrument.symbol == symbol and o.intent.side is side:
-                group = o.parent_id or o.order_id
-                legs[group] = max(
-                    legs.get(group, Decimal(0)), o.intent.quantity - o.filled_quantity
-                )
+            group = o.parent_id or o.order_id
+            left = o.intent.quantity - o.filled_quantity  # spreads, for a spread
+            for inst, leg_side, qty in o.intent.leg_orders():
+                if inst.symbol == symbol and leg_side is side:
+                    each = qty / o.intent.quantity  # a leg's ratio; 1 for a one-leg order
+                    legs[group] = max(legs.get(group, Decimal(0)), left * each)
         return sum(legs.values(), Decimal(0))
 
     def held(self, symbol: str) -> Position | None:
         return next((p for p in self.positions if p.instrument.symbol == symbol), None)
 
     def open_buys(self, symbol: str | None = None) -> list[Order]:
-        """Open buy orders, which will add to positions if they fill."""
+        """Open one-leg buy orders, which will add to positions if they fill. (Open spreads
+        are counted on their own: see `open_spreads`.)"""
         return [
             o
             for o in self.open_orders
             if o.intent.side is Side.BUY
+            and not o.intent.legs
             and (symbol is None or o.intent.instrument.symbol == symbol)
         ]
+
+    def open_spreads(self) -> list[Order]:
+        return [o for o in self.open_orders if o.intent.legs]
 
 
 @dataclass(frozen=True)
@@ -438,6 +499,8 @@ def check_market_hours(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    if ctx.is_spread:  # priced off every leg's quote
+        return _check_spread_price(ctx, limits)
     ref = ctx.reference_price
     if ref is None:
         return CheckResult("price", False, f"no quote for {ctx.intent.instrument.symbol}")
@@ -456,6 +519,8 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult("price", True, f"stop {i.stop_price}, quote {ref}")
     if ctx.is_option and (limit is None or i.order_type is not OrderType.LIMIT):
         return CheckResult("price", False, "options need a limit price; their spreads are wide")
+    if ctx.market_order():
+        return _market_price(ctx, limits, ref)
     if limit is None or ctx.intent.order_type is not OrderType.LIMIT:
         return CheckResult("price", True, f"quote {ref}")
     band = limits.price_band_pct
@@ -477,18 +542,107 @@ def check_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     return CheckResult("price", True, f"limit {limit} within {off:.1f}% of {ref}")
 
 
+def _check_spread_price(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """A spread's net limit against the net of its legs' midpoints, with the option band."""
+    i = ctx.intent
+    limit = i.limit_price
+    assert limit is not None  # a spread intent always has one
+    quotes = list(ctx.leg_quotes)
+    if len(quotes) != len(i.legs):
+        return CheckResult("price", False, "no quotes for the spread's legs")
+    missing = [
+        leg.instrument.symbol
+        for leg, q in zip(i.legs, quotes, strict=True)
+        if q is None or not q.bid or not q.ask
+    ]
+    if missing:
+        return CheckResult("price", False, f"no bid and ask for {', '.join(missing)}")
+    mid = net_mid(i, ctx.leg_quotes)
+    what = "debit" if i.side is Side.BUY else "credit"
+    if mid is None or mid <= 0:
+        return CheckResult(
+            "price", False, f"the legs' quotes give no net {what} to price the spread against"
+        )
+    mid = mid.quantize(Decimal("0.0001"))
+    band = limits.option_price_band_pct
+    if (limit < mid) if i.side is Side.BUY else (limit > mid):
+        return CheckResult("price", True, f"net {what} {limit} rests away from the mid {mid}")
+    off = abs(limit - mid) / mid * 100
+    if off > band:
+        return CheckResult(
+            "price",
+            False,
+            f"net {what} {limit} is {off:.1f}% from the legs' mid {mid} (band {band}%)",
+        )
+    return CheckResult("price", True, f"net {what} {limit} within {off:.1f}% of the mid {mid}")
+
+
+def _market_price(ctx: RiskContext, limits: RiskLimits, ref: Decimal) -> CheckResult:
+    """A market order trades at whatever the other side shows: refuse one into a wide spread,
+    and say what the checks priced it at."""
+    wide = _wide_spread(ctx, limits)
+    if wide:
+        return CheckResult("price", False, wide)
+    q = ctx.quote
+    buy = ctx.intent.side is Side.BUY
+    side = "ask" if buy else "bid"
+    there = q is not None and (q.ask if buy else q.bid)
+    detail = f"quote {ref}" if there else f"no {side}; priced on the last trade {ref}"
+    if ctx.gap_pct and buy:
+        detail += (
+            f"; the market is closed, so it fills at the open: checked at {ctx.order_price:.2f}, "
+            f"{ctx.gap_pct}% above"
+        )
+    return CheckResult("price", True, detail)
+
+
+def _wide_spread(ctx: RiskContext, limits: RiskLimits) -> str:
+    """Why a market order is refused for its spread, or "" when the spread is fine."""
+    q = ctx.quote
+    if not ctx.market_order() or q is None or not (q.bid and q.ask) or q.bid <= 0:
+        return ""
+    if q.ask < q.bid:
+        return ""
+    mid = (q.bid + q.ask) / 2
+    spread = (q.ask - q.bid) / mid * 100
+    if spread <= limits.max_spread_pct:
+        return ""
+    return (
+        f"the spread is {spread:.1f}% (bid {q.bid}, ask {q.ask}; the limit is "
+        f"{limits.max_spread_pct}%): a market order would pay it, so use a limit order"
+    )
+
+
+def market_gap(ctx: RiskContext, limits: RiskLimits) -> Decimal:
+    """`limits.market_gap_pct` for a stock market order placed while the regular session is
+    closed (it waits for the open, after a night's or a weekend's news), else 0. Crypto never
+    closes; options take limit orders only."""
+    if not ctx.market_order() or ctx.is_crypto or ctx.is_option:
+        return Decimal(0)
+    if MarketCalendar(limits.market_closed_dates).session(ctx.now).open:
+        return Decimal(0)
+    return limits.market_gap_pct
+
+
 def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     """An old quote makes every price-based check wrong (a gap since then, a halt), and
     delayed feeds are common. Outside the regular session quotes are old by nature, so the
     check only applies while the market is open."""
     if not limits.check_quote_age:
         return CheckResult("quote_age", True, "not enforced")
-    if ctx.quote is None:
-        return CheckResult("quote_age", False, f"no quote for {ctx.intent.instrument.symbol}")
+    quotes: Sequence[Quote | None] = [ctx.quote]
+    if ctx.is_spread:  # every leg's quote, judged by the oldest
+        quotes = list(ctx.leg_quotes)
+        if len(quotes) != len(ctx.intent.legs):
+            return CheckResult("quote_age", False, "no quotes for the spread's legs")
+    for (inst, _, _), q in zip(ctx.intent.leg_orders(), quotes, strict=True):
+        if q is None:
+            return CheckResult("quote_age", False, f"no quote for {inst.symbol}")
     session = MarketCalendar(limits.market_closed_dates).session(ctx.now)
     if not session.open and not ctx.is_crypto:  # crypto never closes, so its quotes stay fresh
         return CheckResult("quote_age", True, "market closed; not checked")
-    ts = ctx.quote.ts if ctx.quote.ts.tzinfo else ctx.quote.ts.replace(tzinfo=UTC)
+    oldest = min((q for q in quotes if q is not None), key=lambda q: _aware(q.ts))
+    ts = _aware(oldest.ts)
     minutes = (ctx.now - ts).total_seconds() / 60
     if minutes > limits.max_quote_age_minutes:
         return CheckResult(
@@ -501,10 +655,33 @@ def check_quote_age(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     return CheckResult("quote_age", True, f"{max(minutes, 0):.0f} minutes old")
 
 
+def _aware(ts: datetime) -> datetime:
+    return ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+
+
 def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     """What the trade loses if the stop-loss is hit, as a share of equity. This is how
-    traders size positions, and it only exists once a buy carries a stop-loss."""
+    traders size positions, and it only exists once a buy carries a stop-loss. A spread's
+    is its max loss: the debit, or the width less the credit."""
     i = ctx.intent
+    if ctx.is_spread:
+        if ctx.reduces():
+            return CheckResult("risk_at_stop", True, "closes a spread")
+        risk = ctx.max_loss
+        equity = ctx.account.equity
+        if risk is None:
+            return CheckResult("risk_at_stop", False, "cannot measure the spread's max loss")
+        if equity <= 0:
+            return CheckResult("risk_at_stop", False, "cannot size against zero equity")
+        pct = risk / equity * 100
+        if pct > limits.max_risk_per_trade_pct:
+            return CheckResult(
+                "risk_at_stop",
+                False,
+                f"the spread can lose {_money(risk)} ({pct:.2f}% of equity); the limit is "
+                f"{limits.max_risk_per_trade_pct}%",
+            )
+        return CheckResult("risk_at_stop", True, f"max loss {_money(risk)} ({pct:.2f}%)")
     if i.side is not Side.BUY:
         return CheckResult("risk_at_stop", True, "not a buy")
     entry = ctx.order_price
@@ -556,7 +733,10 @@ def check_risk_at_stop(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_order_notional(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """A spread opening is valued at its max loss, what it puts at stake."""
     notional = ctx.notional
+    if ctx.is_spread and notional is not None and not ctx.reduces():
+        notional = ctx.max_loss
     if notional is None:
         return CheckResult("order_notional", False, "cannot value the order without a price")
     if ctx.reduces():
@@ -575,6 +755,10 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
     """The most whole shares a buy can be and still pass the sizing checks, priced exactly as
     the checks will price it. `ctx.intent` supplies the symbol, the limit price and the
     stop-loss; its quantity is ignored."""
+    wide = _wide_spread(ctx, limits)
+    if wide:
+        return {"error": wide}
+    ctx = replace(ctx, gap_pct=market_gap(ctx, limits))
     unit = ctx.order_price
     if unit is None or unit <= 0:
         return {"error": "no price for this symbol, so a buy can't be sized"}
@@ -620,7 +804,12 @@ def max_buy_shares(ctx: RiskContext, limits: RiskLimits) -> dict[str, Any]:
         key: shares[binding] if ctx.is_crypto else int(shares[binding]),
         "limited_by": binding,
         "priced_at": unit,
-        "priced_from": "your limit price" if ctx.intent.limit_price else "the live quote",
+        "priced_from": "your limit price"
+        if ctx.intent.limit_price
+        else f"the live quote plus {ctx.gap_pct}%, since the market is closed and it fills at "
+        "the open"
+        if ctx.gap_pct and ctx.intent.side is Side.BUY
+        else "the live quote",
     }
     if ctx.is_option:
         out["contract_multiplier"] = mult
@@ -635,7 +824,8 @@ def _value(p: Position) -> Decimal:
 
 
 def _long_premium(ctx: RiskContext) -> Decimal:
-    """Long options held plus open option buys, at market value or limit price."""
+    """Long options held plus open option buys, at market value or limit price, plus what
+    spreads can lose: the collateral of covered shorts held, and open spreads' max loss."""
     held = sum(
         (_value(p) for p in ctx.positions if p.instrument.option is not None and p.quantity > 0),
         Decimal(0),
@@ -649,7 +839,15 @@ def _long_premium(ctx: RiskContext) -> Decimal:
             continue  # buying back a short
         price = o.intent.limit_price or Decimal(0)
         pending += price * (o.intent.quantity - o.filled_quantity) * multiplier(o.intent.instrument)
-    return held + pending
+    for o in ctx.open_spreads():
+        if all(not ctx.leg_opens(inst.symbol, side) for inst, side, _ in o.intent.leg_orders()):
+            continue  # closing a spread
+        try:
+            shape = analyze(o.intent)
+        except ValueError:
+            continue
+        pending += shape.max_loss * (o.intent.quantity - o.filled_quantity) / o.intent.quantity
+    return held + pending + _pair_collateral(ctx)
 
 
 def _spendable(ctx: RiskContext) -> Decimal:
@@ -680,8 +878,11 @@ def _crypto_exposure(ctx: RiskContext) -> Decimal:
 
 
 def check_buying_power(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """A spread opening needs its max loss: the debit, or a credit spread's collateral."""
     notional = ctx.notional
-    if ctx.intent.side is Side.SELL:
+    if ctx.is_spread and not ctx.reduces():
+        notional = ctx.max_loss
+    elif ctx.intent.side is Side.SELL:
         return CheckResult("buying_power", True, "sells free cash")
     spendable = _spendable(ctx)
     if notional is None or notional > spendable:
@@ -691,6 +892,8 @@ def check_buying_power(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    if ctx.is_spread:
+        return _spread_position_size(ctx, limits)
     if ctx.intent.side is Side.SELL:
         return CheckResult("position_size", True, "reduces the position")
     notional, equity = ctx.notional, ctx.account.equity
@@ -721,11 +924,42 @@ def check_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     return CheckResult("position_size", True, f"{pct:.1f}% of equity")
 
 
+def _spread_position_size(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """A spread's max loss, as a share of equity."""
+    if ctx.reduces():
+        return CheckResult("position_size", True, "closes a spread")
+    risk, equity = ctx.max_loss, ctx.account.equity
+    if risk is None:
+        return CheckResult("position_size", False, "cannot value the spread")
+    if equity <= 0:
+        return CheckResult("position_size", False, "cannot size against zero equity")
+    pct = risk / equity * 100
+    if pct > limits.max_position_pct:
+        return CheckResult(
+            "position_size",
+            False,
+            f"its max loss would be {pct:.1f}% of equity; the limit is {limits.max_position_pct}%",
+        )
+    return CheckResult("position_size", True, f"max loss {pct:.1f}% of equity")
+
+
 def check_open_positions(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     symbol = ctx.intent.instrument.symbol
     # Symbols with resting buys count as positions: they become one if the order fills.
     symbols = {p.instrument.symbol for p in ctx.positions if p.quantity}
     symbols |= {o.intent.instrument.symbol for o in ctx.open_buys()}
+    for o in ctx.open_spreads():  # each leg of a resting spread is a position once it fills
+        symbols |= {inst.symbol for inst, _, _ in o.intent.leg_orders()}
+    if ctx.is_spread:
+        new = {inst.symbol for inst, _, _ in ctx.intent.leg_orders()} - symbols
+        if ctx.opens() and new and len(symbols) + len(new) > limits.max_open_positions:
+            return CheckResult(
+                "open_positions",
+                False,
+                f"already {len(symbols)} positions, counting open orders; the spread's legs "
+                f"would add {len(new)}",
+            )
+        return CheckResult("open_positions", True)
     if ctx.intent.side is Side.BUY and symbol not in symbols:
         if len(symbols) >= limits.max_open_positions:
             return CheckResult(
@@ -746,6 +980,8 @@ def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         if i.side is Side.SELL and i.instrument.asset_class is AssetClass.EQUITY:
             return _keeps_calls_covered(ctx)
         return CheckResult("option", True, "not an option")
+    if ctx.is_spread:
+        return _check_spread(ctx, limits)
     today = ctx.now.astimezone(MARKET_TZ).date()
     expiry = expiry_date(option)
     if expiry < today:
@@ -765,6 +1001,10 @@ def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
                 f"holding {abs(held):f} contracts; {i.side.value} at most {most} to close (an "
                 "order can't close and open at once)",
             )
+        if i.side is Side.SELL:  # a long sold may be what covers a short contract
+            uncovered = _uncovers(ctx)
+            if uncovered is not None:
+                return uncovered
         return CheckResult("option", True, f"closes {i.quantity:f} of {abs(held):f} contracts")
     if expiry == today and not limits.allow_same_day_expiry:
         return CheckResult(
@@ -801,6 +1041,7 @@ def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         (inst.option.strike * multiplier(inst) * n for inst, n in written if inst.option),
         Decimal(0),
     )
+    held_back += _pair_collateral(ctx)  # what spreads held can still lose
     free = min(ctx.account.buying_power, ctx.account.cash - held_back)
     if need > free:
         also = f" after {_money(held_back)} for puts already written" if held_back else ""
@@ -813,21 +1054,146 @@ def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     return CheckResult("option", True, f"secured by {_money(need)} of cash")
 
 
+def _check_spread(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    """A spread: a vertical or an iron condor (see `core.spreads`), every short leg covered
+    by a long leg of the same order. It opens every leg or closes every leg; a close may not
+    leave a short contract held uncovered."""
+    i = ctx.intent
+    if not ctx.broker_takes_spreads:
+        return CheckResult(
+            "option",
+            False,
+            "this broker connector doesn't take spreads as one order (Alpaca and paper do)",
+        )
+    try:
+        shape = analyze(i)
+    except ValueError as exc:
+        return CheckResult("option", False, str(exc))
+    today = ctx.now.astimezone(MARKET_TZ).date()
+    if shape.expiry < today:
+        return CheckResult("option", False, f"the contracts expired on {shape.expiry}")
+    legs = i.leg_orders()
+    opening = [inst.symbol for inst, side, _ in legs if ctx.leg_opens(inst.symbol, side)]
+    if opening and len(opening) < len(legs):
+        return CheckResult(
+            "option",
+            False,
+            f"it would close some legs and open {', '.join(opening)}; a spread opens every leg "
+            "or closes every leg (close the legs held on their own first)",
+        )
+    if not opening:
+        for inst, side, qty in legs:
+            held = abs(ctx.held_quantity(inst.symbol))
+            free = held - ctx.pending(inst.symbol, side)
+            if qty > free:
+                return CheckResult(
+                    "option",
+                    False,
+                    f"holding {held:f} of {inst.symbol}, {max(free, Decimal(0)):f} not on open "
+                    f"orders; the spread would {side.value} {qty:f} (an order can't close and "
+                    "open at once)",
+                )
+        uncovered = _uncovers(ctx)
+        if uncovered is not None:
+            return uncovered
+        return CheckResult("option", True, f"closes a {shape.kind}")
+    if shape.expiry == today and not limits.allow_same_day_expiry:
+        return CheckResult(
+            "option",
+            False,
+            "it expires today; set allow_same_day_expiry in risk.toml to open such positions",
+        )
+    return CheckResult(
+        "option",
+        True,
+        f"{shape.kind}, expires {shape.expiry}; each short leg covered by a long one, max loss "
+        f"{_money(shape.max_loss)}",
+    )
+
+
+def _holdings(ctx: RiskContext) -> dict[str, Decimal]:
+    return {p.instrument.symbol: p.quantity for p in ctx.positions if p.quantity}
+
+
+def _needs(holdings: dict[str, Decimal]) -> tuple[dict[str, Decimal], Decimal]:
+    """What short options held need behind them: shares per underlying for calls no long
+    call covers, and cash for such puts plus what covered spreads can still lose."""
+    pairs, unpaired = pair_shorts(holdings)
+    shares: dict[str, Decimal] = {}
+    cash = sum((p.collateral for p in pairs), Decimal(0))
+    for symbol, n in unpaired.items():
+        inst = resolve_instrument(symbol)
+        o = inst.option
+        if o is None:
+            continue
+        if o.right is OptionRight.CALL:
+            shares[o.underlying] = shares.get(o.underlying, Decimal(0)) + n * multiplier(inst)
+        else:
+            cash += o.strike * multiplier(inst) * n
+    return shares, cash
+
+
+def _uncovers(ctx: RiskContext) -> CheckResult | None:
+    """A failed check when selling a long contract (alone or as a spread's leg) would leave
+    a short contract held with nothing behind it: no long one, and too few shares (a call)
+    or too little cash (a put). None when it leaves nothing worse covered than before."""
+    before = _holdings(ctx)
+    after = dict(before)
+    for inst, side, qty in ctx.intent.leg_orders():
+        after[inst.symbol] = after.get(inst.symbol, Decimal(0)) + (
+            qty if side is Side.BUY else -qty
+        )
+    shares_before, cash_before = _needs(before)
+    shares_after, cash_after = _needs(after)
+    for underlying, need in shares_after.items():
+        if need <= shares_before.get(underlying, Decimal(0)):
+            continue
+        free = ctx.held_quantity(underlying) - ctx.pending(underlying, Side.SELL)
+        if need > free:
+            return CheckResult(
+                "option",
+                False,
+                f"it would leave short {underlying} calls needing {need:f} shares with "
+                f"{max(free, Decimal(0)):f} free (naked calls are never allowed); close the "
+                "spread as a whole, or buy the short calls back first",
+            )
+    if cash_after > cash_before and cash_after > ctx.account.cash:
+        return CheckResult(
+            "option",
+            False,
+            f"short puts left without their long put would need {_money(cash_after)} of cash; "
+            f"{_money(ctx.account.cash)} is held (naked puts are never allowed); close the "
+            "spread as a whole, or buy the short puts back first",
+        )
+    return None
+
+
+def _pair_collateral(ctx: RiskContext) -> Decimal:
+    """What spreads held can still lose: covered short contracts whose long leg is further
+    out of the money."""
+    pairs, _ = pair_shorts(_holdings(ctx))
+    return sum((p.collateral for p in pairs), Decimal(0))
+
+
 def _written(
     ctx: RiskContext, underlying: str, right: OptionRight
 ) -> list[tuple[Instrument, Decimal]]:
-    """The calls or puts on `underlying` written: short contracts held, and open sells of
-    contracts not held (sells to open), with how many of each."""
+    """The calls or puts on `underlying` written: short contracts held that no long
+    contract held covers, and open one-leg sells of contracts not held (sells to open), with
+    how many of each. A spread's short legs are covered by its long legs."""
     out: list[tuple[Instrument, Decimal]] = []
-    for p in ctx.positions:
-        o = p.instrument.option
-        if o is not None and p.quantity < 0 and o.underlying == underlying and o.right is right:
-            out.append((p.instrument, -p.quantity))
+    _, unpaired = pair_shorts(_holdings(ctx))
+    for symbol, n in unpaired.items():
+        inst = resolve_instrument(symbol)
+        o = inst.option
+        if o is not None and o.underlying == underlying and o.right is right:
+            out.append((inst, n))
     for order in ctx.open_orders:
         i = order.intent
         o = i.instrument.option
         if (
-            i.side is Side.SELL
+            not i.legs
+            and i.side is Side.SELL
             and o is not None
             and o.underlying == underlying
             and o.right is right
@@ -859,9 +1225,11 @@ def _keeps_calls_covered(ctx: RiskContext) -> CheckResult:
 
 
 def check_options_exposure(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
-    if not ctx.is_option or ctx.intent.side is not Side.BUY or not ctx.opens():
+    """Long premium held and on open buys, plus what spreads held or open can lose."""
+    spread = ctx.is_spread and ctx.opens()
+    if not spread and (not ctx.is_option or ctx.intent.side is not Side.BUY or not ctx.opens()):
         return CheckResult("options_exposure", True, "not an option buy")
-    notional, equity = ctx.notional, ctx.account.equity
+    notional, equity = ctx.max_loss if spread else ctx.notional, ctx.account.equity
     if notional is None or equity <= 0:
         return CheckResult("options_exposure", False, "cannot value the order")
     pct = (_long_premium(ctx) + notional) / equity * 100
@@ -911,7 +1279,7 @@ def check_orders_per_day(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 def check_daily_loss(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     start = ctx.start_of_day_equity
-    if ctx.intent.side is Side.SELL or not start:
+    if not start or (ctx.intent.side is Side.SELL and not ctx.is_spread):
         return CheckResult("daily_loss", True)
     if ctx.reduces():
         return CheckResult("daily_loss", True, "buys back a short")
@@ -929,14 +1297,15 @@ def check_duplicate(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
     i = ctx.intent
     for order in ctx.open_orders:
         o = order.intent
-        same = (o.instrument, o.side, o.quantity, o.order_type, o.limit_price, o.stop_price) == (
-            i.instrument,
-            i.side,
-            i.quantity,
-            i.order_type,
-            i.limit_price,
-            i.stop_price,
-        )
+        same = (
+            o.instrument,
+            o.side,
+            o.quantity,
+            o.order_type,
+            o.limit_price,
+            o.stop_price,
+            o.legs,
+        ) == (i.instrument, i.side, i.quantity, i.order_type, i.limit_price, i.stop_price, i.legs)
         if same:
             return CheckResult("duplicate", False, f"same as open order {order.order_id}")
     return CheckResult("duplicate", True)
@@ -968,7 +1337,13 @@ class RiskEngine:
         self.limits = limits
         self.rules = (*BUILTIN_RULES, *extra_rules)
 
+    def priced(self, ctx: RiskContext) -> RiskContext:
+        """`ctx` with the market-order cushion these limits call for, so the checks and the
+        ticket size the order alike."""
+        return replace(ctx, gap_pct=market_gap(ctx, self.limits))
+
     def check(self, ctx: RiskContext) -> RiskReport:
+        ctx = self.priced(ctx)
         results = []
         for rule in self.rules:
             try:

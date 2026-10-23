@@ -403,3 +403,67 @@ def test_the_price_band_only_catches_limits_that_would_trade_at_once():
     assert "band" in failures(ctx(intent(side=Side.SELL, limit=80), positions=[held]))["price"]
     assert "price" not in failures(ctx(intent(limit=80)))  # a buy waiting 20% down
     assert "band" in failures(ctx(intent(limit=120)))["price"]
+
+
+SATURDAY = datetime(2026, 10, 17, 16, 0, tzinfo=UTC)
+
+
+def detail(context, name, limits=None):
+    report = RiskEngine(limits or RiskLimits()).check(context)
+    return next(c for c in report.checks if c.name == name)
+
+
+def test_a_market_order_into_a_wide_spread_is_refused():
+    wide = Quote(AAPL, D("95"), D("105"), D("100"), NOON_ET)  # a 10% spread
+    assert "the spread is 10.0%" in failures(ctx(quote=wide))["price"]
+    assert "use a limit order" in failures(ctx(quote=wide))["price"]
+    assert "price" not in failures(ctx(quote=wide), max_spread_pct=D(12))
+    assert "price" not in failures(ctx(intent(limit="100"), quote=wide))  # a limit is fine
+    tight = Quote(AAPL, D("99.9"), D("100.1"), D("100"), NOON_ET)
+    assert detail(ctx(quote=tight), "price").detail == "quote 100.1"
+
+
+def test_a_market_buy_with_no_ask_says_it_priced_on_the_last_trade():
+    no_ask = Quote(AAPL, D("99"), None, D("100"), NOON_ET)
+    assert detail(ctx(quote=no_ask), "price").detail == "no ask; priced on the last trade 100"
+
+
+def test_a_market_buy_while_closed_is_checked_above_the_quote():
+    weekend = ctx(
+        intent(qty="96"), now=SATURDAY, quote=Quote(AAPL, D(100), D(100), D(100), SATURDAY)
+    )
+    # 96 at $100 is $9,600, under the $10,000 an order; 5% above the quote it's $10,080
+    assert "$10,080.00 is over" in failures(weekend)["order_notional"]
+    check = detail(weekend, "price")
+    assert check.passed and "fills at the open: checked at 105.00, 5% above" in check.detail
+    assert "order_notional" not in failures(weekend, market_gap_pct=D(0))
+    open_now = ctx(intent(qty="96"))
+    assert "order_notional" not in failures(open_now)
+    # limits, sells and crypto aren't cushioned
+    assert "order_notional" not in failures(ctx(intent(qty="96", limit="100"), now=SATURDAY))
+    btc = intent(qty="0.096", symbol="BTC/USD", asset_class=AssetClass.CRYPTO)
+    crypto = ctx(btc, price="100000", now=SATURDAY)
+    assert RiskEngine(RiskLimits()).priced(crypto).gap_pct == 0
+
+
+def test_the_sizing_tool_uses_the_same_cushion():
+    from opentrader.governance.risk import max_buy_shares
+
+    weekend = ctx(intent(qty="1"), now=SATURDAY)
+    out = max_buy_shares(weekend, RiskLimits())
+    assert out["max_shares"] == 95 and out["priced_at"] == D("105.00")
+    assert out["priced_from"].startswith("the live quote plus 5%")
+    wide = ctx(quote=Quote(AAPL, D("95"), D("105"), D("100"), NOON_ET))
+    assert max_buy_shares(wide, RiskLimits())["error"].startswith("the spread is 10.0%")
+
+
+def test_a_playbook_can_only_raise_the_cushion_and_narrow_the_spread():
+    base = RiskLimits()
+    assert base.tightened({"market_gap_pct": 10}).market_gap_pct == 10
+    assert base.tightened({"market_gap_pct": 1}).market_gap_pct == 5
+    assert base.tightened({"max_spread_pct": 1}).max_spread_pct == 1
+    assert base.tightened({"max_spread_pct": 9}).max_spread_pct == 2
+    with pytest.raises(ValueError, match="market_gap_pct can be at most 100"):
+        RiskLimits.from_mapping({"market_gap_pct": 101})
+    with pytest.raises(ValueError, match="max_spread_pct can be at most 50"):
+        RiskLimits.from_mapping({"max_spread_pct": 51})
