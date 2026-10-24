@@ -1,6 +1,6 @@
 """Alerts to every destination in automation.toml's `[[notify]]`: tickets waiting, fills,
-stops and targets that filled, options exercised, assigned or expired, failures, halts and
-the daily loss limit.
+stops and targets that filled, options exercised, assigned or expired, failures, halts, the
+daily loss limit and the monthly model usage cap.
 
 `opentrader run` hands each pass to an `Outbox`. It reads what is new in the journal (fills,
 risk checks, failed signals and jobs), the inbox's pending tickets and the HALT file, turns
@@ -55,6 +55,8 @@ _WATCHED = (
     "halted",
     "resumed",
     "protective_stop",
+    "usage_warning",
+    "usage_cap_reached",
     *EXPIRY_EVENTS,
 )
 
@@ -272,7 +274,9 @@ class Outbox:
                         )
                     ]
             return []
-        if e.kind == "signal_handled" and p.get("failed"):
+        if e.kind in ("usage_warning", "usage_cap_reached"):
+            return [_usage_alert(e)]
+        if e.kind == "signal_handled" and p.get("failed") and not p.get("skipped"):
             sid = str(p.get("signal_id", "?"))
             return [
                 Alert(
@@ -590,6 +594,29 @@ def _expiry_alert(e: JournalEvent) -> Alert:
         e.ticket_id,
         e.id,
     )
+
+
+def _usage_alert(e: JournalEvent) -> Alert:
+    p = e.payload
+    scope = str(p.get("scope", "all"))
+    what = "Model usage" if scope == "all" else f"Usage of {scope}"
+    used, cap = f"{int(p.get('used') or 0):,}", f"{int(p.get('cap') or 0):,}"
+    if e.kind == "usage_warning":
+        note = Notification(
+            f"{what} at {p.get('warn_pct', '?')}% of this month's cap",
+            f"{used} of {cap} tokens used this month. At the cap, model calls stop: the chat "
+            "says so, signals are skipped and the reviewer counts as a reject in block mode.",
+            "warning",
+        )
+    else:
+        note = Notification(
+            f"{what} cap reached",
+            f"{used} of {cap} tokens used this month, so model calls are refused until the "
+            "month ends or the cap is raised. Signals that arrive meanwhile are skipped; "
+            "retry them from Signals in the web UI.",
+            "warning",
+        )
+    return Alert("usage", f"{e.kind}:{p.get('month')}:{scope}", note, event_id=e.id)
 
 
 def _word(halted: bool) -> str:

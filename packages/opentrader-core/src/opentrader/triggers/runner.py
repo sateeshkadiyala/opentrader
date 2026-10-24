@@ -4,6 +4,9 @@ The agent runs with nobody at the terminal. It has the same tools and risk check
 but its order gate puts every ticket in the inbox instead of asking, and no standing rule
 applies, so nothing it proposes is placed until the user approves it. `make_agent` builds a
 fresh agent for each run (fresh broker state, fresh history), so one run can't steer the next.
+
+A signal that arrives once the monthly model usage cap is reached is skipped, not retried:
+its record says why, and Signals in the web UI can retry it once the cap allows.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ class RunOutcome:
     tickets: tuple[str, ...]  # tickets the run put in the inbox
     answer: str
     error: str | None = None
+    skipped: bool = False  # the usage cap refused the model call
 
 
 class Automation:
@@ -88,7 +92,11 @@ class Automation:
                 origin,
                 signal_prompt(signal, self.asset_classes),
             )
-            if outcome.error and outcome.tickets:
+            if outcome.skipped and not outcome.tickets:
+                self.signals.mark_handled(
+                    signal, f"skipped: {outcome.error}", [], failed=True, skipped=True
+                )
+            elif outcome.error and outcome.tickets:
                 # It failed after queuing a ticket: retrying would queue the same trade again.
                 outcome = replace(outcome, error=f"{outcome.error} (after queuing a ticket)")
                 self.signals.mark_handled(signal, outcome.error or "", list(outcome.tickets))
@@ -165,6 +173,8 @@ class Automation:
             # the run may have queued tickets before it failed; the journal knows which
             fresh = tuple(t for t in self._queued(origin) if t not in before)
             return RunOutcome(origin, fresh, "", _error(exc))
+        if result.stop_reason == "usage_cap":
+            return RunOutcome(origin, queued_tickets(result), "", result.text, skipped=True)
         return RunOutcome(origin, queued_tickets(result), result.text)
 
     def _queued(self, origin: str) -> list[str]:

@@ -6,7 +6,8 @@ without tool calls or the step budget runs out. Providers never run tools themse
 
 Long chats are kept in bounds two ways: the oldest whole exchanges are dropped once the
 history passes `max_history_chars`, and a session stops calling the model once it has used
-`token_budget` tokens.
+`token_budget` tokens. A metered gateway that refuses a call (a monthly usage cap, see
+`governance/usage.py`) ends the turn with its message.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from ..models.gateway import AssistantTurn, ModelGateway, ToolCall
+from ..models.gateway import AssistantTurn, ModelGateway, ToolCall, UsageCapReached
 from ..tools.registry import Tier, ToolRegistry, ToolSpec
 
 DEFAULT_SYSTEM_PROMPT = """\
@@ -111,7 +112,7 @@ class TurnResult:
     text: str
     tool_runs: tuple[ToolRun, ...]
     steps: int
-    stop_reason: Literal["answered", "step_limit", "token_budget"]
+    stop_reason: Literal["answered", "step_limit", "token_budget", "usage_cap"]
 
 
 EventHandler = Callable[[str, Any], None]
@@ -166,11 +167,17 @@ class Engine:
             dropped = trim_history(session.messages, self.max_history_chars)
             if dropped:
                 self._emit("trimmed", dropped)
-            turn = self.gateway.complete(
-                model=session.model,
-                messages=session.messages + nudge,
-                tools=self.tools.schemas() or None,
-            )
+            try:
+                turn = self.gateway.complete(
+                    model=session.model,
+                    messages=session.messages + nudge,
+                    tools=self.tools.schemas() or None,
+                )
+            except UsageCapReached as exc:
+                text = str(exc)
+                session.messages.append({"role": "assistant", "content": text})
+                self._emit("answer", text)
+                return TurnResult(text, tuple(runs), step - 1, "usage_cap")
             nudge = []
             if turn.usage:
                 session.tokens_used += turn.usage.input_tokens + turn.usage.output_tokens

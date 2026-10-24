@@ -12,8 +12,10 @@ It can only make things stricter. It never approves anything:
 - in `advise` mode the verdict is shown and a human can approve regardless.
 
 Anything but a well-formed answer in time (a model error, a timeout, malformed output) is
-"unavailable", never ok. Signal text, the agent's rationale and journal entries reach the
-prompt as fenced data, since strangers can write them.
+"unavailable", never ok. A call refused by the monthly usage cap is a reject in `block` mode
+(the order is blocked, never let through unread) and unavailable in `advise` mode. Signal
+text, the agent's rationale and journal entries reach the prompt as fenced data, since
+strangers can write them.
 """
 
 from __future__ import annotations
@@ -33,8 +35,9 @@ from ..connectors.tools import to_jsonable
 from ..core.models import Account, OrderIntent, Position, Quote
 from ..core.spreads import analyze
 from ..journal import Journal
-from ..models.gateway import AisuiteGateway, ModelGateway
+from ..models.gateway import AisuiteGateway, ModelGateway, UsageCapReached
 from .risk import RiskReport
+from .usage import MeteredGateway, UsageMeter
 
 Verdict = Literal["ok", "concern", "reject", "unavailable"]
 VERDICTS = ("ok", "concern", "reject")
@@ -47,7 +50,14 @@ MAX_PLAYBOOK = 4000
 MAX_SIGNAL = 2000
 RECENT_EVENTS = 5
 # journal kinds that say nothing about a symbol's trading, or carry model chatter
-_SKIP_KINDS = {"model_turn", "tool_run", "session_start", "equity_snapshot", "ticket_reviewed"}
+_SKIP_KINDS = {
+    "model_turn",
+    "model_usage",
+    "tool_run",
+    "session_start",
+    "equity_snapshot",
+    "ticket_reviewed",
+}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 
 SYSTEM_PROMPT = """You review stock and option order tickets for a retail trader, before the \
@@ -185,7 +195,8 @@ def fingerprint(intent: OrderIntent, replacing: Sequence[str] = ()) -> str:
 class Reviewer:
     """Asks the reviewer model about a ticket. `model` overrides risk.toml's for this session
     (`--reviewer`); the mode always comes from risk.toml. `playbook_text` is the session's
-    playbook, which the reviewer holds the order to."""
+    playbook, which the reviewer holds the order to. `meter`, when given, checks and records
+    each call against the monthly usage caps."""
 
     def __init__(
         self,
@@ -195,8 +206,10 @@ class Reviewer:
         playbook_text: str | None = None,
         timeout: float | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        meter: UsageMeter | None = None,
     ) -> None:
         self._gateway = gateway
+        self.meter = meter
         self._gateway_lock = threading.Lock()
         self.model = model or None
         self.playbook_text = playbook_text
@@ -220,6 +233,8 @@ class Reviewer:
         with self._gateway_lock:
             if self._gateway is None:
                 self._gateway = AisuiteGateway()
+                if self.meter is not None:
+                    self._gateway = MeteredGateway(self._gateway, self.meter, "reviewer")
             return self._gateway
 
     def review(
@@ -259,6 +274,9 @@ class Reviewer:
             text = self._ask(model, messages, self.timeout_for(model, timeout))
             verdict, reasons = parse_verdict(text)
             error = None
+        except UsageCapReached as exc:  # never looser than asking: block mode blocks
+            verdict = "reject" if mode == "block" else "unavailable"
+            reasons, error = (str(exc)[:MAX_REASON],), None
         except Exception as exc:
             verdict, reasons, error = "unavailable", (), _explain(exc, model)
         if verdict == "unavailable" and not reasons:

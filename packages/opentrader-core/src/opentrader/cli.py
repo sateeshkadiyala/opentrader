@@ -94,6 +94,15 @@ from .governance.calendar import MARKET_TZ
 from .governance.live import DEFAULT_MAX_ORDER as DEFAULT_LIVE_MAX_ORDER
 from .governance.live import DEFAULT_MAX_ORDERS_PER_DAY as DEFAULT_LIVE_ORDERS_PER_DAY
 from .governance.live import HARD_MAX_ORDER as HARD_LIVE_MAX_ORDER
+from .governance.usage import (
+    MeteredGateway,
+    UsageLimits,
+    UsageMeter,
+    hosted,
+    month_name,
+    surface_for,
+    usage_path,
+)
 from .journal import Journal, JournalEvent, results_tools, trade_results
 from .journal.challenges import (
     Challenge,
@@ -527,6 +536,7 @@ def build_desk(
         },
     )
     data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
+    meter = UsageMeter(journal, usage_path())  # every model call, metered against usage.toml
     gate = None
     # Unattended runs never use standing rules: every ticket waits for the user.
     standing = StandingRules(journal) if keeps_journal and queue is None else None
@@ -546,6 +556,7 @@ def build_desk(
             reviewer=Reviewer(
                 model=(reviewer_model or "").strip() or None,
                 playbook_text=playbook.persona if playbook is not None else None,
+                meter=meter,
             ),
             desk=team.name if team else None,
         )
@@ -571,7 +582,7 @@ def build_desk(
                 file=sys.stderr,
             )
         registry = registry.only(wanted)
-    gateway = AisuiteGateway()
+    gateway = MeteredGateway(AisuiteGateway(), meter, surface_for(source))
     handler = journaling(journal, model, on_event)
     prompt = system_prompt(DEFAULT_SYSTEM_PROMPT, playbook, skills)
     consults = None
@@ -1238,9 +1249,15 @@ def _doctor_model(model: str, check: Checkup, gateway: Any = None) -> None:
         )
 
 
-def _doctor_reviewer(model: str, check: Checkup, gateway: Any = None, timeout: int = 0) -> None:
+def _doctor_reviewer(
+    model: str,
+    check: Checkup,
+    gateway: Any = None,
+    timeout: int = 0,
+    meter: UsageMeter | None = None,
+) -> None:
     """One small call to the reviewer model: does it answer in time with a verdict?"""
-    review = Reviewer(gateway).health_check(model, timeout)
+    review = Reviewer(gateway, meter=meter).health_check(model, timeout)
     took = f" ({review.seconds:.1f}s)"
     if review.error:
         check.fail(f"reviewer {model}: {review.error}")
@@ -1253,7 +1270,9 @@ def _doctor_reviewer(model: str, check: Checkup, gateway: Any = None, timeout: i
         check.ok(f"reviewer {model} answered with a verdict{took}")
 
 
-def _doctor_desk(team: DeskConfig, lead: str, check: Checkup, skip_model: bool) -> None:
+def _doctor_desk(
+    team: DeskConfig, lead: str, check: Checkup, skip_model: bool, gateway: Any = None
+) -> None:
     """A desk's file, its playbook, and one call to each role's model (each model once)."""
     check.note(f"desk {team.name} ({team.source}): lead on {lead}")
     if team.playbook and team.playbook not in load_library(home()).playbooks:
@@ -1268,8 +1287,31 @@ def _doctor_desk(team: DeskConfig, lead: str, check: Checkup, skip_model: bool) 
             check.ok(f"role {role.name} on {model}, checked above ({tools})")
         else:
             check.note(f"role {role.name} on {model} ({tools})")
-            _doctor_model(model, check)
+            _doctor_model(model, check, gateway)
             checked.add(model)
+
+
+def _doctor_usage(journal_path: str | None, check: Checkup) -> UsageMeter | None:
+    """usage.toml's caps and this month's use of them; the meter for the checks' own calls."""
+    path = usage_path()
+    try:
+        meter = UsageMeter(Journal(journal_path or ":memory:"), path)
+        limits = meter.limits()
+    except ValueError as exc:
+        check.fail(f"usage caps in {path}: {exc}; every model call is refused until it's fixed")
+        return None
+    except Exception:
+        return None  # the journal check above says why
+    used = meter.month().total.tokens
+    if limits.monthly_tokens:
+        text = f"model usage {used:,} of {limits.monthly_tokens:,} tokens this month ({path})"
+        if used >= limits.monthly_tokens:
+            check.fail(f"{text}: the cap is reached, so model calls are refused")
+        else:
+            check.ok(text)
+    else:
+        check.ok(f"model usage {used:,} tokens this month, no cap")
+    return meter
 
 
 def _doctor_notify(path: Path, check: Checkup) -> None:
@@ -1526,6 +1568,7 @@ def doctor(
         check.ok(f"journal at {journal_path or 'memory (not kept)'}")
     except Exception as exc:
         check.fail(f"journal at {journal_path}: {type(exc).__name__}: {exc}")
+    meter = _doctor_usage(journal_path, check)
 
     check.note(f"broker {broker_ref}")
     quiet = check.echo is not print  # the web UI: every line goes in the checkup
@@ -1589,19 +1632,22 @@ def doctor(
         or os.environ.get("OPENTRADER_MODEL")
         or DEFAULT_MODEL
     )
+    gateway = None
     if skip_model:
         check.note(f"model {model}: skipped")
     else:
+        if meter is not None:  # the checks' calls count too, under "doctor"
+            gateway = MeteredGateway(AisuiteGateway(), meter, "doctor")
         check.note(f"model {model}")
-        _doctor_model(model, check)
+        _doctor_model(model, check, gateway)
     if team is not None:
-        _doctor_desk(team, model, check, skip_model)
+        _doctor_desk(team, model, check, skip_model, gateway)
     reviewer = reviewer_model or limits.reviewer_model
     if reviewer and skip_model:
         check.note(f"reviewer {reviewer}: skipped")
     elif reviewer:
         check.note(f"reviewer {reviewer} ({limits.reviewer_mode} mode)")
-        _doctor_reviewer(reviewer, check, timeout=limits.reviewer_timeout_seconds)
+        _doctor_reviewer(reviewer, check, timeout=limits.reviewer_timeout_seconds, meter=meter)
     if automation:
         _doctor_notify(Path(automation).expanduser(), check)
     if check.failed:
@@ -1631,6 +1677,66 @@ def resume() -> int:
     else:
         print("trading was not halted")
     return 0
+
+
+def show_usage(journal_path: str | None) -> int:
+    """`opentrader usage`: this month's model calls by model and surface, and the caps."""
+    if not journal_path:
+        print(
+            "error: usage is kept in the journal; set --journal or OPENTRADER_JOURNAL to a file",
+            file=sys.stderr,
+        )
+        return 2
+    path = usage_path()
+    meter = UsageMeter(Journal(journal_path), path)
+    try:
+        limits: UsageLimits | None = meter.limits()
+    except ValueError as exc:
+        limits = None
+        print(f"error: usage caps in {path}: {exc}; every model call is refused", file=sys.stderr)
+    month = meter.month()
+    total = month.total
+    print(f"model usage in {month_name(month.start)} (New York time)")
+    print(f"  {_tokens(total)}")
+    if limits is not None and limits.monthly_tokens:
+        print(f"  cap {_cap_left(total.tokens, limits.monthly_tokens)}")
+    elif limits is not None:
+        print("  no monthly cap")
+    if month.by_model:
+        print("by model")
+    for model, tally in sorted(month.by_model.items()):
+        line = f"  {model}: {_tokens(tally)}"
+        if limits is not None:
+            cost = limits.cost(model, tally)
+            if cost is not None:
+                line += f", about ${cost:,.2f}"
+            own = limits.models.get(model)
+            if own is not None and own.monthly_tokens:
+                line += f"; cap {_cap_left(tally.tokens, own.monthly_tokens)}"
+        print(line)
+    if month.by_surface:
+        print("by surface")
+    for surface, tally in sorted(month.by_surface.items()):
+        print(f"  {surface}: {_tokens(tally)}")
+    where = str(path) if path.exists() else f"{path} (no file: no caps)"
+    print(f"caps from {where}" + (", set by your provider" if hosted() else ""))
+    return 0 if limits is not None else 1
+
+
+def _tokens(tally: Any) -> str:
+    calls = f"{tally.calls:,} call{'s' * (tally.calls != 1)}"
+    text = (
+        f"{tally.tokens:,} tokens ({tally.input_tokens:,} in, {tally.output_tokens:,} out), {calls}"
+    )
+    if tally.unknown:
+        text += f", {tally.unknown:,} with no token count from the provider"
+    return text
+
+
+def _cap_left(used: int, cap: int) -> str:
+    if used >= cap:
+        return f"{cap:,} tokens: reached, model calls are refused until next month"
+    return f"{cap:,} tokens: {cap - used:,} left ({used * 100 // cap}% used)"
 
 
 def show_risk(risk_config: str | None, playbook_name: str | None = None) -> int:
@@ -4018,6 +4124,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         backtests=backtests,
         automation_path=str(automation_file),
         risk_path=Path(risk) if risk else None,
+        usage_path=usage_path(),
         on_risk_saved=risk_saved,
         doctor=run_doctor,
         notify_test=notify_test,
@@ -4463,6 +4570,8 @@ def main(argv: list[str] | None = None) -> int:
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")
     risk_cmd.add_argument("--risk", default=risk_default)
     risk_cmd.add_argument("--playbook", help="show the limits as this playbook tightens them")
+    usage_cmd = sub.add_parser("usage", help="this month's model usage and its caps")
+    usage_cmd.add_argument("--journal", default=journal_default)
     report_cmd = sub.add_parser("report", help="closed trades, win rate and P&L from the journal")
     report_cmd.add_argument("--journal", default=journal_default)
     report_cmd.add_argument("--days", type=float, default=30, help="look back this far (0: all)")
@@ -4813,6 +4922,8 @@ def main(argv: list[str] | None = None) -> int:
         return resume()
     if args.command == "risk":
         return show_risk(str(Path(args.risk).expanduser()) if args.risk else None, args.playbook)
+    if args.command == "usage":
+        return show_usage(_path(args.journal))
     if args.command == "report":
         path = str(Path(args.journal).expanduser()) if args.journal else ""
         if not (args.days >= 0 and math.isfinite(args.days)):

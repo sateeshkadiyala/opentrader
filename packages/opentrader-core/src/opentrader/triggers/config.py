@@ -124,6 +124,7 @@ ALERT_KINDS = {
     "failures": "signals, jobs, the signal loop and crypto stop-losses failing",
     "halts": "trading halted or resumed",
     "loss_limit": "the daily loss limit blocking buys",
+    "usage": "the monthly model usage cap nearly or fully used",
 }
 # Fills are off by default: you placed the order, and a busy day would be a stream of them.
 DEFAULT_ALERTS = frozenset(ALERT_KINDS) - {"fills"}
