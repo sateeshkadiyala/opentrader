@@ -469,9 +469,13 @@ def check_kill_switch(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
 
 
 def check_account_mode(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
+    from .live import paper_only  # live.py imports this module
+
     if ctx.mode == "paper":
         return CheckResult("account_mode", True, ctx.mode)
     ref = ctx.intent.account_ref
+    if paper_only():
+        return CheckResult("account_mode", False, "this opentrader is paper-only (hosted)")
     if not limits.allow_live:
         return CheckResult("account_mode", False, "live trading is off (allow_live = false)")
     live = ctx.live

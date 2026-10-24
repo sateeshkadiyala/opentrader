@@ -6,6 +6,9 @@
 # The UI refuses to start until a login is set up (`opentrader ui login setup`, run in the
 # container) and OPENTRADER_PUBLIC_URL is an https:// address. Everything it keeps (journal,
 # login, encrypted secrets, chats) is in the /data volume.
+#
+# The same image runs the hosted gateway for several customers (`opentrader-hosted serve`, see
+# deploy/docker-compose.hosted.yml), with /data as its root and /keys for the customers' keys.
 
 FROM python:3.12-slim AS build
 COPY --from=ghcr.io/astral-sh/uv:0.11.32 /uv /bin/uv
@@ -19,7 +22,7 @@ RUN uv sync --frozen --no-dev --no-editable
 FROM python:3.12-slim
 RUN useradd --system --uid 10001 --user-group --home-dir /data --no-create-home \
         --shell /usr/sbin/nologin opentrader \
-    && mkdir -p /data && chown opentrader:opentrader /data && chmod 700 /data
+    && mkdir -p /data /keys && chown opentrader:opentrader /data /keys && chmod 700 /data /keys
 COPY --from=build /app/.venv /app/.venv
 # OPENTRADER_SECRETS=file: no OS keychain in a container, so saved keys go to the encrypted
 # /data/secrets.json, under the key OPENTRADER_SECRETS_KEY_FILE (or _KEY) names. Keep that key

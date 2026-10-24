@@ -1,0 +1,497 @@
+"""The gateway: invites, sign-in, and each customer's requests reaching their own desk only.
+
+The desks here are real `WebApp`s behind `InstanceAuth`, served on real unix sockets, started
+by a stand-in for subprocess.Popen that runs them in this process (one test starts the real
+`opentrader ui --gateway-socket` process). The clock is a fixed one, moved by hand."""
+
+from __future__ import annotations
+
+import json
+import re
+import stat
+import urllib.parse
+from pathlib import Path
+
+import pytest
+from opentrader_hosted import cli
+from opentrader_hosted.customers import Layout, Roster
+from opentrader_hosted.gateway import (
+    COOKIE,
+    Gateway,
+    HostedError,
+    Instances,
+    _passed_on,
+    check_ui_args,
+)
+
+from opentrader import cli as core_cli
+from opentrader.connectors.secretfile import KEY_FILE_ENV, FileSecrets, read_key
+from opentrader.journal import Journal
+from opentrader.surfaces import remote
+from opentrader.surfaces.web import Snapshot, WebApp, WebServer
+
+PUBLIC = "https://hosted.example"
+HOST = "hosted.example"
+PASSWORD = "correct horse battery"
+BROWSER = "203.0.113.7"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1_800_000_015.0  # 15 seconds into a code's step
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Desk:
+    """A customer's UI as `opentrader ui --gateway-socket` runs it, in this process: what
+    the stand-in spawn returns, with Popen's poll, terminate, wait and kill."""
+
+    def __init__(self, cmd, env, clock, seen):
+        sock = cmd[cmd.index("--gateway-socket") + 1]
+        public = cmd[cmd.index("--public-url") + 1]
+        home = Path(env["OPENTRADER_HOME"])
+        plan, problems = remote.server_plan("127.0.0.1", 0, behind_proxy=True, public_url=public)
+        assert plan is not None, problems
+        store = FileSecrets(home / "secrets.json", *read_key({KEY_FILE_ENV: env[KEY_FILE_ENV]}))
+        auth = remote.InstanceAuth(
+            plan, home, secret=env[remote.INSTANCE_SECRET_ENV], store=lambda: store, clock=clock
+        )
+        journal = Journal(env["OPENTRADER_JOURNAL"], check_same_thread=False)
+        app = WebApp(
+            journal,
+            remote=auth,
+            snapshot=lambda: Snapshot(error="no broker"),
+            place=lambda item, by, **kw: "placed",
+            halt_path=home / "HALT",
+            limits=lambda: {},
+            describe=core_cli.summarize,
+        )
+        handle = app.handle
+
+        def spying(method, target, headers, body=b"", peer=""):
+            seen.append(dict(headers))
+            return handle(method, target, headers, body, peer)
+
+        app.handle = spying
+        self.server = WebServer(app, unix=sock)
+        self.server.start()
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        if self.returncode is None:
+            self.server.stop()
+            self.returncode = 0
+
+    kill = terminate
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class Hosting:
+    """A gateway behind a proxy at 127.0.0.1, with its customers and their desks."""
+
+    def __init__(self, tmp_path, run_dir):
+        self.clock = Clock()
+        self.layout = Layout(tmp_path / "root", run=run_dir)
+        self.roster = Roster(self.layout, self.clock)
+        self.spawned: list[tuple[str, dict]] = []  # (name, env)
+        self.seen: dict[str, list[dict]] = {}  # headers each desk got
+        self.desks: dict[str, Desk] = {}
+        plan, problems = remote.server_plan("127.0.0.1", 8700, behind_proxy=True, public_url=PUBLIC)
+        assert plan is not None, problems
+        self.instances = Instances(
+            self.layout, public_url=PUBLIC, clock=self.clock, spawn=self.spawn
+        )
+        self.gateway = Gateway(self.layout, plan, self.instances, clock=self.clock)
+
+    def spawn(self, cmd, env, **kw):
+        name = Path(env["OPENTRADER_HOME"]).name
+        self.spawned.append((name, env))
+        desk = Desk(cmd, env, self.clock, self.seen.setdefault(name, []))
+        self.desks[name] = desk
+        return desk
+
+    def close(self):
+        self.instances.stop_all()
+
+    # -- the browser -----------------------------------------------------------------------
+    def req(self, method, path, cookie="", body="", peer="127.0.0.1", **headers):
+        h = {"host": HOST, "x-forwarded-proto": "https", "x-forwarded-for": BROWSER}
+        if cookie:
+            h["cookie"] = f"{COOKIE}={cookie}"
+        h.update(headers)
+        return self.gateway.handle(method, path, h, body.encode(), peer)
+
+    def post(self, path, cookie, fields, **headers):
+        return self.req("POST", path, cookie, urllib.parse.urlencode(fields), **headers)
+
+    def customer(self, name, **kw):
+        """`user add`, then the customer's own setup from the link; returns their TOTP key."""
+        invite = self.roster.add(name, **kw)
+        page = self.req("GET", f"/setup?invite={invite}").body
+        key = re.search(r"type the key <code>([A-Z2-7 ]+)</code>", page).group(1)
+        fields = {
+            "invite": invite,
+            "password": PASSWORD,
+            "again": PASSWORD,
+            "code": self.code(key),
+        }
+        resp = self.post("/setup", "", fields)
+        assert resp.status == 303 and where(resp) == "/login?ready=1", resp.body
+        self.clock.t += remote.STEP  # that code is used up
+        return key
+
+    def code(self, key, steps=0):
+        return remote.totp(remote.secret_bytes(key), self.clock.t + steps * remote.STEP)
+
+    def sign_in(self, name, key, password=PASSWORD, **headers):
+        fields = {"username": name, "password": password, "code": self.code(key)}
+        return self.post("/login", "", fields, **headers)
+
+
+def where(resp) -> str:
+    return dict(resp.headers).get("Location", "")
+
+
+def cookie_of(resp) -> str:
+    return dict(resp.headers)["Set-Cookie"].split(";")[0].split("=", 1)[1]
+
+
+def csrf_in(page) -> str:
+    return re.search(r'<meta name="csrf" content="([^"]+)">', page).group(1)
+
+
+@pytest.fixture
+def hosting(tmp_path, run_dir):
+    h = Hosting(tmp_path, run_dir)
+    yield h
+    h.close()
+
+
+# -- invites ------------------------------------------------------------------------------------
+
+
+def test_a_customer_sets_up_from_their_invite_once(hosting):
+    invite = hosting.roster.add("alice")
+    assert hosting.req("GET", "/setup").status == 200  # asks for the code
+    assert hosting.req("GET", "/setup?invite=nope").status == 401
+    page = hosting.req("GET", f"/setup?invite={invite}").body
+    assert "Your desk is <strong>alice</strong>" in page and "otpauth://totp/" in page
+    key = re.search(r"type the key <code>([A-Z2-7 ]+)</code>", page).group(1)
+    fields = {"invite": invite, "password": PASSWORD, "again": PASSWORD}
+    # the password's rules, then a code that matches the key shown, are checked first
+    short = hosting.post("/setup", "", {**fields, "password": "short", "again": "short"})
+    assert short.status == 400 and "12 characters" in short.body
+    assert hosting.post("/setup", "", {**fields, "again": "other"}).status == 400
+    assert hosting.post("/setup", "", {**fields, "code": "000000"}).status == 401
+    home = hosting.layout.home("alice")
+    assert not (home / remote.LOGIN_FILE).exists()
+    ok = hosting.post("/setup", "", {**fields, "code": hosting.code(key)})
+    assert where(ok) == "/login?ready=1"
+    login = remote.load_login(home / remote.LOGIN_FILE)
+    assert login.username == "alice"
+    assert stat.S_IMODE((home / "ui-login.json").stat().st_mode) == 0o600
+    secret = key.replace(" ", "")
+    assert hosting.layout.store("alice").get_password("opentrader", remote.TOTP_KEY) == secret
+    assert secret not in (home / "secrets.json").read_text()  # encrypted under her key
+    # used: the link works no more, even with the same code typed again
+    assert hosting.post("/setup", "", {**fields, "code": hosting.code(key)}).status == 401
+    assert hosting.roster.get("alice").state == "active"
+    # the gateway's log holds no password, code, invite or key
+    log = hosting.layout.events.read_text()
+    assert "hosted_setup" in log
+    for secret_text in (PASSWORD, invite, secret, '"code"', '"password"'):
+        assert secret_text not in log
+
+
+def test_a_cross_site_setup_or_sign_in_is_refused(hosting):
+    invite = hosting.roster.add("alice")
+    resp = hosting.post("/setup", "", {"invite": invite}, origin="https://evil.example")
+    assert resp.status == 403
+    resp = hosting.post("/login", "", {"username": "alice"}, **{"sec-fetch-site": "cross-site"})
+    assert resp.status == 403
+
+
+# -- signing in and reaching your own desk --------------------------------------------------
+
+
+def test_each_customer_reaches_their_own_desk_only(hosting):
+    alice, bob = hosting.customer("alice"), hosting.customer("bob")
+    assert hosting.spawned == []  # nothing runs before a sign-in
+    a = cookie_of(hosting.sign_in("alice", alice))
+    assert a.startswith("alice.")
+    page = hosting.req("GET", "/settings", a)
+    assert page.status == 200 and "Signed in as alice" in page.body
+    hosting.clock.t += remote.STEP
+    b = cookie_of(hosting.sign_in("bob", bob))
+    assert "Signed in as bob" in hosting.req("GET", "/settings", b).body
+    names = [n for n, _ in hosting.spawned]
+    assert names == ["alice", "bob"]
+    envs = dict(hosting.spawned)
+    assert envs["alice"]["OPENTRADER_HOME"] != envs["bob"]["OPENTRADER_HOME"]
+    assert envs["alice"]["OPENTRADER_SECRETS_KEY_FILE"].endswith("alice.key")
+    assert envs["alice"][remote.INSTANCE_SECRET_ENV] != envs["bob"][remote.INSTANCE_SECRET_ENV]
+    # the second request reuses alice's desk
+    hosting.req("GET", "/", a)
+    assert [n for n, _ in hosting.spawned] == ["alice", "bob"]
+
+
+@pytest.mark.parametrize(
+    "bend",
+    [
+        lambda c: "bob." + c.split(".", 1)[1],  # alice's session id under bob's name
+        lambda c: "../bob." + c.split(".", 1)[1],
+        lambda c: "bob/../alice." + c.split(".", 1)[1],
+        lambda c: c.split(".", 1)[1],  # no name
+        lambda c: "alice.",
+        lambda c: "alice." + "x" * 43,
+        lambda c: "",
+    ],
+)
+def test_a_bent_cookie_reaches_no_desk(hosting, bend):
+    alice = hosting.customer("alice")
+    hosting.customer("bob")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    resp = hosting.req("GET", "/settings", bend(a))
+    assert resp.status == 303 and where(resp) == "/login"
+    assert hosting.req("GET", "/inbox/poll", bend(a), **{"x-opentrader": "fetch"}).status == 401
+    assert "bob" not in [n for n, _ in hosting.spawned]
+
+
+def test_the_browsers_own_x_opentrader_and_forwarded_headers_never_reach_a_desk(hosting):
+    alice = hosting.customer("alice")
+    bob = hosting.customer("bob")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    hosting.clock.t += remote.STEP
+    hosting.req("GET", "/", cookie_of(hosting.sign_in("bob", bob)))  # bob's desk runs
+    bob_secret = dict(hosting.spawned)["bob"][remote.INSTANCE_SECRET_ENV]
+    spoof = {
+        remote.INSTANCE_HEADER: bob_secret,
+        remote.CLIENT_HEADER: "10.0.0.1",
+        remote.CSRF_HEADER: "forged-token-forged-token",
+        "x-forwarded-host": "bob.example",
+        "forwarded": "for=10.0.0.1",
+        "x-real-ip": "10.0.0.1",
+        "cookie": f"{COOKIE}={a}; __Host-opentrader_ui=stolen; opentrader_theme=dark",
+    }
+    resp = hosting.gateway.handle(
+        "GET",
+        "/settings",
+        {"host": HOST, "x-forwarded-proto": "https", "x-forwarded-for": BROWSER, **spoof},
+        b"",
+        "127.0.0.1",
+    )
+    assert "Signed in as alice" in resp.body
+    got = hosting.seen["alice"][-1]
+    assert (
+        got[remote.CLIENT_HEADER] == BROWSER
+        and got[remote.CSRF_HEADER] != spoof[remote.CSRF_HEADER]
+    )
+    assert got[remote.INSTANCE_HEADER] != bob_secret
+    assert "x-forwarded-host" not in got and "forwarded" not in got and "x-real-ip" not in got
+    assert got["cookie"] == "opentrader_theme=dark"  # neither the session id nor __Host- ones
+    assert a.split(".", 1)[1] not in json.dumps(hosting.seen)
+
+
+def test_only_the_proxy_may_connect_and_its_forwarded_address_counts(hosting):
+    alice = hosting.customer("alice")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    assert hosting.req("GET", "/", a, peer="203.0.113.50").status == 403
+    assert hosting.req("GET", "/", a, **{"x-forwarded-proto": "http"}).status == 403
+    assert hosting.req("GET", "/", a, host="other.example").status == 403
+    # a hop the browser wrote is skipped: the address the proxy saw is the one used
+    hosting.req("GET", "/settings", a, **{"x-forwarded-for": f"10.9.9.9, {BROWSER}"})
+    assert hosting.seen["alice"][-1][remote.CLIENT_HEADER] == BROWSER
+
+
+@pytest.mark.parametrize("target", ["//evil.example/", "http://evil.example/", "evil"])
+def test_a_target_that_isnt_a_path_is_refused(hosting, target):
+    assert hosting.req("GET", target).status == 400
+
+
+def test_failed_tries_count_by_address_across_every_customer(hosting):
+    alice, bob = hosting.customer("alice"), hosting.customer("bob")
+    wrong = hosting.sign_in("alice", alice, password="wrong password!!")
+    nobody = hosting.sign_in("nobody", alice)
+    bad_name = hosting.sign_in("../alice", alice)
+    # an unknown name is turned away exactly like a wrong password
+    assert remote.WRONG_SIGN_IN.split(".")[0] in wrong.body
+    assert nobody.body == wrong.body.replace('value="alice"', 'value="nobody"')
+    assert bad_name.status == 401
+    hosting.sign_in("bob", bob, password="wrong password!!")
+    hosting.sign_in("alice", alice, password="wrong password!!")
+    locked = hosting.sign_in("bob", bob)  # bob's right password and code, from that address
+    assert locked.status == 401 and "Too many tries" in locked.body
+    other = hosting.sign_in("bob", bob, **{"x-forwarded-for": "198.51.100.4"})
+    assert other.status == 303
+
+
+def test_signing_in_to_your_own_desk_doesnt_clear_your_failed_tries(hosting):
+    alice, bob = hosting.customer("alice"), hosting.customer("bob")
+    for _ in range(4):
+        hosting.sign_in("bob", bob, password="guess guess guess")
+    assert hosting.sign_in("alice", alice).status == 303
+    hosting.sign_in("bob", bob, password="guess guess guess")  # the fifth
+    assert "Too many tries" in hosting.sign_in("bob", bob).body
+
+
+def test_sign_out_and_sign_out_everywhere(hosting):
+    alice = hosting.customer("alice")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    hosting.clock.t += remote.STEP
+    a2 = cookie_of(hosting.sign_in("alice", alice))
+    token = csrf_in(hosting.req("GET", "/settings", a).body)
+    assert hosting.post("/logout", a, {"_csrf": "nope"}).status == 403
+    out = hosting.post("/logout", a, {"_csrf": token})
+    assert where(out) == "/login" and "Max-Age=0" in dict(out.headers)["Set-Cookie"]
+    assert where(hosting.req("GET", "/", a)) == "/login"
+    assert hosting.req("GET", "/settings", a2).status == 200
+    token2 = csrf_in(hosting.req("GET", "/settings", a2).body)
+    hosting.post("/logout/all", a2, {"_csrf": token2})
+    assert where(hosting.req("GET", "/", a2)) == "/login"
+
+
+def test_a_disabled_customer_is_signed_out_and_their_desk_stopped(hosting):
+    alice = hosting.customer("alice")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    assert hosting.req("GET", "/settings", a).status == 200
+    hosting.roster.set("alice", disabled=True)
+    assert where(hosting.req("GET", "/settings", a)) == "/login"
+    assert hosting.instances.running() == [] and hosting.desks["alice"].poll() == 0
+    hosting.clock.t += remote.STEP
+    assert hosting.sign_in("alice", alice).status == 401
+    hosting.roster.set("alice", disabled=False)
+    assert where(hosting.req("GET", "/settings", a)) == "/login"  # the old session stays void
+    hosting.clock.t += remote.STEP
+    assert hosting.sign_in("alice", alice).status == 303
+
+
+def test_hosted_desks_are_paper_only_unless_the_operator_allows_live(hosting):
+    alice = hosting.customer("alice")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    hosting.req("GET", "/", a)
+    assert hosting.spawned[-1][1]["OPENTRADER_PAPER_ONLY"] == "1"
+    assert hosting.spawned[-1][1]["OPENTRADER_HOSTED"] == "1"
+    hosting.roster.set("alice", live_allowed=True)
+    hosting.req("GET", "/", a)  # restarted without it
+    assert len(hosting.spawned) == 2 and "OPENTRADER_PAPER_ONLY" not in hosting.spawned[-1][1]
+    assert hosting.desks["alice"].poll() is None
+
+
+def test_idle_desks_and_removed_customers_desks_are_stopped(hosting):
+    alice, bob = hosting.customer("alice"), hosting.customer("bob")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    hosting.clock.t += remote.STEP
+    b = cookie_of(hosting.sign_in("bob", bob))
+    hosting.req("GET", "/", a)
+    hosting.clock.t += 600
+    hosting.req("GET", "/", b)
+    assert hosting.gateway.sweep(idle_seconds=900) == []
+    hosting.clock.t += 400
+    assert hosting.gateway.sweep(idle_seconds=900) == ["alice"]
+    hosting.roster.set("bob", disabled=True)
+    assert hosting.gateway.sweep() == ["bob"]
+    assert hosting.instances.running() == []
+
+
+def test_a_desk_that_cant_start_says_so_without_details(tmp_path, run_dir):
+    h = Hosting(tmp_path, run_dir)
+
+    class Dead:
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+    h.spawn = lambda cmd, env, **kw: Dead()
+    h.instances.spawn = h.spawn
+    alice = h.customer("alice")
+    a = cookie_of(h.sign_in("alice", alice))
+    resp = h.req("GET", "/", a)
+    assert resp.status == 503 and "couldn't be started" in resp.body
+    assert str(tmp_path) not in resp.body
+
+
+def test_the_sockets_folder_is_the_operators_alone(hosting):
+    alice = hosting.customer("alice")
+    hosting.req("GET", "/", cookie_of(hosting.sign_in("alice", alice)))
+    sock = hosting.layout.socket("alice")
+    assert stat.S_IMODE(hosting.layout.run.stat().st_mode) == 0o700
+    assert stat.S_IMODE(sock.stat().st_mode) == 0o600
+
+
+# -- the pieces -----------------------------------------------------------------------------
+
+
+def test_passed_on_headers():
+    got = _passed_on(
+        {
+            "host": HOST,
+            "cookie": f"{COOKIE}=alice.x; __Host-opentrader_ui_8700=k",
+            "x-opentrader": "fetch",
+            "x-opentrader-instance": "s",
+            "x-forwarded-for": "1.2.3.4",
+            "connection": "keep-alive",
+            "content-length": "9",
+        }
+    )
+    assert got == {"host": HOST, "x-opentrader": "fetch"}
+
+
+@pytest.mark.parametrize(
+    "args", [["--journal", "x"], ["--jour=x"], ["--host", "0.0.0.0"], ["--public-url=x"]]
+)
+def test_serve_refuses_ui_flags_it_sets_for_each_customer(args):
+    with pytest.raises(HostedError):
+        check_ui_args(args)
+    assert check_ui_args(["--model", "ollama:qwen3", "--no-signals"])
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--host", "0.0.0.0"],
+        ["--host", "127.0.0.1"],
+        ["--host", "0.0.0.0", "--public-url", "http://hosted.example"],
+        ["--behind-proxy"],
+    ],
+)
+def test_the_gateway_never_serves_plain_http(tmp_path, capsys, flags):
+    assert cli.main(["serve", "--root", str(tmp_path), *flags]) == 2
+    assert "nothing listens" in capsys.readouterr().err
+
+
+def test_the_real_ui_process_behind_the_gateway(tmp_path, run_dir):
+    """`opentrader ui --gateway-socket`, started by the gateway as a real process."""
+    import subprocess
+
+    h = Hosting(tmp_path, run_dir)
+    h.instances.spawn = subprocess.Popen
+    h.instances.ui_args = ("--no-signals",)
+    h.instances.clock = h.clock
+    alice = h.customer("alice")
+    a = cookie_of(h.sign_in("alice", alice))
+    try:
+        page = h.req("GET", "/settings", a)
+        assert page.status == 200 and "Signed in as alice" in page.body, page.body
+        assert dict(page.headers).get("Strict-Transport-Security")
+        # straight to its socket, without the secret: refused
+        import http.client
+        import socket
+
+        conn = http.client.HTTPConnection("localhost")
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.connect(str(h.layout.socket("alice")))
+        conn.request("GET", "/settings", headers={"Host": HOST})
+        assert conn.getresponse().status == 403
+        conn.close()
+    finally:
+        h.close()
+    log = h.layout.log("alice").read_text()
+    assert PASSWORD not in log and "behind the hosted gateway" in log

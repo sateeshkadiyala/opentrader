@@ -18,6 +18,8 @@
 # `opentrader connect ...` and `opentrader doctor` are run the same way, as the opentrader user
 # with these three variables. Keep the key out of /var/lib/opentrader (and out of backups of
 # it): with both, the saved keys can be read.
+#
+# For several customers, each with their own opentrader, see opentrader-hosted.service.
 
 [Unit]
 Description=opentrader web UI (your own server)
