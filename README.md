@@ -1187,7 +1187,8 @@ user on 127.0.0.1 behind a Caddy on the same machine, with its files in
 customer**, each with its own `OPENTRADER_HOME` (journal, risk.toml, automation, playbooks,
 chats, sign-in and encrypted secrets), behind a gateway that signs customers in and passes each
 one's requests to their own process and nowhere else. It is groundwork: read its README for
-what it doesn't do yet.
+what it doesn't do yet, and [OPERATING.md](packages/opentrader-hosted/OPERATING.md) for what to
+settle before hosting anyone (market data licences, broker terms, securities rules).
 
 ```shell
 uv run opentrader-hosted user add alice --public-url https://trade.example.com   # prints a setup link
