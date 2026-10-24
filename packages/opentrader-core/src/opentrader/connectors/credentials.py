@@ -11,7 +11,10 @@ Each auth field is looked up in this order:
    `secretfile`): `_keyring()` is the one place either is picked, and every read and write
    goes through it.
 
-Values passed explicitly (such as a CLI flag) win over both. `opentrader connect` writes to the
+Values passed explicitly (such as a CLI flag) win over both. A connector with
+`descriptor.oauth` may instead have an OAuth access token saved as `<connector>:<account>:
+oauth_token` (see `oauth`): an account with one uses it, and its required keys aren't
+looked up at all. `opentrader connect` writes to the
 keychain with `store_credentials`; `opentrader connectors --check` reports where each value was
 found with `credential_sources`, never the value itself.
 """
@@ -26,6 +29,8 @@ from typing import Any
 from .descriptor import AuthField, ConnectorDescriptor
 
 KEYRING_SERVICE = "opentrader"
+TOKEN_FIELD = "oauth_token"  # an OAuth sign-in's access token, beside or instead of keys
+TOKEN = AuthField(TOKEN_FIELD, "Sign-in (OAuth)", secret=True, required=False)
 
 
 class MissingCredentialsError(LookupError):
@@ -59,6 +64,10 @@ def env_names(connector: str, account: str | None, field: AuthField) -> list[str
 
 def keyring_user(connector: str, account: str | None, field: AuthField) -> str:
     return f"{connector}:{account or 'default'}:{field.key}"
+
+
+def token_user(connector: str, account: str | None) -> str:
+    return keyring_user(connector, account, TOKEN)
 
 
 def _keyring() -> Any | None:
@@ -132,10 +141,13 @@ def resolve_credentials(
     env = os.environ if environ is None else environ
     get = keyring_get if keyring_get is not None else _keyring_get()
     values = {k: v for k, v in (explicit or {}).items() if v}
+    token = _saved_token(descriptor, account, get)
+    if token:
+        values[TOKEN_FIELD] = token
     missing = []
     for field in descriptor.auth_fields:
-        if field.key in values:
-            continue
+        if field.key in values or (token and field.required):
+            continue  # signed in with OAuth: no keys
         value, _ = _find(descriptor, account, field, env, get)
         if value:
             values[field.key] = value
@@ -144,6 +156,17 @@ def resolve_credentials(
     if missing:
         raise MissingCredentialsError(descriptor.id, missing)
     return values
+
+
+def _saved_token(
+    descriptor: ConnectorDescriptor, account: str | None, get: Lookup | None
+) -> str | None:
+    if not descriptor.oauth or get is None:
+        return None
+    try:
+        return get(KEYRING_SERVICE, token_user(descriptor.id, account)) or None
+    except Exception:  # a locked or absent keychain is the same as no entry
+        return None
 
 
 def credential_sources(
@@ -156,7 +179,11 @@ def credential_sources(
     """Where each auth field would be read from (None when it is not set). No values."""
     env = os.environ if environ is None else environ
     get = keyring_get if keyring_get is not None else _keyring_get()
-    return [(f, _find(descriptor, account, f, env, get)[1]) for f in descriptor.auth_fields]
+    rows = [(f, _find(descriptor, account, f, env, get)[1]) for f in descriptor.auth_fields]
+    if not _saved_token(descriptor, account, get):
+        return rows
+    # signed in with OAuth: the keys aren't used, so they aren't listed
+    return [(TOKEN, "keychain")] + [(f, s) for f, s in rows if not f.required]
 
 
 def require_keychain(backend: Any | None = None) -> Any:
@@ -214,10 +241,11 @@ def store_credentials(
 def forget_credentials(
     descriptor: ConnectorDescriptor, account: str | None, *, backend: Any | None = None
 ) -> list[str]:
-    """Remove every saved field of one connector account from the keychain."""
+    """Remove every saved field of one connector account from the keychain, and its OAuth
+    sign-in."""
     keychain = require_keychain(backend)
     removed = []
-    for field in descriptor.auth_fields:
+    for field in descriptor.auth_fields + ((TOKEN,) if descriptor.oauth else ()):
         user = keyring_user(descriptor.id, account, field)
         try:
             keychain.delete_password(KEYRING_SERVICE, user)

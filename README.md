@@ -87,6 +87,44 @@ is typed without echo. Instead of the keychain you can export `APCA_API_KEY_ID` 
 the connector only; the model never sees them. For a live account, see
 [Live trading](#live-trading).
 
+### Connect with Alpaca (no keys to copy)
+
+Where whoever runs opentrader has registered an Alpaca OAuth app, you can sign in at Alpaca
+instead of pasting keys: **Settings → Connectors → Connect with Alpaca** in the web UI, or
+
+```shell
+uv run opentrader connect alpaca:paper --oauth           # prints Alpaca's sign-in link
+uv run opentrader connect alpaca:paper --oauth --paste   # no browser here: paste where it lands
+```
+
+You allow access on Alpaca's page and it sends the browser back to opentrader: to the UI's own
+address (`https://<your public URL>/settings/connectors/callback` on a server,
+`http://127.0.0.1:<port>/settings/connectors/callback` locally), or for the CLI to
+`http://127.0.0.1:8701/callback` (`--oauth-port` changes it). Each sign-in has a one-time
+`state` that must come back with it, within 10 minutes. The token is checked with one call
+and saved where keys are (the OS keychain or the encrypted secrets file), replacing that
+account's saved keys; the agent, the journal and error messages never see it. Calls then go
+with `Authorization: Bearer`. Alpaca's tokens don't expire; if Alpaca stops accepting one (you
+removed the app at Alpaca, say), calls fail with "reconnect Alpaca". `opentrader disconnect
+alpaca:paper` (or Disconnect on the page) deletes it; to revoke it at Alpaca too, remove the
+app from your Alpaca account's connected apps. An account signed in this way uses the
+sign-in even when `APCA_API_KEY_ID` is set; connecting it with keys again replaces it.
+
+Paper is the default: opentrader always asks Alpaca for the paper account (`env=paper`) unless
+the ref is live, and a live ref (`alpaca:live`) can sign in only after `opentrader live
+enable alpaca:live` is already on for it, which means connecting it with keys first. Every
+live rule below still applies.
+
+**For the operator.** Register an OAuth app with Alpaca (see Alpaca's
+[OAuth guide](https://docs.alpaca.markets/docs/using-oauth2-and-trading-api)) with each
+redirect URI users will come back to: the hosted UI's
+`https://<public URL>/settings/connectors/callback`, and `http://127.0.0.1:8701/callback` for
+the CLI (plus `http://127.0.0.1:8700/settings/connectors/callback` for a local UI). Then give
+opentrader the client id and secret once, as `OPENTRADER_ALPACA_OAUTH_CLIENT_ID` and
+`OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET`, or saved with `opentrader connect alpaca --oauth-app`
+(asked for without echo, kept in the keychain or the secrets file). opentrader asks for the
+`trading` and `data` scopes, not `account:write`.
+
 ## Live trading
 
 Live trading is off for every account until you turn it on for one. With Alpaca:
@@ -194,7 +232,8 @@ journal. Orders you place in TWS show up under their IBKR permanent id.
 | `opentrader connectors` | Lists the installed connectors, what they serve and which keys they need |
 | `opentrader connectors --check alpaca:paper` | Shows where each key comes from (never the key) and makes one real call |
 | `opentrader connect <connector>:<account>` | Asks for a connector's keys, checks them and saves them to the OS keychain |
-| `opentrader disconnect <connector>:<account>` | Removes the saved keys |
+| `opentrader connect alpaca:paper --oauth` | Signs in at Alpaca instead of keys ([Connect with Alpaca](#connect-with-alpaca-no-keys-to-copy)) |
+| `opentrader disconnect <connector>:<account>` | Removes the saved keys (and an Alpaca sign-in) |
 
 The account part is your own label, so `alpaca:paper` and `alpaca:swing` can hold two
 different paper accounts.
@@ -1001,7 +1040,7 @@ again on fresh prices, and refuses when the price moved more than 2% from the ti
 ticket can't be placed twice, even if you approve it in the browser, the terminal and
 Telegram at once. The Halt button is the kill switch.
 
-Settings has seven pages, and a Get started card that opens the first-run checklist:
+Settings has eight pages, and a Get started card that opens the first-run checklist:
 
 - **Doctor** runs the checks `opentrader doctor` does (the risk file, the keychain, the
   journal, the broker's keys and account, a quote) when you press Run; the model check, a real
@@ -1025,6 +1064,12 @@ Settings has seven pages, and a Get started card that opens the first-run checkl
 - **Playbooks, skills and packs** lists every playbook, skill and desk and where each comes
   from, checks a pack from a link before installing it, and removes installed packs (see
   [Sharing them as packs](#sharing-them-as-packs)).
+- **Connectors** shows how the Alpaca account is connected (signed in, keys, or not at all)
+  with **Connect with Alpaca** and **Disconnect** (see
+  [Connect with Alpaca](#connect-with-alpaca-no-keys-to-copy)). The page that Alpaca sends
+  the browser back to is the only one that opens without your session, since the login cookie
+  doesn't travel on a redirect from another site; only a sign-in started from this page, used
+  once and within 10 minutes, gets through it.
 - **MCP servers** lists the servers in mcp.toml: up, down or connecting (the page never
   waits on a slow server; it connects them in the background and looks again), each tool's
   tier and where it comes from, which tools are hidden and why, each `${NAME}` secret by name

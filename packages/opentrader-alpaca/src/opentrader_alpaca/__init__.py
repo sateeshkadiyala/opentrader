@@ -21,6 +21,13 @@ brackets for crypto, so a crypto stop arrives here as a stop-limit sell, and the
 places a crypto buy's stop-loss itself once the buy fills. Alpaca lists crypto positions as
 BTCUSD; they are read back as BTC/USD. Quotes and bars come from the crypto data API, which
 needs no paid plan.
+
+Signing in: besides API keys, an account can be connected with Alpaca's OAuth ("Connect with
+Alpaca" in Settings, or `opentrader connect alpaca:paper --oauth`), through the operator's
+registered app (see `opentrader.connectors.oauth`). It asks for the `trading` and `data`
+scopes and always names the env, paper unless it is a live ref; calls then carry
+`Authorization: Bearer <token>`. Alpaca's tokens don't expire, so there is nothing to
+refresh; a token Alpaca refuses (401) says to reconnect.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -66,6 +74,9 @@ PAPER_URL = "https://paper-api.alpaca.markets"
 LIVE_URL = "https://api.alpaca.markets"
 OPTION_FEEDS = {"iex": "indicative", "sip": "opra"}  # the options feed each stock plan gets
 DATA_URL = "https://data.alpaca.markets"
+AUTHORIZE_URL = "https://app.alpaca.markets/oauth/authorize"
+TOKEN_URL = "https://api.alpaca.markets/oauth/token"  # for paper and live tokens alike
+SCOPES = "trading data"  # reading the account needs no scope; no account:write
 CRYPTO_DATA = "/v1beta3/crypto/us"
 ORDER_PAGE = 500  # the most orders Alpaca lists per request
 
@@ -163,9 +174,10 @@ class AlpacaAdapter:
 
     def __init__(
         self,
-        key_id: str,
-        secret_key: str,
+        key_id: str = "",
+        secret_key: str = "",
         *,
+        oauth_token: str | None = None,
         account_label: str = "paper",
         feed: str = "iex",
         trading_url: str = PAPER_URL,
@@ -175,7 +187,11 @@ class AlpacaAdapter:
         mode: Literal["paper", "live"] = "paper",
     ) -> None:
         self.mode = mode
-        headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
+        self.oauth = bool(oauth_token)
+        if oauth_token:
+            headers = {"Authorization": f"Bearer {oauth_token}"}
+        else:
+            headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
         self._trading = httpx.Client(
             base_url=trading_url, headers=headers, transport=transport, timeout=timeout
         )
@@ -201,6 +217,13 @@ class AlpacaAdapter:
                 message = resp.json().get("message", resp.text)
             except ValueError:
                 message = resp.text
+            if resp.status_code == 401 and self.oauth:
+                raise AlpacaAuthError(
+                    401,
+                    f"Alpaca no longer accepts the sign-in for {self.account_ref}; reconnect "
+                    "Alpaca (Settings, Connect with Alpaca, or `opentrader connect "
+                    f"{self.account_ref} --oauth`)",
+                )
             if resp.status_code in (401, 403):
                 raise AlpacaAuthError(resp.status_code, message)
             if resp.status_code == 404:
@@ -740,15 +763,18 @@ class AlpacaConnector:
         description="US stocks, options and crypto: paper or live account, positions, orders, "
         "quotes, bars and option chains.",
         docs_url="https://docs.alpaca.markets/",
+        oauth=True,  # Connect with Alpaca, through the operator's OAuth app
     )
 
     def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
         self._transport = transport  # tests inject a fake Alpaca here
 
     def open(self, credentials: Mapping[str, str], mode: Mode, **context: Any) -> AlpacaAdapter:
+        token = credentials.get("oauth_token")
         return AlpacaAdapter(
-            credentials["key_id"],
-            credentials["secret_key"],
+            "" if token else credentials["key_id"],
+            "" if token else credentials["secret_key"],
+            oauth_token=token,
             account_label=context.get("account") or "default",  # the keychain uses the same
             feed=credentials.get("feed") or "iex",
             trading_url=LIVE_URL if mode == "live" else PAPER_URL,
@@ -769,6 +795,38 @@ class AlpacaConnector:
         return ValidationResult(
             ok=True, identity=f"Alpaca {mode} account {raw.get('account_number', '')}".strip()
         )
+
+    # -- OAuth (see opentrader.connectors.oauth) ---------------------------------------
+    def oauth_authorize_url(self, client_id: str, redirect_uri: str, state: str, mode: Mode) -> str:
+        query = {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "scope": SCOPES,
+            "env": mode,  # always named: left out, Alpaca asks for live and paper both
+        }
+        return f"{AUTHORIZE_URL}?{urlencode(query, quote_via=quote)}"
+
+    def oauth_exchange(self, app: Any, code: str, redirect_uri: str) -> str:
+        """The access token for an authorization code."""
+        form = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": app.client_id,
+            "client_secret": app.client_secret,
+            "redirect_uri": redirect_uri,
+        }
+        with httpx.Client(transport=self._transport, timeout=15.0) as http:
+            resp = http.post(TOKEN_URL, data=form, headers={"Accept": "application/json"})
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if resp.status_code >= 400 or not body.get("access_token"):
+            why = body.get("error_description") or body.get("error") or body.get("message")
+            raise AlpacaAuthError(resp.status_code, str(why or "no access token")[:200])
+        return str(body["access_token"])
 
 
 __all__ = [
