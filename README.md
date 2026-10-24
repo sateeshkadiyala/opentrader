@@ -1288,7 +1288,8 @@ the web UI shows the caps but can't change them, and the refusal says to ask the
 customer**, each with its own `OPENTRADER_HOME` (journal, risk.toml, automation, playbooks,
 chats, sign-in and encrypted secrets), behind a gateway that signs customers in and passes each
 one's requests to their own process and nowhere else. It is groundwork: read its README for
-what it doesn't do yet.
+what it doesn't do yet, and [OPERATING.md](packages/opentrader-hosted/OPERATING.md) for what to
+settle before hosting anyone (market data licences, broker terms, securities rules).
 
 ```shell
 uv run opentrader-hosted user add alice --public-url https://trade.example.com   # prints a setup link
