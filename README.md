@@ -68,7 +68,9 @@ The paper simulator and Alpaca both support this.
 
 Long chats stay in bounds: once the conversation passes about 50,000 tokens, the oldest
 exchanges are dropped (the journal keeps everything). Providers that do not report token use,
-such as some local models, are not counted against the budget.
+such as some local models, are not counted against the budget. Every model call is also
+recorded in the journal, and usage.toml can cap a month's use (see
+[Model usage and monthly caps](#model-usage-and-monthly-caps)).
 
 ## Alpaca paper trading
 
@@ -893,6 +895,7 @@ table, as above, still works). Each one picks its own alerts and its own brief t
 | `failures` | a signal failed for good, a job failed, a chat source can't be read, or the loop stopped |
 | `halts` | trading was halted or resumed (`opentrader halt`, or Halt in the web UI) |
 | `loss_limit` | the daily loss limit blocked a buy; new buys stop for the day |
+| `usage` | the month's model usage passed `warn_pct` of a cap, or reached it ([caps](#model-usage-and-monthly-caps)) |
 
 With no `alerts`, a `[[notify]]` entry gets all of them but `fills`; `alerts = "all"` adds
 fills, and `alerts = []` sends only the brief. An old single `[notify]` with no `alerts` gets
@@ -1060,6 +1063,9 @@ Settings has eight pages, and a Get started card that opens the first-run checkl
   confirm box; so does turning the reviewer off or from block to advise. `allow_live` can be
   turned off here but not back on, and live trading itself is turned on only with
   `opentrader live enable` in the terminal; the page lists live accounts.
+- **Model usage** shows this month's model calls and tokens by model and by where they came
+  from, the estimated cost for priced models and what's left of the cap, and sets the monthly
+  cap and warning in usage.toml (not with `OPENTRADER_HOSTED=1`: then the cap is the host's).
 
 - **Playbooks, skills and packs** lists every playbook, skill and desk and where each comes
   from, checks a pack from a link before installing it, and removes installed packs (see
@@ -1224,6 +1230,56 @@ localhost, so firewall port 11434), or at an `ollama` service you uncomment in t
 **systemd.** [`deploy/opentrader.service`](deploy/opentrader.service) runs the UI as its own
 user on 127.0.0.1 behind a Caddy on the same machine, with its files in
 `/var/lib/opentrader`; its comments list the setup commands.
+
+## Model usage and monthly caps
+
+Every model call is recorded in the journal as a `model_usage` event: the model, the input and
+output tokens, and where it came from (`chat`, `signal`, `job`, `desk:<role>`, `reviewer` or
+`doctor`). Providers that don't report token counts (Ollama often doesn't) are recorded as
+unknown rather than estimated; they count as calls but not toward a cap. `opentrader usage`
+shows this month, by model and by surface, with the cap and what's left of it:
+
+```text
+model usage in October 2026 (New York time)
+  1,234,560 tokens (1,100,000 in, 134,560 out), 312 calls
+  cap 5,000,000 tokens: 3,765,440 left (24% used)
+by model
+  anthropic:claude-sonnet-5-5: 1,234,560 tokens (1,100,000 in, 134,560 out), 300 calls, about $5.32
+  ollama:qwen3:8b: 0 tokens (0 in, 0 out), 12 calls, 12 with no token count from the provider
+by surface
+  chat: 900,000 tokens (800,000 in, 100,000 out), 200 calls
+  signal: 334,560 tokens (300,000 in, 34,560 out), 112 calls, 12 with no token count from the provider
+```
+
+Caps live in `~/.opentrader/usage.toml` (`OPENTRADER_USAGE` moves it), a file of its own
+next to risk.toml, so whoever hosts opentrader can own it while the user keeps editing their
+risk limits. No file means no caps:
+
+```toml
+monthly_tokens = 5_000_000     # every model together; 0 or left out: no cap
+warn_pct = 80                  # warn once a cap is this far used; 0: no warning
+
+[models."anthropic:claude-sonnet-5-5"]
+monthly_tokens = 2_000_000     # this model's own cap (optional)
+input_per_million = 3.00       # dollars, for the estimated cost (optional)
+output_per_million = 15.00
+```
+
+Months are calendar months in New York time. Once a cap is reached, new model calls are
+refused until the next month or until the cap is raised (the file is read again when it
+changes): the chat says so, a signal is skipped and recorded as skipped (retry it from Signals
+once the cap allows), a scheduled job fails with the reason, and a desk specialist can't
+answer. The reviewer is never let through: in block mode a refused review counts as a reject,
+so the order is blocked; in advise mode it is unavailable, so a human decides and no standing
+rule approves it. A file that can't be read refuses every call until it is fixed. A call
+already under way finishes, so a month can end slightly past its cap. Each cap journals
+`usage_warning` once a month when it passes `warn_pct`, and `usage_cap_reached` when it is
+reached; both go out as the `usage` alert. `opentrader doctor` shows the month's use too.
+
+The usage lives in the journal, so every process on it (`opentrader ui`, its signal loop, a
+terminal chat) counts toward the same month; with `--journal ""` only that session is counted.
+With `OPENTRADER_HOSTED=1` (one instance per customer, each with its own `OPENTRADER_HOME`),
+the web UI shows the caps but can't change them, and the refusal says to ask the provider.
 
 ## Hosting it for several customers
 
@@ -1406,6 +1462,7 @@ worth keeping on. The sign-in page comes back to `http://127.0.0.1:8769/callback
 | `opentrader halt` | Kill switch: blocks every new order until you resume |
 | `opentrader resume` | Lifts the kill switch |
 | `opentrader risk` | Shows the limits in force, the hard caps and whether trading is halted |
+| `opentrader usage` | This month's model usage by model and surface, and what's left of the cap |
 | `opentrader rules` | Lists standing approval rules; `add` and `revoke` change them |
 | `opentrader live` | Accounts live trading is on for; `enable` and `disable` change them |
 | `opentrader inbox` | Tickets from unattended runs; `approve` and `decline` them, `--all` for history |

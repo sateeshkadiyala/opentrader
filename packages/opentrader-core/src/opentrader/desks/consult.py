@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..governance.reviewer import data_block
+from ..governance.usage import on_surface
 from ..models.gateway import AssistantTurn, ModelGateway
 from ..runtime.engine import Engine, EventHandler, Session, TierPolicy, ToolRun
 from ..tools.registry import Tier, ToolRegistry, tool
@@ -212,7 +213,9 @@ class Consults:
             self._emit("consult_step", (role.name, kind, data))
 
         engine = Engine(
-            _Deadline(self.gateway, deadline, limit, self._add_late),
+            _Deadline(
+                on_surface(self.gateway, f"desk:{role.name}"), deadline, limit, self._add_late
+            ),
             registry,
             TierPolicy(),  # no approver: a trade tool, were one ever here, is refused
             max_steps=self.max_steps,
@@ -227,6 +230,8 @@ class Consults:
                 answer = result.text.strip()[:MAX_ANSWER]
             elif result.stop_reason == "token_budget":
                 error = "the session's token budget ran out while it worked"
+            elif result.stop_reason == "usage_cap":
+                error = result.text
             elif result.stop_reason == "step_limit":
                 error = f"it didn't finish within {self.max_steps} steps"
             else:

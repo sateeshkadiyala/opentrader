@@ -78,7 +78,8 @@ class Journal:
     ) -> None:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(str(path), check_same_thread=check_same_thread)
+        self.path = str(path)
+        self._db = sqlite3.connect(self.path, check_same_thread=check_same_thread)
         self._db.executescript(SCHEMA)
         # one connection, maybe shared by threads (the web UI's pages): one call at a time
         self._lock = threading.RLock()
