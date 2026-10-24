@@ -12,7 +12,12 @@ from opentrader.surfaces import remote
 def isolated_home(tmp_path, monkeypatch):
     """Keep every test away from the real ~/.opentrader, and its scrypt quick."""
     monkeypatch.setenv("OPENTRADER_HOME", str(tmp_path / "opentrader-home"))
-    for var in ("OPENTRADER_JOURNAL", "OPENTRADER_PUBLIC_URL", "OPENTRADER_HOSTED_ROOT"):
+    for var in (
+        "OPENTRADER_JOURNAL",
+        "OPENTRADER_PUBLIC_URL",
+        "OPENTRADER_HOSTED_ROOT",
+        "OPENTRADER_HOSTED_KEYS",
+    ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(remote, "SCRYPT", {"n": 2**14, "r": 8, "p": 1})
     monkeypatch.setattr(remote, "_DUMMY", {})

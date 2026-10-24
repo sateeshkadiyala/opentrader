@@ -1,0 +1,57 @@
+# The hosted gateway for several customers as a systemd service, behind Caddy on the same
+# machine (the same Caddyfile, `reverse_proxy 127.0.0.1:8700`). It listens on 127.0.0.1 only
+# and starts each customer's own `opentrader ui` on a unix socket under /var/lib/opentrader-hosted.
+# Read "Hosting it for several customers" in the README first.
+#
+#   sudo useradd --system --home-dir /var/lib/opentrader-hosted --shell /usr/sbin/nologin otgw
+#   sudo git clone https://github.com/sateeshkadiyala/opentrader /opt/opentrader
+#   cd /opt/opentrader && sudo uv sync --frozen --no-dev        # makes /opt/opentrader/.venv
+#   sudo install -d -m 700 -o otgw -g otgw /var/lib/opentrader-hosted /etc/opentrader-hosted/keys
+#   sudoedit /etc/opentrader-hosted/env   # OPENTRADER_PUBLIC_URL=https://trade.example.com, model keys
+#   sudo chmod 600 /etc/opentrader-hosted/env
+#   sudo cp deploy/opentrader-hosted.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now opentrader-hosted
+#   sudo -u otgw env OPENTRADER_HOSTED_ROOT=/var/lib/opentrader-hosted \
+#       OPENTRADER_HOSTED_KEYS=/etc/opentrader-hosted/keys OPENTRADER_PUBLIC_URL=https://trade.example.com \
+#       /opt/opentrader/.venv/bin/opentrader-hosted user add alice
+#
+# The customers' keys sit in /etc/opentrader-hosted/keys, off the data folder (and out of its
+# backups): with both, their saved broker keys can be read.
+
+[Unit]
+Description=opentrader hosted gateway (one opentrader per customer)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=otgw
+Group=otgw
+Environment=OPENTRADER_HOSTED_ROOT=/var/lib/opentrader-hosted
+Environment=OPENTRADER_HOSTED_KEYS=/etc/opentrader-hosted/keys
+# OPENTRADER_PUBLIC_URL, ANTHROPIC_API_KEY or OPENAI_API_KEY or OLLAMA_API_URL
+EnvironmentFile=/etc/opentrader-hosted/env
+ExecStart=/opt/opentrader/.venv/bin/opentrader-hosted serve --host 127.0.0.1 --port 8700 --behind-proxy
+Restart=on-failure
+RestartSec=5
+# SIGTERM stops every customer's desk too; give them time to stop their signal loops
+TimeoutStopSec=60
+
+StateDirectory=opentrader-hosted
+StateDirectoryMode=0700
+UMask=0077
+ReadWritePaths=/etc/opentrader-hosted/keys
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

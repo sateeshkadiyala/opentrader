@@ -40,7 +40,7 @@ Names are 1 to 32 lower-case letters, digits and `-`, starting with a letter.
 ROOT/                 0700
   customers.json      the roster (0600); invites only as their SHA-256
   homes/NAME/         the customer's OPENTRADER_HOME (0700)
-  keys/NAME.key       their secrets-file key (0600, random); --keys puts these elsewhere
+  keys/NAME.key       their secrets-file key (0600, random); --keys (env OPENTRADER_HOSTED_KEYS) moves them
   run/NAME.sock       their instance's socket (0600, in a 0700 folder); --run-dir if ROOT is long
   usage.toml          model usage caps for every instance; usage/NAME.toml for one customer
   logs/NAME.log       what their instance prints

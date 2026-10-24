@@ -1,0 +1,73 @@
+# opentrader for several customers: the hosted gateway behind Caddy. Read "Hosting it for
+# several customers" in the README first. Customers are paper-only unless you opt one in.
+#
+#   cd deploy
+#   echo "OPENTRADER_DOMAIN=trade.example.com" > .env    # its DNS points at this server
+#   docker compose -f docker-compose.hosted.yml build
+#   docker compose -f docker-compose.hosted.yml run --rm opentrader user add alice
+#   docker compose -f docker-compose.hosted.yml up -d      # https://trade.example.com
+#   docker compose -f docker-compose.hosted.yml run --rm opentrader exec alice -- connect alpaca:paper
+#
+# The same Caddyfile as for one user: Caddy passes everything to the gateway, which signs
+# customers in and starts each one's own `opentrader ui` inside this container, on a unix
+# socket. Only Caddy publishes ports, and the gateway answers only Caddy's address.
+
+services:
+  opentrader:
+    build: ..
+    image: opentrader:local
+    restart: unless-stopped
+    entrypoint: ["opentrader-hosted"]
+    # flags after a "--" at the end go to every customer's `opentrader ui`, such as --model
+    command: ["serve", "--host", "0.0.0.0", "--port", "8700"]
+    environment:
+      OPENTRADER_HOSTED_ROOT: /data
+      OPENTRADER_HOSTED_KEYS: /keys
+      OPENTRADER_BEHIND_PROXY: "1"
+      OPENTRADER_PUBLIC_URL: https://${OPENTRADER_DOMAIN:?set OPENTRADER_DOMAIN in deploy/.env}
+      OPENTRADER_TRUSTED_PROXY: 172.28.0.2 # Caddy's fixed address below
+      # the model every customer's chat uses; the key is shared, so cap usage in
+      # /data/usage.toml (or /data/usage/NAME.toml for one customer)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OLLAMA_API_URL: ${OLLAMA_API_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    volumes:
+      - hosted-data:/data # every customer's home, the roster, sockets and logs
+      - hosted-keys:/keys # each customer's secrets key, kept off the data volume
+    networks:
+      - web
+    # no ports: only Caddy reaches the gateway
+
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      OPENTRADER_DOMAIN: ${OPENTRADER_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      web:
+        ipv4_address: 172.28.0.2
+    depends_on:
+      - opentrader
+
+networks:
+  web:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          ip_range: 172.28.0.128/25 # others get addresses from here, never Caddy's
+
+volumes:
+  hosted-data:
+  hosted-keys:
+  caddy-data:
+  caddy-config:

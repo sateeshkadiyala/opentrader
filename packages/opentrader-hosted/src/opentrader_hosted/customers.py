@@ -7,7 +7,8 @@ Everything is under one root the operator picks (`--root`, env OPENTRADER_HOSTED
     homes/NAME/       the customer's OPENTRADER_HOME (0700): journal, risk.toml, automation,
                       playbooks, chats, their UI login and their encrypted secrets.json
     keys/NAME.key     the key to that secrets.json (0600), random, one per customer and
-                      kept out of their home (`--keys` puts the folder elsewhere)
+                      kept out of their home (`--keys`, env OPENTRADER_HOSTED_KEYS, puts the
+                      folder elsewhere, such as off the data's disk)
     run/              the instances' unix sockets (0700; `--run-dir`, since a socket's path
                       must be short)
     usage.toml        model usage caps for every instance; usage/NAME.toml for one customer
@@ -42,6 +43,7 @@ from opentrader.surfaces.remote import LOGIN_FILE, SESSIONS_FILE, read_private, 
 
 NAME = re.compile(r"\A[a-z][a-z0-9-]{0,31}\Z")  # \Z: no newline at the end either
 ROOT_ENV = "OPENTRADER_HOSTED_ROOT"
+KEYS_ENV = "OPENTRADER_HOSTED_KEYS"
 INVITE_FOR = 3 * 86400  # seconds a setup link works
 MAX_SOCKET_PATH = 100  # a unix socket's path is at most 107 bytes on Linux, 103 on macOS
 # what an instance (and `opentrader-hosted exec`) is given of the operator's environment:

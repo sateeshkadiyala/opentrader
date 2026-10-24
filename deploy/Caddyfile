@@ -4,6 +4,9 @@
 #
 # Without Docker (Caddy and the systemd unit on the same machine), use
 # `reverse_proxy 127.0.0.1:8700` below; opentrader's default trusted proxy is 127.0.0.1.
+#
+# The hosted gateway for several customers (docker-compose.hosted.yml, opentrader-hosted.service)
+# uses this same file: it listens where the one-user UI would, and reads the same headers.
 
 {$OPENTRADER_DOMAIN} {
 	encode zstd gzip

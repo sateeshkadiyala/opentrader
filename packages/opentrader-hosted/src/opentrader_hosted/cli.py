@@ -24,7 +24,7 @@ from typing import Any
 
 from opentrader.governance.live import PAPER_ONLY_ENV
 
-from .customers import ROOT_ENV, HostedError, Layout, Roster, check_name, check_pass_env
+from .customers import KEYS_ENV, ROOT_ENV, HostedError, Layout, Roster, check_name, check_pass_env
 from .gateway import Gateway, Instances, check_ui_args, serve_forever, socket_answers
 
 
@@ -222,7 +222,11 @@ def parser() -> argparse.ArgumentParser:
         default=env.get(ROOT_ENV) or "~/.opentrader-hosted",
         help=f"where every customer's files are (env {ROOT_ENV}; default ~/.opentrader-hosted)",
     )
-    common.add_argument("--keys", default=None, help="the customers' key files (default ROOT/keys)")
+    common.add_argument(
+        "--keys",
+        default=env.get(KEYS_ENV) or None,
+        help=f"the customers' key files (env {KEYS_ENV}; default ROOT/keys)",
+    )
     common.add_argument(
         "--run-dir", default=None, help="the instances' sockets, a short path (default ROOT/run)"
     )
