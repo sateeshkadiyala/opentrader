@@ -14,15 +14,23 @@ orders (`order_class` "mleg") fill whole when the legs' prices net to the limit 
 
 Crypto pairs are prices keyed like "BTC/USD": GTC or IOC market and limit orders only, no
 short selling, positions listed as BTCUSD, and quotes and bars from the crypto data paths.
+
+OAuth: `grant(authorize_url)` plays the user pressing Allow on Alpaca's page (it checks the
+client id and returns the redirect address with a one-time code), `/oauth/token` swaps the
+code for a token (checking the client secret and the redirect URI), and calls then take
+`Authorization: Bearer <token>`, on the host of the env it was granted for only.
+`revoke(token)` plays the user removing the app at Alpaca.
 """
 
 from __future__ import annotations
 
 import json
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
@@ -59,6 +67,9 @@ class FakeAlpaca:
         self.secret = "secret"
         self.now = datetime(2026, 10, 15, 16, 0, tzinfo=UTC)
         self.splits: dict[str, float] = {}  # symbol -> ratio of a split on the latest bar's day
+        self.client_id, self.client_secret = "fake-client", "fake-client-secret"
+        self.codes: dict[str, dict[str, str]] = {}  # code -> what was granted
+        self.tokens: dict[str, str] = {}  # access token -> its env (paper or live)
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -67,10 +78,9 @@ class FakeAlpaca:
     # -- routing -----------------------------------------------------------------------
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if (
-            request.headers.get("APCA-API-KEY-ID") != self.key_id
-            or request.headers.get("APCA-API-SECRET-KEY") != self.secret
-        ):
+        if request.url.path == "/oauth/token" and request.url.host == "api.alpaca.markets":
+            return self._token(request)
+        if not self._authorized(request):
             return self._json(401, {"code": 40110000, "message": "request is not authorized"})
         path, method = request.url.path, request.method
         parts = path.strip("/").split("/")
@@ -123,6 +133,54 @@ class FakeAlpaca:
                 return httpx.Response(204)
             return self._json(200, order)
         return self._json(404, {"message": "not found"})
+
+    def _authorized(self, request: httpx.Request) -> bool:
+        bearer = request.headers.get("Authorization", "")
+        if bearer.startswith("Bearer "):
+            env = self.tokens.get(bearer[7:])
+            host = request.url.host
+            if env is None or host.startswith("data."):
+                return env is not None
+            return host.startswith("paper-") == (env == "paper")
+        return (
+            request.headers.get("APCA-API-KEY-ID") == self.key_id
+            and request.headers.get("APCA-API-SECRET-KEY") == self.secret
+        )
+
+    # -- OAuth -------------------------------------------------------------------------
+    def grant(self, authorize_url: str) -> str:
+        """The user allows access on Alpaca's page: the address the browser goes to next."""
+        url = urlsplit(authorize_url)
+        assert (url.scheme, url.netloc, url.path) == (
+            "https",
+            "app.alpaca.markets",
+            "/oauth/authorize",
+        )
+        q = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        assert q.get("response_type") == "code" and q.get("client_id") == self.client_id
+        code = secrets.token_urlsafe(12)
+        self.codes[code] = {"redirect_uri": q["redirect_uri"], "env": q.get("env", "")}
+        back = {"code": code, **({"state": q["state"]} if "state" in q else {})}
+        return f"{q['redirect_uri']}?{urlencode(back)}"
+
+    def revoke(self, token: str) -> None:
+        self.tokens.pop(token, None)
+
+    def _token(self, request: httpx.Request) -> httpx.Response:
+        form = {k: v[-1] for k, v in parse_qs(request.content.decode()).items()}
+        if (form.get("client_id"), form.get("client_secret")) != (
+            self.client_id,
+            self.client_secret,
+        ):
+            return self._json(401, {"error": "invalid_client"})
+        granted = self.codes.pop(form.get("code", ""), None)  # each code works once
+        if form.get("grant_type") != "authorization_code" or granted is None:
+            return self._json(400, {"error": "invalid_grant"})
+        if form.get("redirect_uri") != granted["redirect_uri"]:
+            return self._json(400, {"error": "invalid_grant", "error_description": "redirect"})
+        token = f"fake-token-{secrets.token_hex(8)}"
+        self.tokens[token] = granted["env"] or "paper"
+        return self._json(200, {"access_token": token, "token_type": "bearer", "scope": "trading"})
 
     @staticmethod
     def _json(status: int, body: Any) -> httpx.Response:

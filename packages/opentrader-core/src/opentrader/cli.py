@@ -47,6 +47,7 @@ from .connectors import (
     UnknownConnectorError,
     credential_sources,
     forget_credentials,
+    oauth,
     require_keychain,
     resolve_credentials,
     store_credentials,
@@ -798,10 +799,149 @@ def connect(ref: str, check: bool = True) -> int:
         print(f"error: {exc}; set {names} in your environment instead", file=sys.stderr)
         return 1
     print(f"Saved {len(written)} values to {store} (service 'opentrader').")
+    if desc.oauth and oauth.forget_token(desc.id, parsed.account):
+        print(f"These keys replace the {desc.title} sign-in {parsed} had.")
     for _field, source in credential_sources(desc, parsed.account):
         if source not in (None, "keychain"):
             print(f"note: {source} is set in your environment and wins over the keychain")
     print(f"Use it with: {_usage(parsed, connector)}")
+    return 0
+
+
+def live_enabled(ref: str, journal_path: str) -> bool:
+    """Whether `opentrader live enable` is on for this ref, in this journal."""
+    if not journal_path or not is_live_ref(ref):
+        return False
+    return LiveAccounts(Journal(journal_path)).get(ref) is not None
+
+
+def connect_oauth(
+    ref: str,
+    journal_path: str = "",
+    paste: bool = False,
+    port: int = oauth.DEFAULT_PORT,
+    open_browser: Callable[[str], Any] | None = None,
+) -> int:
+    """Connect an account by signing in at the broker, through the operator's OAuth app: a
+    browser goes to the sign-in page and back to 127.0.0.1:<port>, or (`--paste`) the user
+    pastes the address it landed on."""
+    found = _find_connector(connector_registry(), ref)
+    if found is None:
+        return 2
+    parsed, connector = found
+    desc = connector.descriptor
+    app = oauth.oauth_app(desc.id)
+    if not desc.oauth or app is None:
+        why = oauth.no_app(desc.title, desc.id) if desc.oauth else f"{desc.title} has no sign-in"
+        print(f"error: {why}; or connect with keys: `opentrader connect {parsed}`", file=sys.stderr)
+        return 2
+    try:
+        require_keychain()
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}; the sign-in is saved there", file=sys.stderr)
+        return 1
+    mode = ref_mode(parsed)
+    flows = oauth.Flows()
+    callback = None
+    if not paste:
+        try:
+            callback = oauth.LoopbackCallback(port)
+        except OSError as exc:
+            print(
+                f"error: can't listen on 127.0.0.1:{port} ({exc.strerror}); try --paste",
+                file=sys.stderr,
+            )
+            return 1
+    redirect = callback.redirect_uri if callback else f"http://127.0.0.1:{port}/callback"
+    try:
+        url = oauth.begin(
+            connector,
+            parsed,
+            mode,
+            app,
+            redirect,
+            flows,
+            live_enabled=live_enabled(str(parsed), journal_path),
+        )
+    except oauth.OAuthError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Connecting {desc.title} as {parsed} ({mode}). Sign in and allow access at:\n")
+    print(f"  {url}\n")
+    if callback is None:
+        print("The browser then goes to 127.0.0.1 and may show an error page; that's expected.")
+        try:
+            pasted = input("Paste the whole address from the browser's address bar: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\ncancelled; nothing was saved")
+            return 1
+        code, state = oauth.code_from(pasted)
+        state = state or flows.only()  # the code alone, as the user copied it: this sign-in's
+        got = {"code": code, "state": state}
+    else:
+        if open_browser is None:
+            import webbrowser
+
+            open_browser = webbrowser.open
+        try:
+            open_browser(url)
+        except Exception:
+            pass
+        print(f"Waiting up to {oauth.FLOW_SECONDS // 60} minutes for the browser (Ctrl-C stops).")
+        try:
+            got = callback.wait()
+        except KeyboardInterrupt:
+            print("\ncancelled; nothing was saved")
+            return 1
+        if got is None:
+            print("error: no sign-in came back in time; nothing was saved", file=sys.stderr)
+            return 1
+    try:
+        _, identity = oauth.finish(
+            connector,
+            app,
+            flows,
+            got.get("state", ""),
+            got.get("code", ""),
+            error=got.get("error_description") or got.get("error", ""),
+        )
+    except (oauth.OAuthError, KeychainUnavailableError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"Connected: {identity}. The sign-in is saved to {store_name()}; the agent never sees it."
+    )
+    print(f"Use it with: {_usage(parsed, connector)}")
+    return 0
+
+
+def connect_oauth_app(connector_id: str) -> int:
+    """The operator saves the OAuth app's client id and secret, once."""
+    found = _find_connector(connector_registry(), connector_id)
+    if found is None:
+        return 2
+    _, connector = found
+    desc = connector.descriptor
+    if not desc.oauth:
+        print(f"error: {desc.title} has no sign-in", file=sys.stderr)
+        return 2
+    try:
+        backend = require_keychain()
+        client_id = input(f"  {desc.title} OAuth client id: ").strip()
+        secret = getpass.getpass(f"  {desc.title} OAuth client secret: ").strip()
+    except KeychainUnavailableError as exc:
+        id_env, secret_env = oauth.app_env_names(desc.id)
+        print(f"error: {exc}; set {id_env} and {secret_env} instead", file=sys.stderr)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\ncancelled; nothing was saved")
+        return 1
+    if not client_id or not secret:
+        print("error: both are required; nothing was saved", file=sys.stderr)
+        return 2
+    oauth.save_app(desc.id, oauth.OAuthApp(client_id, secret), backend=backend)
+    print(f"Saved the {desc.title} OAuth app to {store_name(backend)}.")
+    print(f"Users connect with `opentrader connect {desc.id}:paper --oauth` or in Settings.")
     return 0
 
 
@@ -819,6 +959,11 @@ def disconnect(ref: str) -> int:
     else:
         if removed:
             print(f"Removed {len(removed)} saved values for {parsed} from {store_name()}.")
+            if connector.descriptor.oauth and any(u.endswith(":oauth_token") for u in removed):
+                print(
+                    f"To revoke the sign-in at {connector.descriptor.title} too, remove the app "
+                    "from your account's connected apps there."
+                )
         else:
             print(f"Nothing was saved for {parsed} in {store_name()}.")
     # state a connector keeps outside the keychain, such as a login file: removed even when
@@ -3663,6 +3808,11 @@ class UiConnectors:
             assert self._pair is not None
             return self._pair
 
+    def reset(self) -> None:
+        """Open them again on the next page: an account was connected or disconnected."""
+        with self._open_lock:
+            self._pair = None
+
     def mode(self) -> str | None:
         """paper or live, from the opened broker; None when it couldn't be opened. Only the
         first call opens anything: the sidebar asks on every page, the desk retries."""
@@ -4006,6 +4156,19 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         keychain=require_keychain,
     )
 
+    from .surfaces.connectors_ui import ConnectorsPanel
+
+    def connected(ref: str) -> None:
+        desk_connectors.reset()
+        charts.reset()
+
+    connectors_panel = ConnectorsPanel(
+        lambda: [args.broker, args.data],
+        connector_registry,
+        live_enabled=lambda ref: live_enabled(ref, journal_path),
+        on_connected=connected,
+    )
+
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args, desk_connectors, journal),
@@ -4033,6 +4196,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         keys=keys,
         trading=trader,
         mcp=mcp_panel,
+        connectors=connectors_panel,
         remote=remote,
     )
 
@@ -4381,6 +4545,19 @@ def main(argv: list[str] | None = None) -> int:
     connect_cmd.add_argument(
         "--no-check", action="store_true", help="save without calling the service first"
     )
+    connect_cmd.add_argument(
+        "--oauth", action="store_true", help="sign in at the broker instead of pasting keys"
+    )
+    connect_cmd.add_argument(
+        "--paste", action="store_true", help="with --oauth: paste the address the browser ends on"
+    )
+    connect_cmd.add_argument(
+        "--oauth-port", type=int, default=oauth.DEFAULT_PORT, help="with --oauth: callback port"
+    )
+    connect_cmd.add_argument(
+        "--oauth-app", action="store_true", help="operator: save the OAuth app's id and secret"
+    )
+    connect_cmd.add_argument("--journal", default=journal_default)
     disconnect_cmd = sub.add_parser("disconnect", help="remove a connector's saved keys")
     disconnect_cmd.add_argument("ref", help="the same ref given to connect, such as alpaca:paper")
     connectors_cmd = sub.add_parser("connectors", help="list installed connectors or check one")
@@ -4821,6 +4998,11 @@ def main(argv: list[str] | None = None) -> int:
             args.desk,
         )
     if args.command == "connect":
+        if args.oauth_app:
+            return connect_oauth_app(args.ref)
+        if args.oauth:
+            path = str(Path(args.journal).expanduser()) if args.journal else ""
+            return connect_oauth(args.ref, path, paste=args.paste, port=args.oauth_port)
         return connect(args.ref, check=not args.no_check)
     if args.command == "disconnect":
         return disconnect(args.ref)

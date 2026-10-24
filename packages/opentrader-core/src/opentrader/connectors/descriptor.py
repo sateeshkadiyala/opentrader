@@ -37,6 +37,7 @@ class ConnectorDescriptor:
     auth_fields: tuple[AuthField, ...] = ()
     description: str = ""
     docs_url: str | None = None
+    oauth: bool = False  # can also sign in with OAuth instead of keys (see `oauth.py`)
 
     def __post_init__(self) -> None:
         if not self.id or not self.id.replace("_", "").replace("-", "").isalnum():

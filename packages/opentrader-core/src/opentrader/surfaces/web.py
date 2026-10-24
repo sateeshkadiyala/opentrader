@@ -117,6 +117,7 @@ from .chat import (
     redact,
     shorten,
 )
+from .connectors_ui import CALLBACK, ConnectorsPanel
 from .markdown import render as markdown
 from .mcp_ui import McpPanel, ServerView
 from .remote import RemoteAuth, Session
@@ -444,6 +445,7 @@ class WebApp:
         keys: Callable[[], Sequence[tuple[str, str, str]]] | None = None,
         trading: UiTrader | None = None,
         mcp: McpPanel | None = None,
+        connectors: ConnectorsPanel | None = None,
         key: str | None = None,
         port: int = 0,
         remote: RemoteAuth | None = None,
@@ -476,6 +478,7 @@ class WebApp:
         self.rules = StandingRules(journal)
         self.trading = trading  # the order ticket, stops and option closes; None: none here
         self.mcp = mcp  # the MCP page; None: off here
+        self.connectors = connectors  # the Connectors page and its sign-ins; None: off here
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._drafts_lock = threading.Lock()  # pages and actions read and change them side by side
         self._doctor_lock = threading.Lock()
@@ -527,6 +530,8 @@ class WebApp:
                 cookie = f"{self.cookie}={self.key}; HttpOnly; SameSite=Strict; Path=/"
                 return Response(303, "", (("Location", "/"), ("Set-Cookie", cookie)))
             return Response(401, _page("Locked", _LOCKED))
+        if url.path == CALLBACK and method == "GET":
+            return self._oauth_callback(query)  # no cookie: see connectors_ui
         if not _same(_cookie(headers.get("cookie", ""), self.cookie), self.key):
             return Response(401, _page("Locked", _LOCKED))
         if method == "GET":
@@ -572,6 +577,8 @@ class WebApp:
             if remote.session(sid) is not None:
                 return Response(303, "", (("Location", "/"),))
             return Response(200, _page("Sign in", _sign_in_form(remote.login() is not None)))
+        if url.path == CALLBACK and method == "GET":
+            return self._oauth_callback(query)  # no session: see connectors_ui
         session = remote.request_session(sid, headers)
         if session is None:
             if method == "GET" and headers.get("x-opentrader") != "fetch":
@@ -743,6 +750,7 @@ class WebApp:
             "/settings/risk": self._risk,
             "/settings/mcp": self._mcp_page,
             "/settings/library": self._library_page,
+            "/settings/connectors": self._connectors_page,
         }
 
     def _safe_back(self, back: str) -> str:
@@ -1095,6 +1103,8 @@ class WebApp:
         return _back("/signals", text)
 
     def _post_settings(self, path: str, form: dict[str, str]) -> Response:
+        if path in ("/settings/connectors/connect", "/settings/connectors/disconnect"):
+            return self._post_connectors(path, form)
         if path == "/settings/library/install":
             return self._install_pack(form)
         if path == "/settings/library/remove":
@@ -1149,6 +1159,85 @@ class WebApp:
         if path == "/settings/risk/confirm":
             return self._confirm_risk(form)
         return Response(404, _page("Not found", "<p>No such action.</p>"))
+
+    # -- connectors and their sign-ins ------------------------------------------------------
+    def _base_url(self) -> str:
+        """This UI's own address, which the broker sends the browser back to."""
+        if self.remote is not None:
+            return self.remote.plan.url(self.port)
+        return f"http://127.0.0.1:{self.port}"
+
+    def _post_connectors(self, path: str, form: dict[str, str]) -> Response:
+        back = "/settings/connectors"
+        if self.connectors is None:
+            return _back(back, "The Connectors page is off in this UI.")
+        ref = form.get("ref", "")[:80]
+        if path == "/settings/connectors/disconnect":
+            return _back(back, self.connectors.disconnect(ref))
+        state, why = self.connectors.start(ref, self._base_url() + CALLBACK)
+        if state is None:
+            return _back(back, why)
+        # on to a page of ours with a link: the CSP's form-action keeps a form here
+        return _back(f"{back}?go={quote(state)}", "")
+
+    def _oauth_callback(self, query: dict[str, str]) -> Response:
+        if self.connectors is None:
+            return Response(404, _page("Not found", "<p>No such page.</p>"))
+        ok, said = self.connectors.finish(query)
+        tone = "good" if ok else "bad"
+        body = (
+            f'<p class="{tone}">{escape(said)}</p>'
+            '<p><a href="/settings/connectors">Back to Settings, Connectors</a></p>'
+        )
+        return Response(200 if ok else 400, _page("Connectors", body))
+
+    def _connectors_page(self, query: dict[str, str]) -> tuple[str, str]:
+        parts = [_settings_tabs("/settings/connectors")]
+        if self.connectors is None:
+            parts.append(_empty("The Connectors page is off in this UI."))
+            return "Connectors", "\n".join(parts)
+        go = self.connectors.url_for(query.get("go", ""))
+        if go is not None:
+            parts.append(
+                '<div class="card"><p>Sign in at Alpaca and allow access; it then sends you '
+                "back here.</p>"
+                f'<p><a href="{escape(go)}" rel="noreferrer"><strong>Continue to Alpaca'
+                "</strong></a></p></div>"
+            )
+        try:
+            views = self.connectors.views()
+        except Exception as exc:
+            parts.append(f'<p class="bad">Can\'t read the connectors: {escape(str(exc))}</p>')
+            views = []
+        if not views:
+            parts.append(_empty("No account here signs in with a broker; see Doctor for keys."))
+        for v in views:
+            ref = escape(v.ref)
+            buttons = ""
+            if v.problem:
+                buttons += f'<p class="muted">{escape(v.problem)}</p>'
+            elif not v.signed_in:
+                buttons += (
+                    '<form method="post" action="/settings/connectors/connect" class="inline">'
+                    f'<input type="hidden" name="ref" value="{ref}">'
+                    f'<button class="primary">Connect with {escape(v.title)}</button></form> '
+                )
+            if v.signed_in:
+                buttons += (
+                    '<form method="post" action="/settings/connectors/disconnect" '
+                    f'class="inline"><input type="hidden" name="ref" value="{ref}">'
+                    '<button class="danger">Disconnect</button></form>'
+                )
+            parts.append(
+                f'<div class="card"><strong>{ref}</strong><div class="muted">{escape(v.how)}'
+                f"</div>{buttons}</div>"
+            )
+        parts.append(
+            '<p class="muted">Connect with Alpaca signs you in at Alpaca: no API keys to copy, '
+            "and the agent never sees the sign-in. Paper accounts only from here; a live "
+            "account needs <code>opentrader live enable</code> in a terminal first.</p>"
+        )
+        return "Connectors", "\n".join(parts)
 
     def _post_mcp(self, path: str, form: dict[str, str]) -> Response:
         if self.mcp is None:
@@ -2744,6 +2833,8 @@ sell after this many days.</li></ul></details>"""
             "sign-in, and making a tool stricter.",
             "/settings/library": "The playbooks, skills and desks you have, and packs: "
             "check one from a link before you install it, or take one out.",
+            "/settings/connectors": "How the broker account is connected, and Connect with "
+            "Alpaca: sign in there instead of pasting API keys.",
         }
         cards = "".join(
             f'<div class="card"><a href="{href}"><strong>{name}</strong></a>'
@@ -3921,6 +4012,7 @@ _SETTINGS = [
     ("/settings/risk", "Risk limits"),
     ("/settings/mcp", "MCP servers"),
     ("/settings/library", "Playbooks, skills and packs"),
+    ("/settings/connectors", "Connectors"),
 ]
 
 # Our one script: send chat messages and answers in the background, poll the chat while the
