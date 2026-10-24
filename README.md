@@ -1236,6 +1236,41 @@ terminal chat) counts toward the same month; with `--journal ""` only that sessi
 With `OPENTRADER_HOSTED=1` (one instance per customer, each with its own `OPENTRADER_HOME`),
 the web UI shows the caps but can't change them, and the refusal says to ask the provider.
 
+## Hosting it for several customers
+
+`opentrader ui` on a server is for one person. To host opentrader for several customers,
+[`packages/opentrader-hosted`](packages/opentrader-hosted) runs **one opentrader process per
+customer**, each with its own `OPENTRADER_HOME` (journal, risk.toml, automation, playbooks,
+chats, sign-in and encrypted secrets), behind a gateway that signs customers in and passes each
+one's requests to their own process and nowhere else. It is groundwork: read its README for
+what it doesn't do yet.
+
+```shell
+uv run opentrader-hosted user add alice --public-url https://trade.example.com   # prints a setup link
+uv run opentrader-hosted serve --host 127.0.0.1 --behind-proxy --public-url https://trade.example.com
+uv run opentrader-hosted user list                 # invited, active or disabled; running or not
+uv run opentrader-hosted exec alice -- connect alpaca:paper   # opentrader as that customer
+uv run opentrader-hosted user disable alice        # signs her out and stops her desk
+uv run opentrader-hosted user remove alice --keep-data
+```
+
+- **Invite only.** `user add` prints a one-time link (it lasts 3 days); the customer picks a
+  password and adds a two-factor code, checked before anything is saved. Sign-in, sessions,
+  lockouts and CSRF are the ones above, with failed tries counted by address across every
+  customer.
+- **Kept apart.** Each process gets only its own folder (0700), its own secrets key (one per
+  customer, kept outside their folder) and none of the gateway's environment but the model
+  keys; it listens on a unix socket only the gateway can open, with a secret of its own. The
+  gateway drops any `X-Forwarded-*` or `X-Opentrader-*` header a browser sends.
+- **Paper only.** Customers' processes run with `OPENTRADER_PAPER_ONLY=1`: `opentrader live
+  enable` refuses and every live order is blocked. `user add --allow-live` (or `user live NAME
+  on`) lifts that for one customer; live trading is then turned on as ever, and each live
+  approval still wants the customer's fresh code.
+- **https only**, by the same rules as above. `deploy/docker-compose.hosted.yml` and
+  `deploy/opentrader-hosted.service` put it behind the same Caddyfile.
+
+Nothing changes for `opentrader ui` itself unless the gateway starts it.
+
 ## Paper challenges
 
 A challenge is a goal on your paper account with rules to reach it by, so you can practise a

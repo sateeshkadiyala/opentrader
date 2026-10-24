@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import ssl
 import stat
 import tempfile
@@ -582,7 +583,7 @@ class WebApp:
             if remote.session(sid) is not None:
                 return Response(303, "", (("Location", "/"),))
             return Response(200, _page("Sign in", _sign_in_form(remote.login() is not None)))
-        session = remote.session(sid)
+        session = remote.request_session(sid, headers)
         if session is None:
             if method == "GET" and headers.get("x-opentrader") != "fetch":
                 return Response(303, "", (("Location", "/login"),))
@@ -3447,6 +3448,15 @@ class _Server6(_Server):
     address_family = socket.AF_INET6
 
 
+class _UnixServer(_Server):
+    address_family = getattr(socket, "AF_UNIX", socket.AF_INET)
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)  # a path: no host name or port to look up
+        self.server_name, self.server_port = "localhost", 0
+
+
 class _Paced(io.RawIOBase):
     """A socket's reads, all due by `end` (a time.monotonic() time; none when it's None)."""
 
@@ -3473,11 +3483,15 @@ class WebServer:
         port: int = 8700,
         host: str = "127.0.0.1",
         tls: ssl.SSLContext | None = None,
+        unix: str | None = None,
     ) -> None:
         """Serve `app` on host:port: 127.0.0.1 unless remote mode allowed another address
-        (see `remote.server_plan`), over TLS when `tls` is given."""
+        (see `remote.server_plan`), over TLS when `tls` is given. Or on the unix socket
+        `unix` instead (a hosted customer's UI, see `remote.InstanceAuth`): made 0600, in a
+        folder that should be its user's alone."""
         self.app = app
         self.tls = tls
+        self.unix = unix
         paced = app.remote is not None
 
         class Handler(BaseHTTPRequestHandler):
@@ -3509,8 +3523,10 @@ class WebServer:
                 length = int(raw)
                 body = self.rfile.read(min(length, MAX_FORM + 1)) if length else b""
                 headers = {k.lower(): v for k, v in self.headers.items()}
+                # a unix socket's peer has no address
+                peer = self.client_address[0] if isinstance(self.client_address, tuple) else ""
                 try:
-                    resp = app.handle(method, self.path, headers, body, self.client_address[0])
+                    resp = app.handle(method, self.path, headers, body, peer)
                 except Exception as exc:  # show it, don't drop the connection
                     resp = Response(
                         500,
@@ -3546,14 +3562,22 @@ class WebServer:
             def log_message(self, format: str, *args: Any) -> None:
                 pass  # the URL carries the login key; keep it out of the terminal
 
-        server = _Server6 if ":" in host else _Server
-        self.httpd = server((host.strip("[]"), port), Handler, bind_and_activate=False)
+        if unix is not None:
+            path = Path(unix)
+            if path.is_socket():
+                path.unlink()  # left by a UI that stopped
+            self.httpd: _Server = _UnixServer(unix, Handler, bind_and_activate=False)
+        else:
+            server = _Server6 if ":" in host else _Server
+            self.httpd = server((host.strip("[]"), port), Handler, bind_and_activate=False)
         self.httpd.tls = tls
         if paced:
             self.httpd.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
             self.httpd.request_queue_size = MAX_CONNECTIONS
         try:
             self.httpd.server_bind()
+            if unix is not None:
+                os.chmod(unix, 0o600)
             self.httpd.server_activate()
         except BaseException:
             self.httpd.server_close()
@@ -3562,6 +3586,8 @@ class WebServer:
 
     @property
     def port(self) -> int:
+        if self.unix is not None:
+            return 0
         return int(self.httpd.server_address[1])
 
     @property
@@ -3577,6 +3603,8 @@ class WebServer:
     def stop(self) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+        if self.unix is not None:
+            Path(self.unix).unlink(missing_ok=True)
 
 
 # -- html ---------------------------------------------------------------------------------
@@ -4848,7 +4876,23 @@ def _remote_html(html: str, csrf: str) -> str:
     return html
 
 
-def _sign_in_form(ready: bool, message: str = "", username: str = "") -> str:
+def sign_in_page(message: str = "", username: str = "", footer: str = "") -> str:
+    """The sign-in page on its own, for the hosted gateway: `footer` replaces the line
+    under the form."""
+    return _page("Sign in", _sign_in_form(True, message, username, footer))
+
+
+def plain_page(title: str, body: str) -> str:
+    """A page with no sidebar or chat (the hosted gateway's setup and notices)."""
+    return _page(title, body)
+
+
+_SIGN_IN_FOOTER = (
+    "This is your own opentrader server. Five wrong tries lock this address out for 15 minutes."
+)
+
+
+def _sign_in_form(ready: bool, message: str = "", username: str = "", footer: str = "") -> str:
     if not ready:
         return (
             '<p class="bad">No login is set up for this UI.</p><p>On the server, run '
@@ -4864,8 +4908,7 @@ def _sign_in_form(ready: bool, message: str = "", username: str = "") -> str:
         '<label>Code from your authenticator app <input name="code" inputmode="numeric" '
         'autocomplete="one-time-code" maxlength="6" required placeholder="123456"></label>'
         '<button class="primary">Sign in</button></form>'
-        '<p class="muted">This is your own opentrader server. Five wrong tries lock this '
-        "address out for 15 minutes.</p>"
+        f'<p class="muted">{escape(footer or _SIGN_IN_FOOTER)}</p>'
     )
 
 

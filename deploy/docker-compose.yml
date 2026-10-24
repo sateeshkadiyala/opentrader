@@ -13,6 +13,8 @@
 #
 # Only Caddy publishes ports (80 for the certificate, 443). The UI's port is reachable only on
 # the internal network, and the UI answers only Caddy's address there.
+#
+# For several customers, each with their own opentrader, see docker-compose.hosted.yml.
 
 services:
   opentrader:

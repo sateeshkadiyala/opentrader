@@ -3,7 +3,7 @@
 
 from .calendar import MarketCalendar, MarketSession
 from .gate import OrderGate, ProposalResult, Ticket, TicketApprover, stops_waiting, sync_note
-from .live import LiveAccount, LiveAccounts, is_live_ref
+from .live import LiveAccount, LiveAccounts, is_live_ref, paper_only
 from .reviewer import Review, Reviewer
 from .risk import (
     BUILTIN_RULES,
@@ -45,6 +45,7 @@ __all__ = [
     "Ticket",
     "TicketApprover",
     "is_live_ref",
+    "paper_only",
     "stops_waiting",
     "sync_note",
     "trade_tools",
