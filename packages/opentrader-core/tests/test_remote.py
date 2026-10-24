@@ -1165,3 +1165,129 @@ def test_doctor_on_this_machine_skips_the_server_checks(tmp_path, memory_keychai
     lines = doctor_lines(tmp_path, cli.UiServer())
     assert not any("ui login" in t or "tls" in t for _, t in lines)
     assert ("ok", "OS keychain available for saved keys") in lines
+
+
+# -- behind the hosted gateway (InstanceAuth) ---------------------------------------------------
+
+INSTANCE_SECRET = "s" * 40
+CSRF = "c" * 24
+
+
+def instance_app(tmp_path, **web_kw):
+    folder = tmp_path / "home"
+    keychain = MemoryKeychain()
+    keychain.set_password("opentrader", TOTP_KEY, SECRET)
+    remote.save_login(folder / LOGIN_FILE, remote.new_login("sam", PASSWORD, 0, "the file"))
+    clock = Clock()
+    made, problems = server_plan(
+        "127.0.0.1", 0, behind_proxy=True, public_url="https://trade.example"
+    )
+    assert made is not None, problems
+    auth = remote.InstanceAuth(
+        made, folder, secret=INSTANCE_SECRET, store=lambda: keychain, clock=clock
+    )
+    web, journal, _, placed = remote_app(tmp_path / "unused", made, **web_kw)
+    web.remote = auth
+    auth.record = journal.record
+    return web, journal, clock, placed
+
+
+def through_gateway(web, method, path, body="", secret=INSTANCE_SECRET, **headers):
+    h = {
+        "host": "trade.example",
+        remote.INSTANCE_HEADER: secret,
+        remote.CLIENT_HEADER: "203.0.113.7",
+        remote.CSRF_HEADER: CSRF,
+        **headers,
+    }
+    return web.handle(method, path, {k: v for k, v in h.items() if v is not None}, body.encode())
+
+
+def test_an_instance_answers_only_requests_with_its_gateway_secret(tmp_path):
+    web, _, _, _ = instance_app(tmp_path)
+    ok = through_gateway(web, "GET", "/settings")
+    assert ok.status == 200 and f'<meta name="csrf" content="{CSRF}">' in ok.body
+    assert "Signed in as sam" in ok.body
+    for secret in (None, "", "s" * 39, "t" * 40, INSTANCE_SECRET + "x"):
+        resp = through_gateway(web, "GET", "/settings", secret=secret)
+        assert resp.status == 403 and "only through its gateway" in resp.body
+    # its address and CSRF token come from the gateway's headers only
+    assert through_gateway(web, "GET", "/", **{remote.CLIENT_HEADER: None}).status == 403
+    assert through_gateway(web, "GET", "/", **{remote.CLIENT_HEADER: "evil"}).status == 403
+    assert through_gateway(web, "GET", "/", **{remote.CSRF_HEADER: None}).status == 303
+    # only its names: the Host header is checked as in remote mode
+    assert through_gateway(web, "GET", "/", host="other.example").status == 403
+    # no sign-in of its own, and no session from a cookie
+    body = urllib.parse.urlencode({"username": "sam", "password": PASSWORD, "code": "1"})
+    assert "Set-Cookie" not in dict(through_gateway(web, "POST", "/login", body).headers)
+    assert web.remote.session("anything") is None
+
+
+def test_an_instance_checks_csrf_and_wants_a_fresh_code_for_real_money(tmp_path):
+    web, journal, clock, placed = instance_app(tmp_path)
+    ticket = live_ticket(journal)
+    approve = {"ticket": ticket, "real_money": "1"}
+
+    def post_form(fields):
+        return through_gateway(web, "POST", "/inbox/approve", urllib.parse.urlencode(fields))
+
+    assert post_form({**approve, "_csrf": "wrong" * 5}).status == 403
+    assert "type the code" in where(post_form({**approve, "_csrf": CSRF})) and placed == []
+    post_form({**approve, "_csrf": CSRF, "code": code(clock)})
+    assert placed == [(ticket, {"live_ok": True})]
+    # a code is good once, here too
+    again = live_ticket(journal)
+    resp = post_form({"ticket": again, "real_money": "1", "_csrf": CSRF, "code": code(clock)})
+    assert "used already" in where(resp)
+
+
+def test_the_ui_serves_on_a_unix_socket_only_its_owner_can_open(tmp_path):
+    import http.client
+    import os
+    import socket
+    import stat
+    import tempfile
+
+    web, _, _, _ = instance_app(tmp_path)
+    path = os.path.join(tempfile.mkdtemp(prefix="ot"), "ui.sock")  # a socket's path is short
+    server = WebServer(web, unix=path)
+    server.start()
+    try:
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600 and server.port == 0
+        conn = http.client.HTTPConnection("localhost")
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.connect(path)
+        conn.request("GET", "/", headers={"Host": "trade.example"})
+        assert conn.getresponse().status == 403  # no secret
+        conn.close()
+    finally:
+        server.stop()
+    assert not os.path.exists(path)
+
+
+def test_ui_with_a_gateway_socket_needs_the_gateway(tmp_path, capsys, monkeypatch):
+    import os
+
+    monkeypatch.delenv(remote.INSTANCE_SECRET_ENV, raising=False)
+    sock = str(tmp_path / "ui.sock")
+    argv = ["ui", "--gateway-socket", sock, "--public-url", "https://t.example", "--no-signals"]
+    assert cli.main(argv) == 2
+    assert remote.INSTANCE_SECRET_ENV in capsys.readouterr().err
+    monkeypatch.setenv(remote.INSTANCE_SECRET_ENV, "x" * 40)
+    assert cli.main(argv) == 2  # it wants a login in its home too
+    assert "ui login setup" in capsys.readouterr().err
+    assert remote.INSTANCE_SECRET_ENV not in os.environ  # read once, then gone
+
+
+def test_a_name_without_a_login_is_turned_away_like_a_wrong_password():
+    limiter = remote.Limiter()
+    seen = []
+
+    def record(kind, data):
+        seen.append((kind, data))
+
+    for _ in range(remote.FAILS_PER_IP):
+        result = remote.refuse_sign_in(limiter, "pw", "203.0.113.9", 1000.0, record)
+        assert result.sid is None and result.message == remote.WRONG_SIGN_IN
+    assert seen[-1] == ("ui_login_failed", {"ip": "203.0.113.9", "at": "sign_in", "locked": True})
+    assert "Too many tries" in remote.refuse_sign_in(limiter, "pw", "203.0.113.9", 1001.0).message

@@ -410,3 +410,41 @@ def test_a_web_stop_on_a_live_account_needs_the_box_too(tmp_path):
     assert trader.place(stop, seen=D(100)).startswith("Not placed: this is a live account")
     assert trader.place(stop, seen=D(100), live_ok=True).startswith("Placed")
     assert [o.status for o in broker.orders()][-1] is OrderStatus.OPEN
+
+
+# --- paper-only (the hosted gateway's customers) -------------------------------------------
+
+
+def test_paper_only_refuses_live_enable_and_ignores_an_account_turned_on_before(
+    tmp_path, monkeypatch, capsys
+):
+    path = str(tmp_path / "journal.db")
+    gate, journal, tickets = setup()
+    LiveAccounts(journal).enable(REF, "N1")  # before the process was paper-only
+    monkeypatch.setenv("OPENTRADER_PAPER_ONLY", "1")
+    res = gate.propose(buy())
+    assert res.outcome == "blocked" and "paper-only" in res.message and tickets == []
+    assert LiveAccounts(journal).get(REF) is None and LiveAccounts(journal).all() == []
+    with pytest.raises(ValueError, match="paper-only"):
+        LiveAccounts(journal).enable(REF, "N1")
+    tool = {t.__name__: t for t in trade_tools(gate, REF)}["get_risk_limits"]
+    assert "not turned on" in tool()["live_account"]
+    # the command refuses before opening the broker or asking anything
+    monkeypatch.setattr(cli, "_open", lambda *a, **kw: pytest.fail("opened the broker"))
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked"))
+    assert cli.main(["live", "--journal", path, "enable", REF]) == 2
+    assert "paper-only" in capsys.readouterr().err
+    assert cli.main(["live", "--journal", path, "disable", REF]) == 0  # turning off still works
+
+
+@pytest.mark.parametrize("value", ["", "0"])
+def test_paper_only_is_off_unless_set(monkeypatch, value):
+    from opentrader.governance import paper_only
+
+    monkeypatch.setenv("OPENTRADER_PAPER_ONLY", value)
+    assert not paper_only()
+    gate, journal, _ = setup()
+    LiveAccounts(journal).enable(REF, "N1")
+    assert gate.propose(buy()).outcome == "submitted"
+    monkeypatch.setenv("OPENTRADER_PAPER_ONLY", "yes")
+    assert paper_only()

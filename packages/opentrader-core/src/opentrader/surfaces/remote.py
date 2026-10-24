@@ -165,6 +165,21 @@ def _dummy() -> dict[str, Any]:
     return _DUMMY
 
 
+def dummy_check(password: str) -> bool:
+    """Check `password` against a throwaway hash (always False): for a name with no login,
+    so it takes as long to turn away as a wrong password."""
+    return check_password(_dummy(), password)
+
+
+def password_problem(username: str, password: str) -> str | None:
+    """Why a new password can't be used (None: it can)."""
+    if len(password) < MIN_PASSWORD:
+        return f"the password needs {MIN_PASSWORD} characters or more"
+    if password.strip().lower() == username.lower():
+        return "the password can't be the username"
+    return None
+
+
 # -- the login file ---------------------------------------------------------------------------
 
 
@@ -641,35 +656,54 @@ class Signin:
     session: Session | None = None
 
 
-class RemoteAuth:
-    """The login, sessions and limits for remote mode. `store` returns the secret store
-    (keyring's three calls) that holds the TOTP secret; `record` puts an event in the
-    journal; `clock` is time.time, swapped in tests."""
+TOO_MANY = "Too many tries. Wait {} and try again."
 
-    def __init__(
-        self,
-        plan: ServerPlan,
-        folder: Path,
-        *,
-        store: Callable[[], Any],
-        record: Callable[[str, dict[str, Any]], Any] | None = None,
-        clock: Callable[[], float] = time.time,
-        keep_sessions: bool = True,
-    ) -> None:
+
+def too_many(wait: float) -> str:
+    """What to say to an address that must wait `wait` seconds to try again."""
+    return TOO_MANY.format(_minutes(wait))
+
+
+WRONG_SIGN_IN = (
+    "Wrong username, password or code. Each code works once: if you just used it, wait for "
+    "the next one."
+)
+
+
+def refuse_sign_in(
+    limiter: Limiter,
+    password: str,
+    ip: str,
+    now: float,
+    record: Callable[[str, dict[str, Any]], Any] | None = None,
+) -> Signin:
+    """A sign-in for a name that has no login (the hosted gateway's unknown or disabled
+    customers): turned away as a wrong password is, in about the same time, and counted
+    against the address."""
+    wait = limiter.begin(ip, now)
+    if wait:
+        return Signin(None, too_many(wait))
+    try:
+        dummy_check(password)
+        locked = limiter.failed(ip, now)
+        if record is not None:
+            try:
+                record("ui_login_failed", {"ip": ip, "at": "sign_in", "locked": locked})
+            except Exception:
+                pass  # the journal is a record; a sign-in doesn't fail over it
+        return Signin(None, WRONG_SIGN_IN)
+    finally:
+        limiter.ended(ip)
+
+
+class Front:
+    """Who a remote-mode request may come from and be for: the names in the plan, its
+    origin, and (behind a proxy) the browser's address as the proxy reports it."""
+
+    def __init__(self, plan: ServerPlan) -> None:
         self.plan = plan
-        self.login_path = folder / LOGIN_FILE
-        self.sessions = Sessions(folder / SESSIONS_FILE if keep_sessions else None)
-        self.limiter = Limiter()
-        self.store = store
-        self.record = record
-        self.clock = clock
-        self._lock = threading.Lock()  # one code check at a time: a code is good once
-        self._login: Login | None = None
-        self._seen: tuple[float, int] | None = None  # the login file's mtime and size
-        self._secret: tuple[str, bytes] | None = None  # (generation, key)
         self._networks = [ipaddress.ip_network(p) for p in plan.trusted_proxies]
 
-    # -- the request ---------------------------------------------------------------------
     def host_allowed(self, host: str) -> bool:
         host = host.strip().lower()
         return bool(host) and host in self.plan.allowed_hosts
@@ -704,6 +738,36 @@ class RemoteAuth:
             ip = ip.ipv4_mapped
         return any(ip in net for net in self._networks)
 
+
+class RemoteAuth(Front):
+    """The login, sessions and limits for remote mode. `store` returns the secret store
+    (keyring's three calls) that holds the TOTP secret; `record` puts an event in the
+    journal; `clock` is time.time, swapped in tests. `limiter` may be shared by several
+    logins (the hosted gateway's), so failures count by address across all of them."""
+
+    def __init__(
+        self,
+        plan: ServerPlan,
+        folder: Path,
+        *,
+        store: Callable[[], Any],
+        record: Callable[[str, dict[str, Any]], Any] | None = None,
+        clock: Callable[[], float] = time.time,
+        keep_sessions: bool = True,
+        limiter: Limiter | None = None,
+    ) -> None:
+        super().__init__(plan)
+        self.login_path = folder / LOGIN_FILE
+        self.sessions = Sessions(folder / SESSIONS_FILE if keep_sessions else None)
+        self.limiter = limiter or Limiter()
+        self.store = store
+        self.record = record
+        self.clock = clock
+        self._lock = threading.Lock()  # one code check at a time: a code is good once
+        self._login: Login | None = None
+        self._seen: tuple[float, int] | None = None  # the login file's mtime and size
+        self._secret: tuple[str, bytes] | None = None  # (generation, key)
+
     # -- the login -----------------------------------------------------------------------
     def login(self) -> Login | None:
         """The login, read again when its file changes (`opentrader ui login reset`)."""
@@ -735,7 +799,7 @@ class RemoteAuth:
         now = self.clock()
         wait = self.limiter.begin(ip, now)
         if wait:
-            return Signin(None, f"Too many tries. Wait {_minutes(wait)} and try again.")
+            return Signin(None, too_many(wait))
         ok = False
         try:
             result = self._sign_in(username, password, code, ip, now)
@@ -756,11 +820,7 @@ class RemoteAuth:
         ok = good_password and good_name and self._use_code(login, code, now) is None
         if not ok:
             self._failed(ip, now, "sign_in")
-            return Signin(
-                None,
-                "Wrong username, password or code. Each code works once: if you just used "
-                "it, wait for the next one.",
-            )
+            return Signin(None, WRONG_SIGN_IN)
         sid, session = self.sessions.new(ip, login.generation, now)
         self._record("ui_login", {"user": login.username, "ip": ip})
         return Signin(sid, "", session)
@@ -825,6 +885,10 @@ class RemoteAuth:
             return None
         return self.sessions.get(sid, login.generation, self.clock())
 
+    def request_session(self, sid: str, headers: Mapping[str, str]) -> Session | None:
+        """The session a request is signed in with: its cookie's (see InstanceAuth)."""
+        return self.session(sid)
+
     def sign_out(self, sid: str) -> None:
         self.sessions.drop(sid)
 
@@ -836,6 +900,64 @@ class RemoteAuth:
     def cookie_age(self, session: Session) -> int:
         """Seconds the cookie is kept: to the session's 7-day end."""
         return max(int(session.created + ABSOLUTE - self.clock()), 0)
+
+
+# -- one customer's UI behind the hosted gateway ---------------------------------------------
+
+INSTANCE_SECRET_ENV = "OPENTRADER_INSTANCE_SECRET"  # read once at start, then unset
+INSTANCE_HEADER = "x-opentrader-instance"  # the instance's secret
+CLIENT_HEADER = "x-opentrader-client"  # the browser's address, as the gateway saw it
+CSRF_HEADER = "x-opentrader-csrf"  # the gateway session's CSRF token
+MIN_INSTANCE_SECRET = 32
+
+
+class InstanceAuth(RemoteAuth):
+    """`opentrader ui --gateway-socket`: one customer's UI behind the hosted gateway
+    (opentrader-hosted). It listens on a unix socket in a folder only the gateway's user can
+    open, and answers only requests carrying the secret the gateway started it with. The
+    gateway signs the customer in, with this same login in this OPENTRADER_HOME, and passes
+    on the browser's address and the session's CSRF token in its own headers (any the
+    browser sent are dropped there). The rest is remote mode as ever: allowed names, CSRF on
+    every form, and a fresh code from this login for real money and looser settings."""
+
+    def __init__(self, plan: ServerPlan, folder: Path, *, secret: str, **kw: Any) -> None:
+        super().__init__(plan, folder, keep_sessions=False, **kw)
+        if len(secret) < MIN_INSTANCE_SECRET:
+            raise ValueError("the instance secret is too short")
+        self._instance_secret = secret.encode()
+
+    def _from_gateway(self, headers: Mapping[str, str]) -> bool:
+        return hmac.compare_digest(headers.get(INSTANCE_HEADER, "").encode(), self._instance_secret)
+
+    def client(self, peer: str, headers: Mapping[str, str]) -> tuple[str | None, str]:
+        if not self._from_gateway(headers):
+            return None, "this UI answers only through its gateway"
+        address = headers.get(CLIENT_HEADER, "").strip()
+        try:
+            ipaddress.ip_address(address)
+        except ValueError:
+            return None, "this UI answers only through its gateway"
+        return address, ""
+
+    def request_session(self, sid: str, headers: Mapping[str, str]) -> Session | None:
+        login = self.login()
+        csrf = headers.get(CSRF_HEADER, "")
+        if login is None or not self._from_gateway(headers) or len(csrf) < 16:
+            return None
+        now = self.clock()
+        return Session(csrf, now, now, headers.get(CLIENT_HEADER, ""), login.generation, now)
+
+    def session(self, sid: str) -> Session | None:
+        return None  # no cookie of its own: the gateway holds the sessions
+
+    def sign_in(self, username: str, password: str, code: str, ip: str) -> Signin:
+        return Signin(None, "Sign in at the gateway.")
+
+    def sign_out(self, sid: str) -> None:
+        pass
+
+    def sign_out_everywhere(self, ip: str) -> int:
+        return 0
 
 
 def _minutes(seconds: float) -> str:
