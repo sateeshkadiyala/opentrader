@@ -2,6 +2,8 @@
 
 Host [opentrader](https://github.com/sateeshkadiyala/opentrader) for several customers on
 one server. Groundwork, not a finished product: read "What it doesn't do yet" below first.
+Before you host anyone, read [OPERATING.md](OPERATING.md) on market data, broker terms,
+securities rules and running it.
 
 **One process per customer.** opentrader stays single-user. Each customer gets their own
 `opentrader ui` process (an instance) with their own `OPENTRADER_HOME`: journal, risk.toml,
