@@ -87,6 +87,7 @@ from .governance import (
     StandingRules,
     Ticket,
     is_live_ref,
+    paper_only,
     stops_waiting,
     sync_note,
     trade_tools,
@@ -95,6 +96,7 @@ from .governance.calendar import MARKET_TZ
 from .governance.live import DEFAULT_MAX_ORDER as DEFAULT_LIVE_MAX_ORDER
 from .governance.live import DEFAULT_MAX_ORDERS_PER_DAY as DEFAULT_LIVE_ORDERS_PER_DAY
 from .governance.live import HARD_MAX_ORDER as HARD_LIVE_MAX_ORDER
+from .governance.live import PAPER_ONLY_ENV
 from .journal import Journal, JournalEvent, results_tools, trade_results
 from .journal.challenges import (
     Challenge,
@@ -1850,6 +1852,13 @@ def live_accounts(journal_path: str, args: argparse.Namespace) -> int:
 
 def _enable_live(accounts: LiveAccounts, args: argparse.Namespace) -> int:
     ref = args.ref
+    if paper_only():
+        print(
+            f"error: this opentrader is paper-only ({PAPER_ONLY_ENV} is set, as the hosted "
+            "gateway sets it): live trading can't be turned on here",
+            file=sys.stderr,
+        )
+        return 2
     if not is_live_ref(ref):
         print(
             f"error: {ref} is not a live account; live refs end in :live, such as alpaca:live",
@@ -4197,21 +4206,15 @@ def ui_remote(args: argparse.Namespace) -> tuple[Any, Any, list[str]]:
     None on 127.0.0.1, an SSLContext or None, and every reason it may not start)."""
     import ssl
 
-    from .surfaces.remote import RemoteAuth, login_status
+    from .surfaces.remote import RemoteAuth
     from .surfaces.web import tls_context
 
     plan, problems = UiServer.from_args(args).plan()
     if plan is None or not plan.remote:
         return None, None, problems
-    try:
-        require_keychain()
-    except KeychainUnavailableError as exc:
-        return None, None, [f"{exc}; the UI's two-factor secret is kept there"]
-    status = login_status(home(), require_keychain)
-    if not status.secret_found:
-        why = status.extra[0] if status.extra else "it isn't there"
-        kept = status.login.kept_in if status.login else "the secret store"
-        return None, None, [f"the UI's two-factor secret can't be read from {kept}: {why}"]
+    why = _two_factor_problem()
+    if why:
+        return None, None, [why]
     tls = None
     if plan.tls_cert:
         try:
@@ -4219,6 +4222,54 @@ def ui_remote(args: argparse.Namespace) -> tuple[Any, Any, list[str]]:
         except (OSError, ssl.SSLError) as exc:
             return None, None, [f"--tls-cert/--tls-key can't be used: {exc}"]
     return RemoteAuth(plan, home(), store=require_keychain), tls, []
+
+
+def _two_factor_problem() -> str | None:
+    """Why the UI login's two-factor secret can't be read (None: it can)."""
+    from .surfaces.remote import login_status
+
+    try:
+        require_keychain()
+    except KeychainUnavailableError as exc:
+        return f"{exc}; the UI's two-factor secret is kept there"
+    status = login_status(home(), require_keychain)
+    if not status.secret_found:
+        why = status.extra[0] if status.extra else "it isn't there"
+        kept = status.login.kept_in if status.login else "the secret store"
+        return f"the UI's two-factor secret can't be read from {kept}: {why}"
+    return None
+
+
+def ui_gateway(args: argparse.Namespace) -> tuple[Any, list[str]]:
+    """`opentrader ui --gateway-socket PATH`: one customer's UI behind the hosted gateway
+    (opentrader-hosted), which starts it with a secret in OPENTRADER_INSTANCE_SECRET. Returns
+    an InstanceAuth, or None and every reason it may not start."""
+    from .surfaces.remote import (
+        INSTANCE_SECRET_ENV,
+        MIN_INSTANCE_SECRET,
+        InstanceAuth,
+        login_problem,
+        server_plan,
+    )
+
+    # read once and unset, so the signal loop and MCP servers it starts never have it
+    secret = os.environ.pop(INSTANCE_SECRET_ENV, "")
+    if len(secret) < MIN_INSTANCE_SECRET:
+        return None, [f"--gateway-socket is for the hosted gateway; it sets {INSTANCE_SECRET_ENV}"]
+    plan, problems = server_plan(
+        "127.0.0.1",
+        0,
+        behind_proxy=True,
+        public_url=args.public_url,
+        allowed_hosts=args.allowed_host or (),
+        login_ready=lambda: login_problem(home()),
+    )
+    if plan is None:
+        return None, problems
+    why = _two_factor_problem()
+    if why:
+        return None, [why]
+    return InstanceAuth(plan, home(), secret=secret, store=require_keychain), []
 
 
 def ui_login(action: str) -> int:
@@ -4307,11 +4358,9 @@ def _ui_login_setup(folder: Path) -> int:
             print("error: a username is letters, digits and . _ @ -", file=sys.stderr)
             return 2
         password = getpass.getpass(f"Password (hidden, at least {r.MIN_PASSWORD} characters): ")
-        if len(password) < r.MIN_PASSWORD:
-            print(f"error: the password needs {r.MIN_PASSWORD} characters or more", file=sys.stderr)
-            return 2
-        if password.strip().lower() == username.lower():
-            print("error: the password can't be the username", file=sys.stderr)
+        why = r.password_problem(username, password)
+        if why:
+            print(f"error: {why}", file=sys.stderr)
             return 2
         if getpass.getpass("Password again: ") != password:
             print("error: the two passwords differ; nothing was saved", file=sys.stderr)
@@ -4361,7 +4410,11 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
             "error: the UI reads the journal; set --journal or OPENTRADER_JOURNAL", file=sys.stderr
         )
         return 2
-    remote, tls, problems = ui_remote(args)
+    if args.gateway_socket:
+        tls = None
+        remote, problems = ui_gateway(args)
+    else:
+        remote, tls, problems = ui_remote(args)
     if problems:
         for text in problems:
             print(f"error: {text}", file=sys.stderr)
@@ -4375,12 +4428,15 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
             print(note)
     host = remote.plan.host if remote is not None else "127.0.0.1"
     try:
-        if remote is None:
+        if args.gateway_socket:
+            server = WebServer(app, unix=args.gateway_socket)
+        elif remote is None:
             server = WebServer(app, args.port)  # 127.0.0.1, as ever
         else:
             server = WebServer(app, args.port, host=host, tls=tls)
     except OSError as exc:
-        print(f"error: can't listen on {host}:{args.port}: {exc}", file=sys.stderr)
+        where = args.gateway_socket or f"{host}:{args.port}"
+        print(f"error: can't listen on {where}: {exc}", file=sys.stderr)
         return 2
     server.start()
     if app.runner is not None:
@@ -4392,7 +4448,9 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         app.runner.start()
         print("signal loop started: signals become inbox tickets (see Activity in the UI)")
     print(f"opentrader UI at {server.login_url}")
-    if remote is not None:
+    if args.gateway_socket:
+        print(f"behind the hosted gateway, on {args.gateway_socket} · Ctrl-C stops")
+    elif remote is not None:
         how = "TLS here" if tls is not None else f"TLS at the proxy, from {remote.plan.public_url}"
         print(
             f"on your own server: listening on {host}:{server.port} ({how}); sign in with "
@@ -4800,6 +4858,11 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         metavar="NAME[:PORT]",
         help="another name the UI answers to; can repeat (env OPENTRADER_ALLOWED_HOSTS)",
+    )
+    remote_flags.add_argument(
+        "--gateway-socket",
+        metavar="PATH",
+        help="serve on this unix socket, behind the hosted gateway (opentrader-hosted starts it)",
     )
     ui_sub = ui_cmd.add_subparsers(dest="ui_command")
     ui_login_cmd = ui_sub.add_parser("login", help="the sign-in for the UI on your own server")

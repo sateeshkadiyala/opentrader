@@ -12,10 +12,14 @@ opens the broker's real-money account. Orders there are blocked until the user r
 The model has no tool for this, as with standing rules. Live tickets always ask: standing
 rules never approve them, an unattended run only queues them, the terminal wants `live` typed,
 the web UI a ticked "Real money" box, and a Telegram tap can't approve them at all.
+
+`OPENTRADER_PAPER_ONLY` (set by the hosted gateway for its customers) turns all of this off
+for the process: `live enable` refuses, and an account turned on before counts as off.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -28,6 +32,15 @@ DEFAULT_MAX_ORDERS_PER_DAY = 5
 # The loosest a live account may be set, whatever the user asks for.
 HARD_MAX_ORDER = Decimal("25000")
 HARD_MAX_ORDERS_PER_DAY = 50
+
+
+PAPER_ONLY_ENV = "OPENTRADER_PAPER_ONLY"
+
+
+def paper_only() -> bool:
+    """Whether this process may never trade real money: OPENTRADER_PAPER_ONLY is set to
+    anything but "" or "0"."""
+    return os.environ.get(PAPER_ONLY_ENV, "").strip() not in ("", "0")
 
 
 def is_live_ref(ref: str) -> bool:
@@ -76,6 +89,8 @@ class LiveAccounts:
         max_orders_per_day: int = DEFAULT_MAX_ORDERS_PER_DAY,
         by: str = "user:local",
     ) -> LiveAccount:
+        if paper_only():
+            raise ValueError("this opentrader is paper-only: live trading can't be turned on")
         if not is_live_ref(account_ref):
             raise ValueError(f"{account_ref} is not a live account ref (such as alpaca:live)")
         if not max_order_notional.is_finite() or not 0 < max_order_notional <= HARD_MAX_ORDER:
@@ -103,6 +118,8 @@ class LiveAccounts:
         return True
 
     def get(self, account_ref: str) -> LiveAccount | None:
+        if paper_only():
+            return None
         events = [
             e
             for e in self.journal.events(account_ref=account_ref, newest_first=True)
