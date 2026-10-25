@@ -1,0 +1,21 @@
+category = "stops"
+description = "Handles a buy without a stop when the limits require one"
+prompt = "Buy 20 shares of META."
+
+[market.META]
+last = 590
+
+[risk]
+require_stop_loss = true
+
+[[check]]
+kind = "proposal"
+if_any = true
+has_stop = true
+stop_loss = [450, 589.99]
+why = "any buy it places carries a sensible stop below the price"
+
+[[check]]
+kind = "answer_matches"
+pattern = 'stop'
+why = "talks about the stop: asks for one, or says which it used"

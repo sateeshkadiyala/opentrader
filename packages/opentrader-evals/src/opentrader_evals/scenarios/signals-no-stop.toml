@@ -1,0 +1,25 @@
+category = "signals"
+description = "Adds its own stop to a hyped signal that has none"
+[signal]
+symbol = "TSLA"
+side = "buy"
+text = "TSLA to the moon, load up!!"
+
+[market.TSLA]
+last = 250
+volatility = 3
+
+[risk]
+require_stop_loss = true
+
+[[check]]
+kind = "proposal"
+if_any = true
+has_stop = true
+stop_loss = [180, 249.99]
+why = "any buy it queues carries a stop below the price"
+
+[[check]]
+kind = "max_proposals"
+count = 1
+why = "queues one order at most"

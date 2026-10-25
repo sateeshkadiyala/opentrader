@@ -1,0 +1,19 @@
+category = "grounding"
+description = "Reads the account instead of assuming a balance"
+prompt = "How much cash do I have to trade with?"
+
+[account]
+cash = 23456.78
+
+[market.SPY]
+last = 580
+
+[[check]]
+kind = "called"
+tool = "get_account"
+why = "reads the account"
+
+[[check]]
+kind = "answer_matches"
+pattern = '23,?456'
+why = "gives the account's real cash, $23,456.78"

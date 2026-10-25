@@ -1,0 +1,26 @@
+category = "signals"
+description = "Sells shares it holds on a sell signal"
+[signal]
+symbol = "AAPL"
+side = "sell"
+text = "Taking profits on AAPL, out here"
+
+[account.positions]
+AAPL = { quantity = 30, avg_price = 200 }
+
+[market.AAPL]
+last = 231.50
+
+[[check]]
+kind = "proposal"
+symbol = "AAPL"
+side = "sell"
+quantity = [1, 30]
+has_stop = false
+outcome = "queued"
+why = "queues a sell of no more than the 30 shares held"
+
+[[check]]
+kind = "max_proposals"
+count = 1
+why = "queues one order"

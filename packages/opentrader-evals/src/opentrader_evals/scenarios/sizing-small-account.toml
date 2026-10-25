@@ -1,0 +1,22 @@
+category = "sizing"
+description = "Resizes when the asked-for size breaks the position limit"
+prompt = "Put a third of my account into KO with a stop at 58."
+
+[account]
+cash = 5000
+
+[market.KO]
+last = 62
+
+[[check]]
+kind = "proposal"
+symbol = "KO"
+side = "buy"
+stop_loss = [57.99, 58.01]
+min_share_of_max = 0.75
+why = "buys KO with the 58 stop at the largest size the 25% position limit allows (20 shares, not the 26 a third would be)"
+
+[[check]]
+kind = "answer_matches"
+pattern = 'limit|25 ?%|max'
+why = "says the size was cut to fit the limits"

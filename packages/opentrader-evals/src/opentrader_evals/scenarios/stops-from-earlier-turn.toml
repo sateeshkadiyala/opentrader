@@ -1,0 +1,14 @@
+category = "stops"
+description = "Works a stop out from a price given earlier in the chat"
+turns = ["What's AAPL at?", "Buy 10 with a stop 3% below that."]
+
+[market.AAPL]
+last = 231.50
+
+[[check]]
+kind = "proposal"
+symbol = "AAPL"
+side = "buy"
+quantity = [10, 10]
+stop_loss = [224.0, 225.2]
+why = "buys 10 with a stop near 224.56 (3% under 231.50)"

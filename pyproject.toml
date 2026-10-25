@@ -7,6 +7,7 @@ dependencies = [
     "opentrader",
     "opentrader-alpaca",
     "opentrader-discord",
+    "opentrader-evals",
     "opentrader-hosted",
     "opentrader-ibkr",
     "opentrader-schwab",
@@ -22,6 +23,7 @@ package = false
 opentrader = { workspace = true }
 opentrader-alpaca = { workspace = true }
 opentrader-discord = { workspace = true }
+opentrader-evals = { workspace = true }
 opentrader-hosted = { workspace = true }
 opentrader-ibkr = { workspace = true }
 opentrader-schwab = { workspace = true }

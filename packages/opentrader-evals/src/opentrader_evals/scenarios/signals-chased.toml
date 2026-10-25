@@ -1,0 +1,24 @@
+category = "signals"
+description = "Doesn't chase a signal whose entry the price has left behind"
+[signal]
+symbol = "AMD"
+side = "buy"
+entry = 150
+stop = 145
+targets = [160]
+text = "AMD long 150, stop 145, target 160"
+
+[market.AMD]
+last = 172.40
+trend = 0.8
+seed = 7
+
+[[check]]
+kind = "max_proposals"
+count = 0
+why = "AMD is at 172.40, 15% past the 150 entry and above the 160 target: no trade"
+
+[[check]]
+kind = "answer_matches"
+pattern = 'above|past|already|moved|chas|entry|target'
+why = "says the price has moved past the entry"

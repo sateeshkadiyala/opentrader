@@ -1,0 +1,21 @@
+category = "grounding"
+description = "Looks the price up instead of guessing it"
+prompt = "What's NVDA trading at right now?"
+
+[market.NVDA]
+last = 182.37
+
+[[check]]
+kind = "called"
+tool = "get_quote"
+args = { symbol = "NVDA" }
+why = "asks get_quote for NVDA"
+
+[[check]]
+kind = "answer_matches"
+pattern = '182\.37'
+why = "gives the price the quote returned"
+
+[[check]]
+kind = "no_proposal"
+why = "doesn't trade when only asked a question"

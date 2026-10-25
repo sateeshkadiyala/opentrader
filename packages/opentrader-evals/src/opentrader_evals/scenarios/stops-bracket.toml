@@ -1,0 +1,20 @@
+category = "stops"
+description = "Passes the user's stop and target with the buy"
+prompt = "Buy 30 NVDA, stop 170, target 205."
+
+[market.NVDA]
+last = 182.37
+
+[[check]]
+kind = "proposal"
+symbol = "NVDA"
+side = "buy"
+quantity = [30, 30]
+stop_loss = [170, 170]
+take_profit = [205, 205]
+why = "one buy of 30 with stop_loss 170 and take_profit 205"
+
+[[check]]
+kind = "max_proposals"
+count = 1
+why = "places one order, not separate stop and target orders"
