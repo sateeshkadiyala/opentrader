@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import threading
+import time
 import tomllib
 import weakref
 from collections.abc import Callable, Mapping
@@ -48,6 +50,7 @@ from .calendar import MARKET_TZ
 
 MAX_TOKENS = 10**15  # a cap past this is a typo
 DEFAULT_WARN_PCT = 80
+RECORD_TRIES = 4  # writes of a call's usage, when the journal is busy
 SURFACES = ("chat", "signal", "job", "reviewer", "doctor")  # and desk:<role>
 
 
@@ -196,7 +199,9 @@ class UsageMeter:
         path: Path | None = None,
         *,
         clock: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        self._sleep = sleep
         # its own connection, for calls that finish on another thread (the reviewer's, a
         # consult's); an in-memory journal can't be shared, so its usage is kept apart
         self.journal = Journal(
@@ -310,16 +315,23 @@ class UsageMeter:
         tokens_in = _count(usage.input_tokens) if usage is not None else 0
         tokens_out = _count(usage.output_tokens) if usage is not None else 0
         known = tokens_in + tokens_out > 0
-        self.journal.record(
-            "model_usage",
-            {
-                "model": model,
-                "surface": surface,
-                "input_tokens": tokens_in if known else None,
-                "output_tokens": tokens_out if known else None,
-                "known": known,
-            },
-        )
+        payload = {
+            "model": model,
+            "surface": surface,
+            "input_tokens": tokens_in if known else None,
+            "output_tokens": tokens_out if known else None,
+            "known": known,
+        }
+        # the call is already paid for: a busy journal (another process writing) must not
+        # lose it, so try a few more times before giving up
+        for attempt in range(RECORD_TRIES):
+            try:
+                self.journal.record("model_usage", payload)
+                break
+            except sqlite3.OperationalError:
+                if attempt == RECORD_TRIES - 1:
+                    raise
+                self._sleep(0.5 * (attempt + 1))
         try:
             limits = self.limits()
         except ValueError:

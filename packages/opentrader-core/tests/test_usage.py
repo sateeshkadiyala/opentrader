@@ -89,6 +89,25 @@ def test_every_call_is_recorded_with_its_model_and_surface(tmp_path):
     assert on_surface(Model(), "chat").__class__ is Model  # an unmetered gateway stays so
 
 
+def test_a_busy_journal_doesnt_lose_a_paid_call(tmp_path, monkeypatch):
+    import sqlite3
+
+    meter, journal, _ = metered(tmp_path)
+    naps = []
+    meter._sleep = naps.append
+    real, fails = meter.journal.record, [2]
+
+    def busy(kind, payload, **kw):  # another process holds the write lock, twice
+        if kind == "model_usage" and fails[0]:
+            fails[0] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return real(kind, payload, **kw)
+
+    monkeypatch.setattr(meter.journal, "record", busy)
+    ask(MeteredGateway(Model(), meter, "chat"))
+    assert len(journal.events(kind="model_usage")) == 1 and len(naps) == 2
+
+
 def test_months_are_calendar_months_in_new_york(tmp_path):
     late = Clock(datetime(2026, 11, 1, 3, 30, tzinfo=UTC))  # 23:30 on October 31 there
     meter, _, _ = metered(tmp_path, clock=late)
