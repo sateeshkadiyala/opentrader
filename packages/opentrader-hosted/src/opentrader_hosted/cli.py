@@ -150,6 +150,10 @@ def serve_command(args: argparse.Namespace, rest: list[str]) -> int:
     from opentrader.surfaces.remote import server_plan
     from opentrader.surfaces.web import WebServer, tls_context
 
+    if args.idle_minutes < 0:
+        print("error: --idle-minutes is 0 (never) or more", file=sys.stderr)
+        return 2
+
     plan, problems = server_plan(
         args.host,
         args.port,

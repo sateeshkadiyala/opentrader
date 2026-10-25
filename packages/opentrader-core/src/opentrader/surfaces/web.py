@@ -36,6 +36,7 @@ import socket
 import socketserver
 import ssl
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -3625,10 +3626,13 @@ class WebServer:
                 try:
                     resp = app.handle(method, self.path, headers, body, peer)
                 except Exception as exc:  # show it, don't drop the connection
-                    resp = Response(
-                        500,
-                        _page("Error", f"<p>{escape(type(exc).__name__)}: {escape(str(exc))}</p>"),
-                    )
+                    if paced:  # a remote browser gets no internals; the server's log does
+                        ref = secrets.token_hex(4)
+                        print(f"error {ref}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                        text = f"<p>Something went wrong (error {ref}).</p>"
+                    else:
+                        text = f"<p>{escape(type(exc).__name__)}: {escape(str(exc))}</p>"
+                    resp = Response(500, _page("Error", text))
                 self._send(resp)
 
             def _send(self, resp: Response) -> None:

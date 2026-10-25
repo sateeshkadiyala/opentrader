@@ -625,6 +625,12 @@ def test_the_gateway_never_serves_plain_http(tmp_path, capsys, flags):
     assert "nothing listens" in capsys.readouterr().err
 
 
+def test_a_negative_idle_time_is_refused(tmp_path, capsys):
+    argv = ["serve", "--root", str(tmp_path), "--idle-minutes", "-5", "--behind-proxy"]
+    assert cli.main([*argv, "--public-url", "https://hosted.example"]) == 2
+    assert "--idle-minutes" in capsys.readouterr().err
+
+
 def test_the_real_ui_process_behind_the_gateway(tmp_path, run_dir):
     """`opentrader ui --gateway-socket`, started by the gateway as a real process."""
     import subprocess

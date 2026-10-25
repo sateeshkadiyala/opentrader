@@ -1265,6 +1265,36 @@ def test_the_ui_serves_on_a_unix_socket_only_its_owner_can_open(tmp_path):
     assert not os.path.exists(path)
 
 
+def test_a_remote_browser_never_sees_an_errors_internals(tmp_path, monkeypatch, capsys):
+    import http.client
+    import os
+    import socket
+    import tempfile
+
+    web, _, _, _ = instance_app(tmp_path)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("token=abc123 at /srv/customers/alice")
+
+    monkeypatch.setattr(web, "handle", broken)
+    path = os.path.join(tempfile.mkdtemp(prefix="ot"), "ui.sock")
+    server = WebServer(web, unix=path)
+    server.start()
+    try:
+        conn = http.client.HTTPConnection("localhost")
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.connect(path)
+        conn.request("GET", "/", headers={"Host": "trade.example"})
+        resp = conn.getresponse()
+        body = resp.read().decode()
+        conn.close()
+    finally:
+        server.stop()
+    assert resp.status == 500 and "Something went wrong" in body
+    assert "abc123" not in body and "RuntimeError" not in body
+    assert "abc123" in capsys.readouterr().err  # the operator's log has it
+
+
 def test_ui_with_a_gateway_socket_needs_the_gateway(tmp_path, capsys, monkeypatch):
     import os
 
