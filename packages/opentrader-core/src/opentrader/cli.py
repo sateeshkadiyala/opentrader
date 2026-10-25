@@ -539,7 +539,7 @@ def build_desk(
         },
     )
     data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
-    meter = UsageMeter(journal, usage_path())  # every model call, metered against usage.toml
+    meter = UsageMeter.of(journal, usage_path())  # every model call, against usage.toml
     gate = None
     # Unattended runs never use standing rules: every ticket waits for the user.
     standing = StandingRules(journal) if keeps_journal and queue is None else None
@@ -1414,10 +1414,9 @@ def _doctor_reviewer(
     check: Checkup,
     gateway: Any = None,
     timeout: int = 0,
-    meter: UsageMeter | None = None,
 ) -> None:
     """One small call to the reviewer model: does it answer in time with a verdict?"""
-    review = Reviewer(gateway, meter=meter).health_check(model, timeout)
+    review = Reviewer(gateway).health_check(model, timeout)
     took = f" ({review.seconds:.1f}s)"
     if review.error:
         check.fail(f"reviewer {model}: {review.error}")
@@ -1452,19 +1451,27 @@ def _doctor_desk(
 
 
 def _doctor_usage(journal_path: str | None, check: Checkup) -> UsageMeter | None:
-    """usage.toml's caps and this month's use of them; the meter for the checks' own calls."""
+    """usage.toml's caps and this month's use of them; the meter for the checks' own calls,
+    or None when there is none (and then the checks make no model calls)."""
     path = usage_path()
     try:
         meter = UsageMeter(Journal(journal_path or ":memory:"), path)
         limits = meter.limits()
+        used = meter.month().total.tokens
     except ValueError as exc:
-        check.fail(f"usage caps in {path}: {exc}; every model call is refused until it's fixed")
+        # hosted (the web UI's checkup), the file is the provider's: not its path or text
+        what = (
+            "your provider's usage caps can't be read"
+            if hosted()
+            else f"usage caps in {path} can't be read ({exc})"
+        )
+        check.fail(f"{what}; every model call is refused until it's fixed")
         return None
     except Exception:
         return None  # the journal check above says why
-    used = meter.month().total.tokens
     if limits.monthly_tokens:
-        text = f"model usage {used:,} of {limits.monthly_tokens:,} tokens this month ({path})"
+        where = "" if hosted() else f" ({path})"
+        text = f"model usage {used:,} of {limits.monthly_tokens:,} tokens this month{where}"
         if used >= limits.monthly_tokens:
             check.fail(f"{text}: the cap is reached, so model calls are refused")
         else:
@@ -1793,11 +1800,16 @@ def doctor(
         or DEFAULT_MODEL
     )
     gateway = None
+    if not skip_model and meter is None:
+        # no meter, no model calls: the caps can't be read (refusing every call) or the
+        # journal they are counted in can't be opened, so a check's call would go uncounted
+        check.note("model checks skipped: their calls couldn't be metered (see above)")
+        skip_model = True
     if skip_model:
         check.note(f"model {model}: skipped")
     else:
-        if meter is not None:  # the checks' calls count too, under "doctor"
-            gateway = MeteredGateway(AisuiteGateway(), meter, "doctor")
+        # the checks' calls count too, under "doctor", the reviewer's as well
+        gateway = MeteredGateway(AisuiteGateway(), meter, "doctor")
         check.note(f"model {model}")
         _doctor_model(model, check, gateway)
     if team is not None:
@@ -1807,7 +1819,7 @@ def doctor(
         check.note(f"reviewer {reviewer}: skipped")
     elif reviewer:
         check.note(f"reviewer {reviewer} ({limits.reviewer_mode} mode)")
-        _doctor_reviewer(reviewer, check, timeout=limits.reviewer_timeout_seconds, meter=meter)
+        _doctor_reviewer(reviewer, check, gateway, timeout=limits.reviewer_timeout_seconds)
     if automation:
         _doctor_notify(Path(automation).expanduser(), check)
     if check.failed:

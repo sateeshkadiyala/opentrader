@@ -616,7 +616,8 @@ def _usage_alert(e: JournalEvent) -> Alert:
             "retry them from Signals in the web UI.",
             "warning",
         )
-    return Alert("usage", f"{e.kind}:{p.get('month')}:{scope}", note, event_id=e.id)
+    key = f"{e.kind}:{p.get('month')}:{scope}:{p.get('cap')}"  # a raised cap alerts again
+    return Alert("usage", key, note, event_id=e.id)
 
 
 def _word(halted: bool) -> str:

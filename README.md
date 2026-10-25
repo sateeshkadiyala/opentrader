@@ -1271,15 +1271,18 @@ changes): the chat says so, a signal is skipped and recorded as skipped (retry i
 once the cap allows), a scheduled job fails with the reason, and a desk specialist can't
 answer. The reviewer is never let through: in block mode a refused review counts as a reject,
 so the order is blocked; in advise mode it is unavailable, so a human decides and no standing
-rule approves it. A file that can't be read refuses every call until it is fixed. A call
-already under way finishes, so a month can end slightly past its cap. Each cap journals
-`usage_warning` once a month when it passes `warn_pct`, and `usage_cap_reached` when it is
-reached; both go out as the `usage` alert. `opentrader doctor` shows the month's use too.
+rule approves it. A file that can't be read (a typo, no permission to it) refuses every call
+until it is fixed; only a missing file means no caps. A call already under way finishes, so a
+month can end slightly past its cap. Each cap journals `usage_warning` once a month when it
+passes `warn_pct`, and `usage_cap_reached` when it is reached (a cap raised during the month
+is a new cap, and says both again); both go out as the `usage` alert. `opentrader doctor` shows the month's use too, and its own model calls count under
+`doctor`; when the caps can't be read it skips them.
 
 The usage lives in the journal, so every process on it (`opentrader ui`, its signal loop, a
 terminal chat) counts toward the same month; with `--journal ""` only that session is counted.
 With `OPENTRADER_HOSTED=1` (one instance per customer, each with its own `OPENTRADER_HOME`),
-the web UI shows the caps but can't change them, and the refusal says to ask the provider.
+the web UI shows the caps but can't change them, and the refusal says to ask the provider
+(without showing where the provider keeps the file, or what is wrong with it).
 
 ## Hosting it for several customers
 

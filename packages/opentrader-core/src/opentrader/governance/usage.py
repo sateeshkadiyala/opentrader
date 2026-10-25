@@ -20,9 +20,9 @@ risk.toml, so whoever hosts opentrader can own it while the user keeps their ris
 
 No file means no caps, as before. A file that can't be read refuses every call until it is
 fixed: a typo must not lift a cap. Months are calendar months in New York time. Each cap
-warns once a month (`usage_warning`) and says once when it is reached (`usage_cap_reached`);
-the alerts pick both up. A call already under way when the cap is reached finishes, so a
-month can end a little past its cap.
+warns once a month (`usage_warning`) and says once when it is reached (`usage_cap_reached`),
+a cap raised during the month counting as a new one; the alerts pick both up. A call
+already under way when the cap is reached finishes, so a month can end a little past its cap.
 
 With OPENTRADER_HOSTED=1 the web UI shows the caps but can't change them.
 """
@@ -33,8 +33,9 @@ import os
 import re
 import threading
 import tomllib
+import weakref
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -141,8 +142,8 @@ class Tally:
     def add(self, payload: Mapping[str, Any]) -> None:
         self.calls += 1
         if payload.get("known", True):
-            self.input_tokens += int(payload.get("input_tokens") or 0)
-            self.output_tokens += int(payload.get("output_tokens") or 0)
+            self.input_tokens += _count(payload.get("input_tokens"))
+            self.output_tokens += _count(payload.get("output_tokens"))
         else:
             self.unknown += 1
 
@@ -160,6 +161,15 @@ class MonthUsage:
         self.by_model.setdefault(str(payload.get("model", "?")), Tally()).add(payload)
         self.by_surface.setdefault(str(payload.get("surface", "?")), Tally()).add(payload)
 
+    def copy(self) -> MonthUsage:
+        return MonthUsage(
+            self.start,
+            replace(self.total),
+            {k: replace(v) for k, v in self.by_model.items()},
+            {k: replace(v) for k, v in self.by_surface.items()},
+            self.last_id,
+        )
+
 
 def month_start(now: datetime) -> datetime:
     local = now.astimezone(MARKET_TZ)
@@ -168,6 +178,12 @@ def month_start(now: datetime) -> datetime:
 
 def month_name(start: datetime) -> str:
     return f"{start:%B %Y}"
+
+
+_SHARED: weakref.WeakKeyDictionary[Journal, dict[str | None, UsageMeter]] = (
+    weakref.WeakKeyDictionary()
+)
+_SHARED_LOCK = threading.Lock()
 
 
 class UsageMeter:
@@ -194,29 +210,58 @@ class UsageMeter:
         self._lock = threading.Lock()
         self._month: MonthUsage | None = None
         self._file: tuple[Any, ...] | None = None
-        self._limits: UsageLimits | ValueError = UsageLimits()
+        self._limits: UsageLimits | str = UsageLimits()  # str: why the file can't be read
+        # (kind, month, scope, cap) known to be in the journal
+        self._noted: set[tuple[str, str, str, int]] = set()
+
+    @classmethod
+    def of(cls, journal: Journal, path: Path | None) -> UsageMeter:
+        """The meter for `journal` and `path`, made once and then shared: a session built
+        for each signal, job or web click reuses it, and with it its connection and the
+        month it has read, instead of reading the whole month from the journal again."""
+        with _SHARED_LOCK:
+            meters = _SHARED.setdefault(journal, {})
+            key = str(path) if path is not None else None
+            meter = meters.get(key)
+            if meter is None:
+                meter = meters[key] = cls(journal, path)
+            return meter
 
     def limits(self) -> UsageLimits:
         """usage.toml's caps. Raises ValueError, saying why, when the file can't be read."""
+        # Only a missing file means no caps: one that can't be looked at (no permission, a
+        # file where a folder should be) refuses calls like one that can't be parsed. The
+        # inode and ctime see a same-sized file swapped in within the same mtime tick.
+        stamp: tuple[Any, ...] = ()
+        failed: str | None = None
         try:
-            st = self.path.stat() if self.path is not None else None
-        except OSError:
-            st = None
-        stamp = (st.st_mtime_ns, st.st_size) if st is not None else ()
+            if self.path is not None:
+                st = self.path.stat()
+                stamp = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            stamp, failed = ("unreadable",), str(exc)
         with self._lock:
             if stamp != self._file:
                 try:
-                    self._limits = UsageLimits.load(self.path if st is not None else None)
+                    if failed is not None:
+                        self._limits = failed
+                    else:
+                        self._limits = UsageLimits.load(self.path if stamp else None)
                 except (ValueError, OSError) as exc:  # a TOMLDecodeError is a ValueError
-                    self._limits = ValueError(str(exc))
+                    self._limits = str(exc)
                 self._file = stamp
             limits = self._limits
-        if isinstance(limits, ValueError):
-            raise limits
+        if isinstance(limits, str):
+            # a new exception each time: raising a kept one grows its traceback, and with it
+            # every refused call's frames (and their messages), call after call
+            raise ValueError(limits)
         return limits
 
     def month(self) -> MonthUsage:
-        """This calendar month's usage so far, from the journal."""
+        """This calendar month's usage so far, from the journal: a copy, so a page can go
+        through it while another thread's call adds to the meter's own."""
         start = month_start(self._clock())
         with self._lock:
             if self._month is None or self._month.start != start:
@@ -227,13 +272,18 @@ class UsageMeter:
             ):
                 month.add(e.payload)
                 month.last_id = e.id
-            return month
+            return month.copy()
 
     def check(self, model: str) -> None:
         """Raise UsageCapReached when a call to `model` would go past a cap."""
         try:
             limits = self.limits()
         except ValueError as exc:
+            if hosted():  # the file and its folders are the provider's, not for the customer
+                raise UsageCapReached(
+                    "Model calls are refused: your provider's usage caps can't be read. "
+                    "Ask them to fix it, and calls go through again."
+                ) from None
             raise UsageCapReached(
                 f"Model calls are refused: the usage caps in {self._where()} can't be read "
                 f"({exc}). Fix the file, and calls go through again."
@@ -256,14 +306,17 @@ class UsageMeter:
 
     def record(self, model: str, surface: str, usage: Usage | None) -> None:
         """One call's usage, then a warning or a cap-reached event if it crossed one."""
-        known = usage is not None and (usage.input_tokens or usage.output_tokens) > 0
+        # a count below zero is the provider's mistake, and must not take tokens off the month
+        tokens_in = _count(usage.input_tokens) if usage is not None else 0
+        tokens_out = _count(usage.output_tokens) if usage is not None else 0
+        known = tokens_in + tokens_out > 0
         self.journal.record(
             "model_usage",
             {
                 "model": model,
                 "surface": surface,
-                "input_tokens": usage.input_tokens if known and usage else None,
-                "output_tokens": usage.output_tokens if known and usage else None,
+                "input_tokens": tokens_in if known else None,
+                "output_tokens": tokens_out if known else None,
                 "known": known,
             },
         )
@@ -286,12 +339,20 @@ class UsageMeter:
     def _once(
         self, kind: str, month: MonthUsage, scope: str, used: int, cap: int, pct: int = 0
     ) -> None:
-        """Record `kind` for this month's `scope` unless another process got there first."""
+        """Record `kind` for this month's `scope` and `cap` unless another process got there
+        first. A cap raised during the month warns, and says it is reached, once more."""
         key = f"{month.start:%Y-%m}"
+        # Once it is in the journal (written here or found there), every later call this
+        # month skips the write-locked transaction: past the warning that's every call.
+        noted = (kind, key, scope, cap)
+        if noted in self._noted:
+            return
 
         def first() -> bool:
             return not any(
-                e.payload.get("month") == key and e.payload.get("scope") == scope
+                e.payload.get("month") == key
+                and e.payload.get("scope") == scope
+                and e.payload.get("cap") == cap
                 for e in self.journal.events(kind=kind, since=month.start.astimezone(UTC))
             )
 
@@ -299,6 +360,7 @@ class UsageMeter:
         if pct:
             payload["warn_pct"] = pct
         self.journal.record_when(kind, payload, account_ref=None, allow=first)
+        self._noted.add(noted)
 
     def _where(self) -> str:
         return str(self.path) if self.path is not None else "usage.toml"
@@ -372,6 +434,16 @@ def _caps(limits: UsageLimits, month: MonthUsage, model: str) -> list[tuple[str,
     if own is not None and own.monthly_tokens:
         out.append((model, month.by_model.get(model, Tally()).tokens, own.monthly_tokens))
     return out
+
+
+def _count(value: Any) -> int:
+    """A token count: a whole number, zero or more. Anything else counts as 0."""
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return 0
+    try:
+        return max(int(value), 0)
+    except (ValueError, OverflowError):  # "lots", nan, inf
+        return 0
 
 
 def _next_month(start: datetime) -> str:

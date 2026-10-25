@@ -968,6 +968,7 @@ def test_doctor_checks_the_reviewer(monkeypatch, capsys, tmp_path, reviewer_risk
     argv = ["doctor", "--data", "csv", "--data-dir", str(tmp_path), "--symbol", "AAPL"]
     argv += ["--risk", str(path)]
     fake = fake_reviewer(monkeypatch, verdict("ok", "health check"))
+    monkeypatch.setattr(cli, "AisuiteGateway", lambda: fake)  # the doctor's own, metered
     assert cli.main([*argv, "--skip-model"]) == 0
     assert f"reviewer {MODEL}: skipped" in capsys.readouterr().out and fake.calls == []
 

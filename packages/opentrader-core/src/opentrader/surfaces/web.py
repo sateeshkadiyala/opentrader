@@ -479,7 +479,7 @@ class WebApp:
         self.automation_path = automation_path
         self.risk_path = risk_path  # None: risk limits are read-only here
         self.usage_path = usage_path  # usage.toml; None: no caps, and none set here
-        self.usage = UsageMeter(journal, usage_path)
+        self.usage = UsageMeter.of(journal, usage_path)
         self.on_risk_saved = on_risk_saved
         self.doctor = doctor  # (skip_model, model) -> `opentrader doctor`'s lines
         # (ref or None for all) -> (ref, error or None): `opentrader notify test`
@@ -1364,8 +1364,14 @@ class WebApp:
         try:
             limits = meter.limits()
         except ValueError as exc:
+            # hosted, the file is the provider's: not where it is on their server, nor its text
+            where = (
+                "your provider's usage caps"
+                if hosted()
+                else f"{escape(str(self.usage_path))}: {escape(str(exc))}"
+            )
             parts.append(
-                f'<p class="bad">Can\'t read {escape(str(self.usage_path))}: {escape(str(exc))}. '
+                f'<p class="bad">Can\'t read {where}. '
                 "Every model call is refused until it's fixed.</p>"
             )
         month = meter.month()

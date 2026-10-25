@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import urllib.parse
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -254,3 +256,185 @@ def test_hosted_the_cap_cant_be_changed_from_the_page(tmp_path, monkeypatch):
     resp = app.handle("POST", "/settings/usage/save", HOST, form.encode())
     assert "can't be changed here" in urllib.parse.unquote(dict(resp.headers)["Location"])
     assert (tmp_path / "usage.toml").read_text() == "monthly_tokens = 100\n"
+
+
+def test_a_usage_file_that_cant_be_looked_at_refuses_calls_like_one_that_cant_be_parsed(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "plain").write_text("")
+    journal = Journal(tmp_path / "journal.db", clock=Clock())
+    meter = UsageMeter(journal, tmp_path / "plain" / "usage.toml")  # a file for a folder
+    with pytest.raises(UsageCapReached, match="can't be read"):
+        ask(MeteredGateway(Model(), meter, "chat"))
+
+    meter, _, _ = metered(tmp_path, "monthly_tokens = 100\n")
+    real = Path.stat
+
+    def denied(self, **kw):
+        if self == meter.path:
+            raise PermissionError(13, "Permission denied")
+        return real(self, **kw)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    with pytest.raises(UsageCapReached, match="can't be read.*Permission denied"):
+        ask(MeteredGateway(Model(), meter, "chat"))
+    monkeypatch.setattr(Path, "stat", real)
+    assert meter.limits().monthly_tokens == 100  # looked at again, and read
+
+
+def test_a_same_sized_usage_file_swapped_in_is_read_again(tmp_path):
+    meter, _, _ = metered(tmp_path, "monthly_tokens = 900\n")
+    assert meter.limits().monthly_tokens == 900
+    before = meter.path.stat()
+    new = tmp_path / "new.toml"
+    new.write_text("monthly_tokens = 100\n")  # the same size, swapped in within one tick
+    new.replace(meter.path)
+    os.utime(meter.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert meter.limits().monthly_tokens == 100
+
+
+def test_each_refusal_raises_its_own_exception(tmp_path):
+    # a kept exception raised again grows its traceback, holding every refused call's frames
+    meter, _, _ = metered(tmp_path, "x = [\n")
+    errors = []
+    for _ in range(2):
+        with pytest.raises(ValueError) as caught:
+            meter.limits()
+        errors.append(caught.value)
+    assert errors[0] is not errors[1] and str(errors[0]) == str(errors[1])
+
+
+def test_odd_token_counts_never_take_tokens_off_the_month(tmp_path):
+    meter, journal, _ = metered(tmp_path, "monthly_tokens = 200\n")
+    ask(MeteredGateway(Model(), meter, "chat"))  # 120
+    ask(MeteredGateway(Model(Usage(-1000, 50)), meter, "chat"))
+    ask(MeteredGateway(Model(Usage(-5, -5)), meter, "chat"))
+    last = journal.events(kind="model_usage")[-2:]
+    assert [(e.payload["input_tokens"], e.payload["known"]) for e in last] == [
+        (0, True),
+        (None, False),
+    ]
+    assert meter.month().total.tokens == 170
+    ask(MeteredGateway(Model(), meter, "chat"))  # 290: the cap still holds
+    with pytest.raises(UsageCapReached):
+        ask(MeteredGateway(Model(), meter, "chat"))
+
+
+def test_past_the_warning_later_calls_take_no_write_lock(tmp_path, monkeypatch):
+    meter, journal, _ = metered(tmp_path, "monthly_tokens = 1000\nwarn_pct = 10\n")
+    locked = []
+    real = meter.journal.record_when
+    monkeypatch.setattr(
+        meter.journal, "record_when", lambda *a, **kw: locked.append(a[0]) or real(*a, **kw)
+    )
+    gateway = MeteredGateway(Model(), meter, "chat")
+    for _ in range(5):
+        ask(gateway)  # 120 each: past 10% at once
+    assert locked == ["usage_warning"]
+    for _ in range(4):
+        ask(gateway)  # 1,080: the cap
+    for _ in range(3):
+        with pytest.raises(UsageCapReached):
+            ask(gateway)
+    assert locked == ["usage_warning", "usage_cap_reached"]
+    assert len(journal.events(kind="usage_warning")) == 1
+    assert len(journal.events(kind="usage_cap_reached")) == 1
+
+
+def test_a_cap_raised_during_the_month_warns_and_alerts_again(tmp_path):
+    meter, journal, clock = metered(tmp_path, "monthly_tokens = 200\nwarn_pct = 50\n")
+    notifier = Notifier()
+    box = Outbox(journal, Inbox(journal), [(Notify("slack:a"), notifier)], clock=clock)
+    gateway = MeteredGateway(Model(), meter, "chat")
+    ask(gateway)
+    ask(gateway)  # 240 of 200
+    box.run_once()
+    meter.path.write_text("monthly_tokens = 400\nwarn_pct = 50\n# raised\n")  # another size
+    ask(gateway)  # 360 of 400: past the warning, not the cap
+    ask(gateway)  # 480 of 400
+    with pytest.raises(UsageCapReached, match="480 of 400"):
+        ask(gateway)
+    box.run_once()
+    box.run_once()
+    assert [
+        (e.payload["cap"], e.payload["used"]) for e in journal.events(kind="usage_warning")
+    ] == [
+        (200, 120),
+        (400, 360),
+    ]
+    assert [e.payload["cap"] for e in journal.events(kind="usage_cap_reached")] == [200, 400]
+    assert [n.title for n in notifier.sent] == [
+        "Model usage at 50% of this month's cap",
+        "Model usage cap reached",
+        "Model usage at 50% of this month's cap",
+        "Model usage cap reached",
+    ]
+
+
+def test_the_month_handed_out_is_a_copy(tmp_path):
+    meter, _, _ = metered(tmp_path)
+    ask(MeteredGateway(Model(), meter, "chat"))
+    month = meter.month()
+    ask(MeteredGateway(Model(), meter, "signal"))  # another thread's call, say
+    assert (month.total.calls, set(month.by_surface)) == (1, {"chat"})
+    assert meter.month().total.calls == 2
+
+
+def test_sessions_on_one_journal_share_one_meter(tmp_path):
+    journal = Journal(tmp_path / "journal.db", clock=Clock())
+
+    def desk():
+        return cli.build_desk(
+            model="fake:big",
+            playbook_name=None,
+            data_ref=None,
+            data_dir=None,
+            paper_state=None,
+            risk_config=None,
+            journal=journal,
+            keeps_journal=True,
+            broker_ref="paper",
+            token_budget=0,
+            source="signal:s1",
+        )
+
+    first, second = desk().engine.gateway, desk().engine.gateway
+    assert first.meter is second.meter  # one connection, and the month read once
+    assert UsageMeter.of(journal, None) is not first.meter  # another usage.toml, another meter
+
+
+def test_hosted_a_broken_usage_file_isnt_shown_to_the_customer(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENTRADER_HOSTED", "1")
+    meter, _, clock = metered(tmp_path, "x = [\n")
+    with pytest.raises(UsageCapReached) as caught:
+        ask(MeteredGateway(Model(), meter, "chat"))
+    assert "your provider's usage caps can't be read" in str(caught.value)
+    assert str(tmp_path) not in str(caught.value)
+    page = web(tmp_path, clock).handle("GET", "/settings/usage", HOST).body
+    assert "your provider's usage caps" in page and str(tmp_path) not in page
+    check = cli.Checkup(echo=lambda line: None)
+    monkeypatch.setenv("OPENTRADER_USAGE", str(meter.path))
+    assert cli._doctor_usage(str(tmp_path / "journal.db"), check) is None  # the web checkup
+    assert check.failed == 1 and all(str(tmp_path) not in text for _, text in check.lines)
+
+
+def test_the_doctor_makes_no_unmetered_model_call(monkeypatch, capsys, tmp_path, isolated_home):
+    model = Model()
+    monkeypatch.setattr(cli, "AisuiteGateway", lambda: model)
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "usage.toml").write_text("monthly_tokens = 'lots'\n")
+    journal = tmp_path / "journal.db"
+    (tmp_path / "AAPL.csv").write_text("date,open,high,low,close,volume\n2026-10-14,10,11,9,10,1\n")
+    argv = ["doctor", "--data", "csv", "--data-dir", str(tmp_path), "--symbol", "AAPL"]
+    argv += ["--broker", "paper", "--paper-state", "", "--journal", str(journal)]
+    cli.main([*argv, "--model", "fake:big"])
+    assert "model checks skipped: their calls couldn't be metered" in capsys.readouterr().out
+    assert model.calls == []
+
+    (isolated_home / "usage.toml").write_text("monthly_tokens = 1000\n")
+    risk = tmp_path / "risk.toml"
+    risk.write_text('[reviewer]\nmodel = "fake:reviewer"\nmode = "block"\n')
+    cli.main([*argv, "--model", "fake:big", "--risk", str(risk)])
+    assert model.calls == ["fake:big", "fake:reviewer"]
+    events = Journal(journal).events(kind="model_usage")
+    assert [e.payload["surface"] for e in events] == ["doctor", "doctor"]  # not "reviewer"
