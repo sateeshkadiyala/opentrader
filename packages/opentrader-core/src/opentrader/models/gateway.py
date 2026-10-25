@@ -36,6 +36,11 @@ class AssistantTurn:
     raw: Any = field(default=None, repr=False, compare=False)
 
 
+class UsageCapReached(Exception):
+    """A metered gateway refused the call: a monthly model usage cap is reached. The message
+    says which cap and when calls resume, in words for the user."""
+
+
 class ModelGateway(Protocol):
     def complete(
         self,

@@ -63,10 +63,16 @@ class SignalQueue:
         )
 
     def mark_handled(
-        self, signal: Signal, outcome: str, tickets: list[str], *, failed: bool = False
+        self,
+        signal: Signal,
+        outcome: str,
+        tickets: list[str],
+        *,
+        failed: bool = False,
+        skipped: bool = False,
     ) -> None:
         """`failed` marks a signal given up on after its last try failed: the user may retry
-        it."""
+        it. `skipped` marks one the usage cap kept from the model (failed too, to retry)."""
         payload: dict[str, Any] = {
             "signal_id": signal.signal_id,
             "outcome": outcome,
@@ -74,6 +80,8 @@ class SignalQueue:
         }
         if failed:
             payload["failed"] = True
+        if skipped:
+            payload["skipped"] = "usage_cap"
         self.journal.record("signal_handled", payload)
 
     def retryable(self) -> set[str]:

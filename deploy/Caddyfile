@@ -7,6 +7,37 @@
 #
 # The hosted gateway for several customers (docker-compose.hosted.yml, opentrader-hosted.service)
 # uses this same file: it listens where the one-user UI would, and reads the same headers.
+#
+# Its logs leave out the one-time codes some addresses carry: a hosted customer's setup link
+# (?invite=) and the broker's way back from Connect with Alpaca (?code=&state=).
+
+{
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace invite REDACTED
+					replace code REDACTED
+					replace state REDACTED
+				}
+			}
+		}
+	}
+}
+
+(no_codes) {
+	format filter {
+		wrap json
+		fields {
+			request>uri query {
+				replace invite REDACTED
+				replace code REDACTED
+				replace state REDACTED
+			}
+		}
+	}
+}
 
 {$OPENTRADER_DOMAIN} {
 	encode zstd gzip
@@ -16,5 +47,7 @@
 	# opentrader sends its own Content-Security-Policy, HSTS and X-Frame-Options
 	header -Server
 	reverse_proxy opentrader:8700
-	log
+	log {
+		import no_codes
+	}
 }

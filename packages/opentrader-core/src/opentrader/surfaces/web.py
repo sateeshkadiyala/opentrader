@@ -36,6 +36,7 @@ import socket
 import socketserver
 import ssl
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -87,6 +88,14 @@ from ..governance.live import LiveAccounts, is_live_ref
 from ..governance.risk import HARD_LIMITS, MAX_CRYPTO_STOP_LIMIT_PCT, REVIEWER_KEYS, RiskLimits
 from ..governance.standing import HARD_MAX_AUTO_NOTIONAL, StandingRules
 from ..governance.tools import option_intent, stock_intent
+from ..governance.usage import (
+    DEFAULT_WARN_PCT,
+    Tally,
+    UsageMeter,
+    hosted,
+    month_name,
+    save_caps,
+)
 from ..journal import Journal, JournalEvent, Results, review_summary, trade_results
 from ..journal.challenges import Score as ChallengeScore
 from ..journal.challenges import challenges, score, start_challenge, stop_challenge
@@ -439,6 +448,7 @@ class WebApp:
         broker_mode: Callable[[], str | None] | None = None,
         automation_path: str | None = None,
         risk_path: Path | None = None,
+        usage_path: Path | None = None,
         on_risk_saved: Callable[[RiskLimits], None] | None = None,
         doctor: Callable[[bool, str | None], Sequence[tuple[str, str]]] | None = None,
         notify_test: Callable[[str | None], Sequence[tuple[str, str | None]]] | None = None,
@@ -469,6 +479,8 @@ class WebApp:
         self.broker_mode = broker_mode
         self.automation_path = automation_path
         self.risk_path = risk_path  # None: risk limits are read-only here
+        self.usage_path = usage_path  # usage.toml; None: no caps, and none set here
+        self.usage = UsageMeter.of(journal, usage_path)
         self.on_risk_saved = on_risk_saved
         self.doctor = doctor  # (skip_model, model) -> `opentrader doctor`'s lines
         # (ref or None for all) -> (ref, error or None): `opentrader notify test`
@@ -748,6 +760,7 @@ class WebApp:
             "/settings/automation": self._automation_page,
             "/settings/notify": self._notify_page,
             "/settings/risk": self._risk,
+            "/settings/usage": self._usage_page,
             "/settings/mcp": self._mcp_page,
             "/settings/library": self._library_page,
             "/settings/connectors": self._connectors_page,
@@ -1154,6 +1167,8 @@ class WebApp:
             return _back("/settings/rules", f"Revoked {rule.rule_id}. Those orders ask you again.")
         if path.startswith("/settings/mcp/"):
             return self._post_mcp(path, form)
+        if path == "/settings/usage/save":
+            return self._save_usage(form)
         if path == "/settings/risk/save":
             return self._save_risk(form)
         if path == "/settings/risk/confirm":
@@ -1234,8 +1249,8 @@ class WebApp:
             )
         parts.append(
             '<p class="muted">Connect with Alpaca signs you in at Alpaca: no API keys to copy, '
-            "and the agent never sees the sign-in. Paper accounts only from here; a live "
-            "account needs <code>opentrader live enable</code> in a terminal first.</p>"
+            "and the agent never sees the sign-in. A live account signs in here only once "
+            "<code>opentrader live enable</code> is on for it, from a terminal.</p>"
         )
         return "Connectors", "\n".join(parts)
 
@@ -1342,6 +1357,104 @@ class WebApp:
             "/settings/doctor",
             f"{_count(failed, 'problem')} found." if failed else "All good.",
         )
+
+    def _usage_page(self, query: dict[str, str]) -> tuple[str, str]:
+        parts = [_settings_tabs("/settings/usage")]
+        meter = self.usage
+        limits = None
+        try:
+            limits = meter.limits()
+        except ValueError as exc:
+            # hosted, the file is the provider's: not where it is on their server, nor its text
+            where = (
+                "your provider's usage caps"
+                if hosted()
+                else f"{escape(str(self.usage_path))}: {escape(str(exc))}"
+            )
+            parts.append(
+                f'<p class="bad">Can\'t read {where}. '
+                "Every model call is refused until it's fixed.</p>"
+            )
+        month = meter.month()
+        cap = limits.monthly_tokens if limits is not None else 0
+        used = month.total.tokens
+        if cap:
+            left = (
+                "reached: model calls are refused until next month"
+                if used >= cap
+                else f"{cap - used:,} left ({used * 100 // cap}% used)"
+            )
+            head = f"<strong>{used:,}</strong> of {cap:,} tokens; {left}"
+        else:
+            head = f"<strong>{used:,}</strong> tokens; no monthly cap"
+        parts.append(f"<p>{escape(month_name(month.start))} (New York time): {head}.</p>")
+
+        def row(name: str, t: Tally, cost: Decimal | None = None) -> list[str]:
+            unknown = f"{t.unknown:,}" if t.unknown else ""
+            money = f"${cost:,.2f}" if cost is not None else ""
+            return [
+                escape(name),
+                f"{t.calls:,}",
+                f"{t.input_tokens:,}",
+                f"{t.output_tokens:,}",
+                unknown,
+                money,
+            ]
+
+        head_row = ["Model", "Calls", "Tokens in", "Tokens out", "No count", "Est. cost"]
+        rows = [
+            row(m, t, limits.cost(m, t) if limits is not None else None)
+            for m, t in sorted(month.by_model.items())
+        ]
+        parts.append(
+            _table(head_row, rows, (1, 2, 3, 4, 5))
+            if rows
+            else _empty("No model calls yet this month.")
+        )
+        if month.by_surface:
+            rows = [row(s, t)[:5] for s, t in sorted(month.by_surface.items())]
+            parts.append(_table(["Where", *head_row[1:5]], rows, (1, 2, 3, 4)))
+        parts.append(
+            '<p class="muted">"No count" is calls whose provider reported no tokens (Ollama '
+            "often doesn't); they don't count toward a cap. The cost is estimated from the "
+            "prices usage.toml gives a model.</p>"
+        )
+        if hosted():
+            parts.append("<p>Your provider sets the monthly cap; it can't be changed here.</p>")
+        elif self.usage_path is not None and limits is not None:
+            parts.append(
+                '<form method="post" action="/settings/usage/save" class="riskform">'
+                '<h2>Monthly cap</h2><div class="grid">'
+                '<label>monthly tokens <input name="monthly_tokens" '
+                f'value="{limits.monthly_tokens}" '
+                'inputmode="numeric" maxlength="16"><span class="muted">every model together; '
+                "0 for no cap</span></label>"
+                f'<label>warn at <input name="warn_pct" value="{limits.warn_pct}" '
+                'inputmode="numeric" maxlength="3"><span class="muted">percent of the cap; '
+                "0 for no warning</span></label></div>"
+                f'<p class="muted">Saved to <code>{escape(str(self.usage_path))}</code>, which '
+                "also takes a cap and prices per model.</p>"
+                '<p><button class="primary">Save cap</button></p></form>'
+            )
+        return "Model usage", "\n".join(parts)
+
+    def _save_usage(self, form: dict[str, str]) -> Response:
+        back = "/settings/usage"
+        if hosted() or self.usage_path is None:
+            return _back(back, "Not saved: the monthly cap can't be changed here.")
+        try:
+            tokens = int(form.get("monthly_tokens", "0").replace(",", "").strip()[:20] or 0)
+            warn = int(form.get("warn_pct", "").strip()[:5] or DEFAULT_WARN_PCT)
+        except ValueError:
+            return _back(back, "Not saved: type whole numbers.")
+        try:
+            save_caps(self.usage_path, tokens, warn)
+        except (ValueError, OSError) as exc:
+            return _back(back, f"Not saved: {exc}.")
+        self.journal.record(
+            "usage_cap_changed", {"by": "web:local", "monthly_tokens": tokens, "warn_pct": warn}
+        )
+        return _back(back, "Saved. The next model call is checked against it.")
 
     def _save_risk(self, form: dict[str, str]) -> Response:
         if self.risk_path is None:
@@ -2829,6 +2942,8 @@ sell after this many days.</li></ul></details>"""
             "Slack or email, and which alerts each gets. Send each a test.",
             "/settings/risk": "The limits every order is checked against, from risk.toml. "
             "Change them here.",
+            "/settings/usage": "This month's model calls and tokens, by model and by "
+            "where they came from, and the monthly cap from usage.toml.",
             "/settings/mcp": "The MCP servers in mcp.toml: up or down, each tool's tier, "
             "sign-in, and making a tool stricter.",
             "/settings/library": "The playbooks, skills and desks you have, and packs: "
@@ -3511,10 +3626,13 @@ class WebServer:
                 try:
                     resp = app.handle(method, self.path, headers, body, peer)
                 except Exception as exc:  # show it, don't drop the connection
-                    resp = Response(
-                        500,
-                        _page("Error", f"<p>{escape(type(exc).__name__)}: {escape(str(exc))}</p>"),
-                    )
+                    if paced:  # a remote browser gets no internals; the server's log does
+                        ref = secrets.token_hex(4)
+                        print(f"error {ref}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                        text = f"<p>Something went wrong (error {ref}).</p>"
+                    else:
+                        text = f"<p>{escape(type(exc).__name__)}: {escape(str(exc))}</p>"
+                    resp = Response(500, _page("Error", text))
                 self._send(resp)
 
             def _send(self, resp: Response) -> None:
@@ -4010,6 +4128,7 @@ _SETTINGS = [
     ("/settings/automation", "Signal sources and jobs"),
     ("/settings/notify", "Notifications"),
     ("/settings/risk", "Risk limits"),
+    ("/settings/usage", "Model usage"),
     ("/settings/mcp", "MCP servers"),
     ("/settings/library", "Playbooks, skills and packs"),
     ("/settings/connectors", "Connectors"),

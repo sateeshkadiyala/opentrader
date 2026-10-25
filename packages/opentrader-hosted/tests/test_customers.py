@@ -125,6 +125,22 @@ def test_an_instance_gets_its_own_files_and_none_of_the_operators_keys(tmp_path)
     )
 
 
+def test_an_instance_gets_the_operators_oauth_app_for_connect_with_alpaca(tmp_path):
+    layout = Layout(tmp_path / "root")
+    roster = Roster(layout)
+    roster.add("alice")
+    operator = {
+        "OPENTRADER_ALPACA_OAUTH_CLIENT_ID": "app-id",
+        "OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET": "app-secret",
+        "OPENTRADER_ALPACA_PAPER_KEY": "operator-broker-key",
+        "OPENTRADER_ALPACA_OAUTH_CLIENT_ID_X": "not-it",
+    }
+    env = layout.env(roster.get("alice"), (), operator)
+    assert env["OPENTRADER_ALPACA_OAUTH_CLIENT_ID"] == "app-id"
+    assert env["OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET"] == "app-secret"
+    assert "operator-broker-key" not in json.dumps(env) and "not-it" not in json.dumps(env)
+
+
 @pytest.mark.parametrize("name", ["OPENTRADER_JOURNAL", "opentrader_home", "BAD-NAME", ""])
 def test_pass_env_never_takes_opentraders_own(name):
     with pytest.raises(HostedError):

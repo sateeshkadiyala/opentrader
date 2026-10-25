@@ -29,7 +29,8 @@ User=otgw
 Group=otgw
 Environment=OPENTRADER_HOSTED_ROOT=/var/lib/opentrader-hosted
 Environment=OPENTRADER_HOSTED_KEYS=/etc/opentrader-hosted/keys
-# OPENTRADER_PUBLIC_URL, ANTHROPIC_API_KEY or OPENAI_API_KEY or OLLAMA_API_URL
+# OPENTRADER_PUBLIC_URL, ANTHROPIC_API_KEY or OPENAI_API_KEY or OLLAMA_API_URL, and for
+# Connect with Alpaca OPENTRADER_ALPACA_OAUTH_CLIENT_ID and OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET
 EnvironmentFile=/etc/opentrader-hosted/env
 ExecStart=/opt/opentrader/.venv/bin/opentrader-hosted serve --host 127.0.0.1 --port 8700 --behind-proxy
 Restart=on-failure

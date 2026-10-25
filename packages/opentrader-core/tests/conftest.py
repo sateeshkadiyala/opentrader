@@ -8,7 +8,13 @@ def isolated_home(tmp_path, monkeypatch):
     """Keep every test away from the real ~/.opentrader."""
     home = tmp_path / "opentrader-home"
     monkeypatch.setenv("OPENTRADER_HOME", str(home))
-    for var in ("OPENTRADER_RISK", "OPENTRADER_JOURNAL", "OPENTRADER_PAPER_STATE"):
+    for var in (
+        "OPENTRADER_RISK",
+        "OPENTRADER_JOURNAL",
+        "OPENTRADER_PAPER_STATE",
+        "OPENTRADER_USAGE",
+        "OPENTRADER_HOSTED",
+    ):
         monkeypatch.delenv(var, raising=False)
     return home
 

@@ -28,8 +28,9 @@ from opentrader.governance import (
 )
 from opentrader.governance import reviewer as reviewer_mod
 from opentrader.governance.reviewer import parse_verdict, prompt
+from opentrader.governance.usage import MeteredGateway, UsageMeter
 from opentrader.journal import Journal, review_summary, trade_results
-from opentrader.models import AssistantTurn, ToolCall
+from opentrader.models import AssistantTurn, ToolCall, Usage
 from opentrader.surfaces.chat import ticket_card
 from opentrader.surfaces.web import Snapshot, WebApp
 from opentrader.triggers import Inbox, SignalQueue, manual_signal, ticket_notice
@@ -274,6 +275,25 @@ def test_no_clear_answer_is_unavailable_and_a_human_still_decides(reply, mode):
     assert event.payload["verdict"] == "unavailable"
     if mode == "block":
         assert "only you can approve it" in review.describe()
+
+
+@pytest.mark.parametrize("mode", ["advise", "block"])
+def test_at_the_usage_cap_block_mode_counts_as_a_reject(tmp_path, mode):
+    clock = Clock()
+    gate, _, fake, approver = setup(mode=mode, clock=clock)
+    (tmp_path / "usage.toml").write_text("monthly_tokens = 10\n")
+    meter = UsageMeter(Journal(tmp_path / "journal.db", clock=clock), tmp_path / "usage.toml")
+    meter.record("fake:agent", "chat", Usage(10, 5))
+    gate.reviewer = Reviewer(MeteredGateway(fake, meter, "reviewer"), clock=clock, timeout=5.0)
+    res = gate.propose(buy())
+    assert fake.calls == []  # never asked, so never an ok
+    if mode == "block":  # stricter than no answer: the order is blocked
+        assert res.outcome == "blocked" and approver.tickets == []
+        assert "blocked by the reviewer: This month's model usage cap is reached" in res.message
+    else:  # a human decides, and no standing rule may approve it
+        assert res.outcome == "submitted"
+        review = approver.tickets[0].review
+        assert review.verdict == "unavailable" and review.needs_human
 
 
 def test_a_reviewer_error_shown_to_the_user_hides_keys():
@@ -948,10 +968,13 @@ def test_doctor_checks_the_reviewer(monkeypatch, capsys, tmp_path, reviewer_risk
     argv = ["doctor", "--data", "csv", "--data-dir", str(tmp_path), "--symbol", "AAPL"]
     argv += ["--risk", str(path)]
     fake = fake_reviewer(monkeypatch, verdict("ok", "health check"))
+    monkeypatch.setattr(cli, "AisuiteGateway", lambda: fake)  # the doctor's own, metered
     assert cli.main([*argv, "--skip-model"]) == 0
     assert f"reviewer {MODEL}: skipped" in capsys.readouterr().out and fake.calls == []
 
-    monkeypatch.setattr(cli, "_doctor_model", lambda model, check: check.ok("model fine"))
+    monkeypatch.setattr(
+        cli, "_doctor_model", lambda model, check, gateway=None: check.ok("model fine")
+    )
     assert cli.main(argv) == 0
     out = capsys.readouterr().out
     assert f"reviewer {MODEL} (block mode)" in out
