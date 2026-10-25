@@ -128,6 +128,7 @@ class Instance:
     secret: str
     live_allowed: bool
     used: float
+    busy: int = 0  # requests being answered: an idle sweep never stops it mid-request
 
 
 class Instances:
@@ -174,21 +175,36 @@ class Instances:
             *self.ui_args,
         ]
 
-    def ensure(self, customer: Customer) -> Instance:
+    def ensure(self, customer: Customer, hold: bool = False) -> Instance:
         """The customer's instance, started (or restarted: it stopped, or the operator
-        changed whether it may trade live) when need be."""
-        with self._lock:
-            starting = self._starting.setdefault(customer.name, threading.Lock())
-        with starting:  # one start at a time per customer
+        changed whether it may trade live) when need be. `hold`: it is busy until `release`."""
+        with self._starting_lock(customer.name):  # one start or stop at a time per customer
             with self._lock:
                 found = self._running.get(customer.name)
-            if found is not None:
-                alive = found.process.poll() is None
-                if alive and found.live_allowed == customer.live_allowed:
+                if (
+                    found is not None
+                    and found.process.poll() is None
+                    and found.live_allowed == customer.live_allowed
+                ):
                     found.used = self.clock()
+                    found.busy += hold
                     return found
-                self.stop(customer.name)
-            return self._start(customer)
+            if found is not None:
+                self._stop(customer.name)
+            found = self._start(customer)
+            with self._lock:
+                found.busy += hold
+            return found
+
+    def release(self, found: Instance) -> None:
+        """A request `ensure(hold=True)` was for is answered."""
+        with self._lock:
+            found.busy -= 1
+            found.used = self.clock()
+
+    def _starting_lock(self, name: str) -> threading.Lock:
+        with self._lock:
+            return self._starting.setdefault(name, threading.Lock())
 
     def _start(self, customer: Customer) -> Instance:
         self.layout.make()
@@ -229,7 +245,7 @@ class Instances:
         body: bytes,
     ) -> Response:
         """The request, sent to the customer's instance with its secret; its answer."""
-        found = self.ensure(customer)
+        found = self.ensure(customer, hold=True)
         sent = {**headers, r.INSTANCE_HEADER: found.secret}
         conn = _UnixConnection(found.socket, ANSWER_SECONDS)
         try:
@@ -249,12 +265,24 @@ class Instances:
             return Response(503, plain_page("Starting", _NOT_ANSWERING))
         finally:
             conn.close()
+            self.release(found)
 
     def running(self) -> list[str]:
         with self._lock:
             return sorted(self._running)
 
-    def stop(self, name: str) -> bool:
+    def stop(self, name: str, idle_seconds: float | None = None) -> bool:
+        """Stop `name`'s instance; with `idle_seconds`, only when it is answering nothing and
+        has been unused that long. Never while it is being started."""
+        with self._starting_lock(name):
+            if idle_seconds is not None:
+                with self._lock:
+                    found = self._running.get(name)
+                    if found is None or found.busy or self.clock() - found.used <= idle_seconds:
+                        return False
+            return self._stop(name)
+
+    def _stop(self, name: str) -> bool:
         with self._lock:
             found = self._running.pop(name, None)
         if found is None:
@@ -264,14 +292,24 @@ class Instances:
         return True
 
     def stop_idle(self, idle_seconds: float) -> list[str]:
-        now = self.clock()
+        return [n for n in self.running() if self.stop(n, idle_seconds)]
+
+    def live_allowed(self, name: str) -> bool | None:
+        """Whether `name`'s running instance was started allowed to trade live (None: none
+        runs)."""
         with self._lock:
-            idle = [n for n, i in self._running.items() if now - i.used > idle_seconds]
-        return [n for n in idle if self.stop(n)]
+            found = self._running.get(name)
+            return None if found is None else found.live_allowed
 
     def stop_all(self) -> None:
-        for name in self.running():
-            self.stop(name)
+        """Every instance, stopped side by side: each may take seconds to end its signal loop,
+        and a service manager waits only so long (systemd's TimeoutStopSec, Docker's grace
+        period) before it kills what is left."""
+        stopping = [threading.Thread(target=self.stop, args=(n,)) for n in self.running()]
+        for t in stopping:
+            t.start()
+        for t in stopping:
+            t.join()
 
 
 def socket_answers(sock: Path) -> bool:
@@ -557,15 +595,26 @@ class Gateway:
 
     # -- upkeep --------------------------------------------------------------------------
     def sweep(self, idle_seconds: float = 0) -> list[str]:
-        """Stop the instances of customers disabled or removed, and (with `idle_seconds`)
-        those unused that long. Returns the names stopped."""
+        """Stop the instances of customers disabled or removed; restart those whose live
+        trading the operator has changed since they started (a desk made paper-only must not
+        go on trading live, by its signal loop or standing rules, until its customer's next
+        request); and (with `idle_seconds`) stop those unused that long. Returns the names
+        stopped or restarted."""
         try:
-            allowed = {n for n, c in self.roster.all().items() if not c.disabled}
+            allowed = {n: c for n, c in self.roster.all().items() if not c.disabled}
         except (HostedError, r.LoginError):
-            allowed = set()
-        stopped = [
-            n for n in self.instances.running() if n not in allowed and self.instances.stop(n)
-        ]
+            allowed = {}
+        stopped = []
+        for name in self.instances.running():
+            customer = allowed.get(name)
+            if customer is None:
+                stopped += [name] if self.instances.stop(name) else []
+            elif self.instances.live_allowed(name) not in (None, customer.live_allowed):
+                try:
+                    self.instances.ensure(customer)
+                except HostedError:
+                    pass  # stopped; it starts again at their next request
+                stopped.append(name)
         if idle_seconds:
             stopped += self.instances.stop_idle(idle_seconds)
         return stopped

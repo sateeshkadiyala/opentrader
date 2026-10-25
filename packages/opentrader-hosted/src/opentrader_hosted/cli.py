@@ -95,9 +95,10 @@ def user_command(args: argparse.Namespace) -> int:
         if allowed:
             print(f"Live trading may now be turned on for {name}; it is still off until")
             print(f"`opentrader-hosted exec {name} -- live enable <ref>`, with every live")
-            print("safeguard as ever. Their desk restarts at their next request.")
+            print("safeguard as ever. The gateway restarts their desk within a minute.")
         else:
-            print(f"{name} is paper-only again; their desk restarts at their next request.")
+            print(f"{name} is paper-only again; the gateway restarts their desk paper-only")
+            print("within a minute.")
         return 0
     if action == "remove":
         return _remove(layout, roster, name, args)

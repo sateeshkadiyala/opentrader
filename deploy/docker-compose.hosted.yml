@@ -17,6 +17,8 @@ services:
     build: ..
     image: opentrader:local
     restart: unless-stopped
+    # the gateway stops every customer's desk, each in up to 10 seconds, before it exits
+    stop_grace_period: 60s
     entrypoint: ["opentrader-hosted"]
     # flags after a "--" at the end go to every customer's `opentrader ui`, such as --model
     command: ["serve", "--host", "0.0.0.0", "--port", "8700"]

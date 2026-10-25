@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import stat
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -398,6 +399,63 @@ def test_idle_desks_and_removed_customers_desks_are_stopped(hosting):
     hosting.roster.set("bob", disabled=True)
     assert hosting.gateway.sweep() == ["bob"]
     assert hosting.instances.running() == []
+
+
+def test_a_desk_made_paper_only_stops_trading_live_at_the_next_sweep(hosting):
+    """Not at the customer's next request: their signal loop and standing rules run without
+    one."""
+    alice = hosting.customer("alice", live_allowed=True)
+    hosting.req("GET", "/", cookie_of(hosting.sign_in("alice", alice)))
+    assert "OPENTRADER_PAPER_ONLY" not in hosting.spawned[-1][1]
+    live_desk = hosting.desks["alice"]
+    assert hosting.gateway.sweep() == []
+    hosting.roster.set("alice", live_allowed=False)
+    assert hosting.gateway.sweep() == ["alice"]
+    assert live_desk.poll() == 0
+    assert hosting.spawned[-1][1]["OPENTRADER_PAPER_ONLY"] == "1"
+    assert hosting.instances.running() == ["alice"]  # restarted: its jobs go on, on paper
+    assert hosting.gateway.sweep() == []
+
+
+def test_an_idle_sweep_never_stops_a_desk_mid_request(hosting):
+    alice = hosting.customer("alice")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    hosting.req("GET", "/", a)
+    app = hosting.desks["alice"].server.app
+    answer = app.handle
+    swept = []
+
+    def slow(method, target, headers, body=b"", peer=""):
+        hosting.clock.t += 600  # a long answer, such as the doctor's model check
+        swept.extend(hosting.gateway.sweep(idle_seconds=60))
+        return answer(method, target, headers, body, peer)
+
+    app.handle = slow
+    resp = hosting.req("GET", "/settings", a)
+    assert resp.status == 200 and swept == []
+    app.handle = answer
+    assert hosting.gateway.sweep(idle_seconds=60) == []  # idle from when it answered
+    hosting.clock.t += 61
+    assert hosting.gateway.sweep(idle_seconds=60) == ["alice"]
+
+
+def test_the_gateway_stops_every_desk_side_by_side(hosting):
+    """A service manager kills what is left after its stop timeout: no desk waits its turn."""
+    for name in ("alice", "bob", "carol"):
+        key = hosting.customer(name)
+        hosting.req("GET", "/", cookie_of(hosting.sign_in(name, key)))
+    together = threading.Barrier(3, timeout=10)  # broken (an error) if they stop one by one
+    stopped = []
+    for desk in hosting.desks.values():
+
+        def wait(timeout=None, desk=desk):
+            together.wait()
+            stopped.append(desk)
+            return desk.returncode
+
+        desk.wait = wait
+    hosting.instances.stop_all()
+    assert len(stopped) == 3 and hosting.instances.running() == []
 
 
 def test_a_desk_that_cant_start_says_so_without_details(tmp_path, run_dir):
