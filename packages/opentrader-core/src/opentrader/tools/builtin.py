@@ -7,6 +7,9 @@ from decimal import Decimal
 
 from .registry import Tier, tool
 
+# Below this, a risk percent is almost always a fraction typed for a percent (0.01 for 1%).
+MIN_RISK_PERCENT = Decimal("0.1")
+
 
 def _number(name: str, value: float) -> Decimal:
     if isinstance(value, bool) or not isinstance(value, int | float):
@@ -22,7 +25,7 @@ def position_size(account_equity: float, risk_percent: float, entry: float, stop
 
     Args:
         account_equity: Account value in the account currency.
-        risk_percent: Percent of equity to risk on this trade, for example 1 for 1%.
+        risk_percent: Percent of equity to risk on this trade: 1 for 1%, not 0.01.
         entry: Planned entry price.
         stop: Stop-loss price.
     """
@@ -30,6 +33,11 @@ def position_size(account_equity: float, risk_percent: float, entry: float, stop
     entry_d, stop_d = _number("entry", entry), _number("stop", stop)
     if equity <= 0 or pct <= 0:
         raise ValueError("account_equity and risk_percent must be positive")
+    if pct < MIN_RISK_PERCENT:  # 0.01 for 1% sizes a hundred times too small
+        raise ValueError(
+            f"risk_percent is a percent: pass 1 for 1% of equity, not 0.01 "
+            f"(the smallest it takes is {MIN_RISK_PERCENT})"
+        )
     if entry_d <= 0 or stop_d <= 0:
         raise ValueError("entry and stop must be positive prices")
     per_share = abs(entry_d - stop_d)
