@@ -229,6 +229,18 @@ def test_keys_replace_a_sign_in(monkeypatch, capsys, fake, memory_keychain):
     assert "oauth_token" not in resolve_credentials(DESC, "paper", environ={})
 
 
+def test_keys_are_refused_when_the_old_sign_in_cant_be_removed(
+    monkeypatch, capsys, fake, memory_keychain
+):
+    sign_in(fake, memory_keychain)
+    monkeypatch.setattr(oauth, "forget_token", lambda *a, **k: False)  # the delete failed
+    answers = iter(["PKTEST", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "secret")
+    assert cli.main(["connect", "alpaca:paper"]) == 1
+    assert "couldn't be removed" in capsys.readouterr().err
+
+
 # -- Settings, Connectors ------------------------------------------------------------------
 
 

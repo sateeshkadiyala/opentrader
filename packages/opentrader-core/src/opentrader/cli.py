@@ -812,6 +812,13 @@ def connect(ref: str, check: bool = True) -> int:
     print(f"Saved {len(written)} values to {store} (service 'opentrader').")
     if desc.oauth and oauth.forget_token(desc.id, parsed.account):
         print(f"These keys replace the {desc.title} sign-in {parsed} had.")
+    if desc.oauth and oauth.has_token(desc.id, parsed.account):
+        print(
+            f"error: the {desc.title} sign-in for {parsed} couldn't be removed, and it wins "
+            f"over keys; run `opentrader disconnect {parsed}`, then connect again",
+            file=sys.stderr,
+        )
+        return 1
     for _field, source in credential_sources(desc, parsed.account):
         if source not in (None, "keychain"):
             print(f"note: {source} is set in your environment and wins over the keychain")

@@ -237,6 +237,15 @@ def forget_token(connector: str, account: str | None, *, backend: Any | None = N
     return True
 
 
+def has_token(connector: str, account: str | None, *, backend: Any | None = None) -> bool:
+    """Whether a sign-in is still saved for the account (it wins over saved keys)."""
+    try:
+        user = token_user(connector, account)
+        return require_keychain(backend).get_password(KEYRING_SERVICE, user) is not None
+    except Exception:
+        return False
+
+
 def is_bare_code(pasted: str) -> bool:
     """Whether the user pasted the code alone, not an address. An address must bring its
     own `state` back: one without it is never taken as this sign-in's."""
