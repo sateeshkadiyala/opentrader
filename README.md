@@ -1309,7 +1309,7 @@ uv run opentrader-hosted user remove alice --keep-data
   customer.
 - **Kept apart.** Each process gets only its own folder (0700), its own secrets key (one per
   customer, kept outside their folder) and none of the gateway's environment but the model
-  keys; it listens on a unix socket only the gateway can open, with a secret of its own. The
+  keys and the OAuth app for Connect with Alpaca; it listens on a unix socket only the gateway can open, with a secret of its own. The
   gateway drops any `X-Forwarded-*` or `X-Opentrader-*` header a browser sends.
 - **Paper only.** Customers' processes run with `OPENTRADER_PAPER_ONLY=1`: `opentrader live
   enable` refuses and every live order is blocked. `user add --allow-live` (or `user live NAME

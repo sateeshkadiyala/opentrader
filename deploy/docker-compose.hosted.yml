@@ -33,6 +33,10 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OLLAMA_API_URL: ${OLLAMA_API_URL:-http://host.docker.internal:11434}
+      # your Alpaca OAuth app, for Connect with Alpaca in every customer's Settings, Connectors
+      # (redirect URI https://${OPENTRADER_DOMAIN}/settings/connectors/callback)
+      OPENTRADER_ALPACA_OAUTH_CLIENT_ID: ${OPENTRADER_ALPACA_OAUTH_CLIENT_ID:-}
+      OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET: ${OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET:-}
     extra_hosts:
       - host.docker.internal:host-gateway
     volumes:

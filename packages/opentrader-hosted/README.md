@@ -53,8 +53,9 @@ ROOT/                 0700
 
 - **Their own process and files.** An instance is started with only its own home, journal and
   key file, and none of the gateway's environment but `PATH`, locale, `TZ`, CA files and the
-  model keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_API_URL`); `--pass-env NAME` adds
-  one, never an `OPENTRADER_` one. Your own broker keys or journal never reach a customer.
+  model keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_API_URL`) and your OAuth app
+  (`OPENTRADER_*_OAUTH_CLIENT_ID` and `_SECRET`); `--pass-env NAME` adds one, never an
+  `OPENTRADER_` one. Your own broker keys or journal never reach a customer.
 - **Their own key.** Each customer's `secrets.json` is encrypted under their own random key;
   another customer's key is a "wrong key" error, never their secrets.
 - **Unreachable but through the gateway.** An instance listens only on a unix socket in a
@@ -77,6 +78,17 @@ turned on before counts as off, and the order gate blocks every live order. `use
 off until `opentrader-hosted exec NAME -- live enable <ref>` (the account number typed, as
 ever), and every live approval in the browser wants the customer's fresh two-factor code.
 
+## Connect with Alpaca
+
+Customers connect their own Alpaca account from **Settings, Connectors** through your OAuth
+app: register `https://<public URL>/settings/connectors/callback` as its redirect URI and give
+the gateway `OPENTRADER_ALPACA_OAUTH_CLIENT_ID` and `OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET`
+(every instance gets them; see the main README). Every customer comes back to that same
+address, on a redirect from Alpaca that doesn't carry the gateway's SameSite=Strict cookie. So
+when a customer's own desk starts a sign-in, the gateway gives that browser a one-time cookie
+for its way back (SameSite=Lax, ten minutes, that sign-in's `state` only), and passes the
+callback to that customer's desk only. Or connect keys for them with `exec NAME -- connect ...`.
+
 ## TLS
 
 As for `opentrader ui` on your own server, plain HTTP is never served: give `--tls-cert` and
@@ -89,5 +101,4 @@ As for `opentrader ui` on your own server, plain HTTP is never served: give `--t
   real deployment should give each its own user or container.
 - A desk starts at its customer's first sign-in and its signal loop runs only while it does;
   `--idle-minutes` stops idle desks, so leave it at 0 if customers rely on scheduled jobs.
-- Customers can't connect a broker from the browser yet: use `exec NAME -- connect ...`.
 - No billing, quotas, email of invites, password reset by the customer, or admin web page.

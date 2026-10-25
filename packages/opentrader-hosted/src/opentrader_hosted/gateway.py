@@ -19,6 +19,13 @@ Customers start from an invite (`opentrader-hosted user add`): a one-time setup 
 they choose a password and add a two-factor code, checked once before anything is saved.
 There is no public sign-up. The UI polls (the chat log, the inbox, quotes), so every
 response is a whole one: nothing streams for longer than a request.
+
+Connect with Alpaca comes back from the broker to the one callback address every customer
+shares, on a cross-site redirect that doesn't carry the SameSite=Strict cookie. So when a
+customer's own instance answers their Connect with its one-time `state`, the gateway gives
+that browser a second, random cookie (SameSite=Lax, so the redirect carries it), good once
+for ten minutes, for the callback of that state only, to that customer's instance only. It
+is never a session: no other page reads it, and the instance never sees it.
 """
 
 from __future__ import annotations
@@ -42,16 +49,20 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from opentrader.connectors.credentials import KEYRING_SERVICE
+from opentrader.connectors.oauth import FLOW_SECONDS
 from opentrader.surfaces import remote as r
+from opentrader.surfaces.connectors_ui import CALLBACK
 from opentrader.surfaces.web import MAX_FORM, Response, plain_page, sign_in_page
 
 from .customers import Customer, HostedError, Layout, Roster, check_pass_env, has_login
 
 COOKIE = "__Host-opentrader_hosted"
+CONNECT_COOKIE = "__Host-opentrader_hosted_connect"  # a broker sign-in's way back, once
 MAX_RESPONSE = 32 * 2**20  # bytes read back from an instance
 START_SECONDS = 60.0  # for an instance's socket to answer
 ANSWER_SECONDS = 300.0  # for an instance's answer (the doctor's model check can be slow)
 MAX_SETUPS = 200  # setup pages open at once, each holding a new TOTP secret
+MAX_CONNECTS = 200  # broker sign-ins under way at once
 # `opentrader ui` flags the gateway sets itself, or that would point every customer at the same
 # files; `serve -- ...` may not pass them (or an abbreviation of one)
 OWN_FLAGS = (
@@ -354,6 +365,13 @@ class _Setup:
     made: float
 
 
+@dataclass
+class _Connect:
+    name: str  # the customer whose instance started the sign-in
+    state: str  # the one-time state it gave the broker
+    made: float
+
+
 class Gateway:
     """The gateway's requests, as a plain function from request to response (like
     `WebApp.handle`), so tests need no sockets for it; `opentrader.surfaces.web.WebServer`
@@ -377,6 +395,7 @@ class Gateway:
         self.limiter = _SharedLimiter()  # failed tries, by address, across every customer
         self._auths: dict[str, tuple[int, r.RemoteAuth]] = {}
         self._setups: dict[str, _Setup] = {}  # by the invite's digest
+        self._connects: dict[str, _Connect] = {}  # by the digest of their CONNECT_COOKIE
         self._lock = threading.Lock()
         self._log_lock = threading.Lock()
 
@@ -408,6 +427,8 @@ class Gateway:
             return self._sign_in(method, headers, body, ip, query)
         if url.path == "/setup":
             return self._setup(method, headers, body, ip, query)
+        if url.path == CALLBACK and method == "GET":
+            return self._connected(target, headers, ip, query)
         customer, auth, sid, session = self._signed_in(headers)
         if session is None or customer is None or auth is None:
             if method == "GET" and headers.get("x-opentrader") != "fetch":
@@ -429,9 +450,10 @@ class Gateway:
         sent[r.CLIENT_HEADER] = ip
         sent[r.CSRF_HEADER] = session.csrf
         try:
-            return self.instances.forward(customer, method, target, sent, body)
+            resp = self.instances.forward(customer, method, target, sent, body)
         except HostedError:
             return Response(503, plain_page("Not started", _NOT_STARTED))
+        return self._connecting(customer, resp) if method == "POST" else resp
 
     def _signed_in(
         self, headers: dict[str, str]
@@ -516,6 +538,60 @@ class Gateway:
             f"Path=/; Max-Age={age}"
         )
         return Response(303, "", (("Location", "/"), ("Set-Cookie", cookie)))
+
+    # -- Connect with a broker ------------------------------------------------------------
+    def _connecting(self, customer: Customer, resp: Response) -> Response:
+        """The instance's answer to a POST: when it is a Connect's (on to the Connectors page
+        with the sign-in's state), the browser also gets the cookie that lets the broker's
+        redirect back to this customer's instance, for that state only."""
+        location = next((v for k, v in resp.headers if k.lower() == "location"), "")
+        url = urlsplit(location)
+        state = parse_qs(url.query).get("go", [""])[-1]
+        if resp.status != 303 or url.netloc or url.path != "/settings/connectors" or not state:
+            return resp
+        nonce = secrets.token_urlsafe(32)
+        now = self.clock()
+        with self._lock:
+            for k in [k for k, c in self._connects.items() if now - c.made > FLOW_SECONDS]:
+                del self._connects[k]
+            if len(self._connects) >= MAX_CONNECTS:
+                self._connects.pop(next(iter(self._connects)))
+            self._connects[_key(nonce)] = _Connect(customer.name, state[:200], now)
+        cookie = (
+            f"{CONNECT_COOKIE}={nonce}; Secure; HttpOnly; SameSite=Lax; Path=/; "
+            f"Max-Age={FLOW_SECONDS}"
+        )
+        return replace(resp, headers=(*resp.headers, ("Set-Cookie", cookie)))
+
+    def _connected(
+        self, target: str, headers: dict[str, str], ip: str, query: dict[str, str]
+    ) -> Response:
+        """The broker's redirect back: to the instance of the customer whose Connect this
+        browser made, when its state is that Connect's, once and within ten minutes."""
+        nonce = _cookie(headers.get("cookie", ""), CONNECT_COOKIE)
+        state = query.get("state", "")[:200]
+        with self._lock:
+            found = self._connects.pop(_key(nonce), None) if nonce else None
+        customer = None
+        if (
+            found is not None
+            and self.clock() - found.made <= FLOW_SECONDS
+            and hmac.compare_digest(found.state.encode(), state.encode())
+        ):
+            customer = self._customer(found.name)
+        gone = (
+            "Set-Cookie",
+            f"{CONNECT_COOKIE}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+        )
+        if customer is None:
+            return Response(400, plain_page("Connectors", _NO_CONNECT), (gone,))
+        sent = _passed_on(headers)
+        sent[r.CLIENT_HEADER] = ip
+        try:
+            resp = self.instances.forward(customer, "GET", target, sent, b"")
+        except HostedError:
+            return Response(503, plain_page("Not started", _NOT_STARTED), (gone,))
+        return replace(resp, headers=(*resp.headers, gone))
 
     # -- setting up from an invite -----------------------------------------------------------
     def _setup(
@@ -721,6 +797,11 @@ _SIGNED_OUT = (
 _STALE_FORM = (
     "<p>That form is from a session that ended, or from another site. Nothing was done.</p>"
     '<p><a href="/">Reload the desk</a> and try again.</p>'
+)
+_NO_CONNECT = (
+    "<p>That sign-in wasn't started in this browser, is over 10 minutes old, or was used "
+    "already. Nothing was connected.</p>"
+    '<p><a href="/settings/connectors">Start again from Settings, Connectors</a>.</p>'
 )
 _NOT_ANSWERING = "<p>Your desk isn't answering just now. Wait a moment and reload.</p>"
 _NOT_STARTED = (

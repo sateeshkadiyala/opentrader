@@ -60,6 +60,9 @@ PASS_ENV = (
     "OPENAI_API_KEY",
     "OLLAMA_API_URL",
 )
+# and the operator's OAuth app for Connect with Alpaca (or another broker's), one for the whole
+# service: OPENTRADER_ALPACA_OAUTH_CLIENT_ID and _SECRET (see `opentrader.connectors.oauth`)
+OAUTH_APP_ENV = re.compile(r"\AOPENTRADER_[A-Z0-9_]+_OAUTH_CLIENT_(ID|SECRET)\Z")
 
 
 class HostedError(ValueError):
@@ -140,12 +143,13 @@ class Layout:
         pass_env: tuple[str, ...] = (),
         environ: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
-        """The environment an instance runs in: PASS_ENV (and `pass_env`) from ours, then
-        the customer's home, their journal (always a file), their key file, the encrypted
-        secrets file, the operator's usage caps (which the UI may not edit), and paper-only
-        unless the operator allowed them live trading."""
+        """The environment an instance runs in: PASS_ENV (and `pass_env`) and the OAuth
+        app from ours, then the customer's home, their journal (always a file), their key
+        file, the encrypted secrets file, the operator's usage caps (which the UI may not
+        edit), and paper-only unless the operator allowed them live trading."""
         env = os.environ if environ is None else environ
         out = {k: env[k] for k in (*PASS_ENV, *pass_env) if k in env}
+        out.update({k: v for k, v in env.items() if OAUTH_APP_ENV.match(k)})
         home = str(self.home(customer.name))
         out.update(
             {

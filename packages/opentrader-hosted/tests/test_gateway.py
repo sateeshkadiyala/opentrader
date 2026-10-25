@@ -17,6 +17,7 @@ import pytest
 from opentrader_hosted import cli
 from opentrader_hosted.customers import Layout, Roster
 from opentrader_hosted.gateway import (
+    CONNECT_COOKIE,
     COOKIE,
     Gateway,
     HostedError,
@@ -29,6 +30,7 @@ from opentrader import cli as core_cli
 from opentrader.connectors.secretfile import KEY_FILE_ENV, FileSecrets, read_key
 from opentrader.journal import Journal
 from opentrader.surfaces import remote
+from opentrader.surfaces.connectors_ui import CALLBACK
 from opentrader.surfaces.web import Snapshot, WebApp, WebServer
 
 PUBLIC = "https://hosted.example"
@@ -49,7 +51,7 @@ class Desk:
     """A customer's UI as `opentrader ui --gateway-socket` runs it, in this process: what
     the stand-in spawn returns, with Popen's poll, terminate, wait and kill."""
 
-    def __init__(self, cmd, env, clock, seen):
+    def __init__(self, cmd, env, clock, seen, panel=None):
         sock = cmd[cmd.index("--gateway-socket") + 1]
         public = cmd[cmd.index("--public-url") + 1]
         home = Path(env["OPENTRADER_HOME"])
@@ -68,6 +70,7 @@ class Desk:
             halt_path=home / "HALT",
             limits=lambda: {},
             describe=core_cli.summarize,
+            connectors=panel,
         )
         handle = app.handle
 
@@ -94,6 +97,34 @@ class Desk:
         return self.returncode
 
 
+class Panel:
+    """A stand-in for the desk's Connectors panel: Connect makes a one-time state, and the
+    broker's redirect back with it connects, once."""
+
+    def __init__(self, name):
+        self.name = name
+        self.states: set[str] = set()
+        self.finished: list[str] = []  # the codes its sign-ins finished with
+
+    def views(self):
+        return []
+
+    def start(self, ref, redirect_uri):
+        state = f"{self.name}-{len(self.states) + len(self.finished)}-state"
+        self.states.add(state)
+        return state, ""
+
+    def url_for(self, state):
+        return f"https://broker.example/oauth?state={state}" if state in self.states else None
+
+    def finish(self, query):
+        if query.get("state") not in self.states:
+            return False, "That sign-in isn't one this opentrader started."
+        self.states.discard(query["state"])
+        self.finished.append(query.get("code", ""))
+        return True, f"Connected {self.name}."
+
+
 class Hosting:
     """A gateway behind a proxy at 127.0.0.1, with its customers and their desks."""
 
@@ -104,6 +135,7 @@ class Hosting:
         self.spawned: list[tuple[str, dict]] = []  # (name, env)
         self.seen: dict[str, list[dict]] = {}  # headers each desk got
         self.desks: dict[str, Desk] = {}
+        self.panels: dict[str, Panel] = {}
         plan, problems = remote.server_plan("127.0.0.1", 8700, behind_proxy=True, public_url=PUBLIC)
         assert plan is not None, problems
         self.instances = Instances(
@@ -114,7 +146,8 @@ class Hosting:
     def spawn(self, cmd, env, **kw):
         name = Path(env["OPENTRADER_HOME"]).name
         self.spawned.append((name, env))
-        desk = Desk(cmd, env, self.clock, self.seen.setdefault(name, []))
+        panel = self.panels.setdefault(name, Panel(name))
+        desk = Desk(cmd, env, self.clock, self.seen.setdefault(name, []), panel)
         self.desks[name] = desk
         return desk
 
@@ -122,10 +155,10 @@ class Hosting:
         self.instances.stop_all()
 
     # -- the browser -----------------------------------------------------------------------
-    def req(self, method, path, cookie="", body="", peer="127.0.0.1", **headers):
+    def req(self, method, path, cookie="", body="", peer="127.0.0.1", raw_cookie="", **headers):
         h = {"host": HOST, "x-forwarded-proto": "https", "x-forwarded-for": BROWSER}
-        if cookie:
-            h["cookie"] = f"{COOKIE}={cookie}"
+        if cookie or raw_cookie:
+            h["cookie"] = raw_cookie or f"{COOKIE}={cookie}"
         h.update(headers)
         return self.gateway.handle(method, path, h, body.encode(), peer)
 
@@ -437,6 +470,53 @@ def test_an_idle_sweep_never_stops_a_desk_mid_request(hosting):
     assert hosting.gateway.sweep(idle_seconds=60) == []  # idle from when it answered
     hosting.clock.t += 61
     assert hosting.gateway.sweep(idle_seconds=60) == ["alice"]
+
+
+def _connect(hosting, cookie):
+    token = csrf_in(hosting.req("GET", "/settings", cookie).body)
+    went = hosting.post("/settings/connectors/connect", cookie, {"_csrf": token, "ref": "x"})
+    assert went.status == 303 and where(went).startswith("/settings/connectors?go="), went
+    state = urllib.parse.parse_qs(urllib.parse.urlsplit(where(went)).query)["go"][0]
+    cookies = [v for k, v in went.headers if k == "Set-Cookie"]
+    assert len(cookies) == 1 and cookies[0].startswith(f"{CONNECT_COOKIE}=")
+    return state, cookies[0].split(";")[0].split("=", 1)[1], cookies[0]
+
+
+def _back_from_the_broker(hosting, state, nonce=None, code="the-code"):
+    """The broker's cross-site redirect: it carries no SameSite=Strict session cookie."""
+    cookie = f"{CONNECT_COOKIE}={nonce}" if nonce else ""
+    return hosting.req("GET", f"{CALLBACK}?code={code}&state={state}", raw_cookie=cookie)
+
+
+def test_connect_with_alpaca_comes_back_to_the_desk_that_started_it_only(hosting):
+    alice, bob = hosting.customer("alice"), hosting.customer("bob")
+    a = cookie_of(hosting.sign_in("alice", alice))
+    hosting.clock.t += remote.STEP
+    b = cookie_of(hosting.sign_in("bob", bob))
+    state, nonce, set_cookie = _connect(hosting, a)
+    assert "SameSite=Lax" in set_cookie and "HttpOnly" in set_cookie and "Secure" in set_cookie
+    assert a.split(".", 1)[1] not in set_cookie  # never the session
+    # it is no session: no page but the callback reads it
+    page = hosting.req("GET", "/settings", raw_cookie=f"{CONNECT_COOKIE}={nonce}")
+    assert where(page) == "/login"
+    # without it, or with bob's own from his Connect, alice's state reaches no desk
+    assert _back_from_the_broker(hosting, state).status == 400
+    _, bobs, _ = _connect(hosting, b)
+    refused = _back_from_the_broker(hosting, state, bobs)
+    assert refused.status == 400 and "Nothing was connected" in refused.body
+    assert hosting.panels["alice"].finished == [] and hosting.panels["bob"].finished == []
+    # with alice's own: her desk, once
+    ok = _back_from_the_broker(hosting, state, nonce)
+    assert ok.status == 200 and "Connected alice." in ok.body, ok.body
+    assert "Max-Age=0" in dict(ok.headers)["Set-Cookie"]
+    assert hosting.panels["alice"].finished == ["the-code"] and hosting.panels["bob"].finished == []
+    assert nonce not in json.dumps(hosting.seen)  # the desk never sees the cookie
+    assert _back_from_the_broker(hosting, state, nonce).status == 400
+    # and for ten minutes only
+    state, nonce, _ = _connect(hosting, a)
+    hosting.clock.t += 601
+    assert _back_from_the_broker(hosting, state, nonce).status == 400
+    assert hosting.panels["alice"].finished == ["the-code"]
 
 
 def test_the_gateway_stops_every_desk_side_by_side(hosting):
