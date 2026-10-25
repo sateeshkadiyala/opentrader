@@ -450,6 +450,26 @@ def test_a_desk_made_paper_only_stops_trading_live_at_the_next_sweep(hosting):
     assert hosting.gateway.sweep() == []
 
 
+def test_a_desk_follows_its_usage_caps_file_and_is_never_left_uncapped(hosting):
+    """A desk reads only the caps file it was started with, and a missing one is no caps:
+    deleting usage/NAME.toml must put it on the shared usage.toml, not on none."""
+    own = hosting.layout.root / "usage" / "alice.toml"
+    own.parent.mkdir(parents=True)
+    own.write_text("monthly_tokens = 1000\n")
+    (hosting.layout.root / "usage.toml").write_text("monthly_tokens = 5000\n")
+    alice = hosting.customer("alice")
+    hosting.req("GET", "/", cookie_of(hosting.sign_in("alice", alice)))
+    assert hosting.spawned[-1][1]["OPENTRADER_USAGE"] == str(own)
+    assert hosting.gateway.sweep() == []
+    own.unlink()
+    assert hosting.gateway.sweep() == ["alice"]
+    assert hosting.spawned[-1][1]["OPENTRADER_USAGE"] == str(hosting.layout.root / "usage.toml")
+    own.write_text("monthly_tokens = 2000\n")
+    assert hosting.gateway.sweep() == ["alice"]
+    assert hosting.spawned[-1][1]["OPENTRADER_USAGE"] == str(own)
+    assert len(hosting.spawned) == 3 and hosting.instances.running() == ["alice"]
+
+
 def test_an_idle_sweep_never_stops_a_desk_mid_request(hosting):
     alice = hosting.customer("alice")
     a = cookie_of(hosting.sign_in("alice", alice))

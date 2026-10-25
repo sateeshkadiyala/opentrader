@@ -140,6 +140,7 @@ class Instance:
     live_allowed: bool
     used: float
     busy: int = 0  # requests being answered: an idle sweep never stops it mid-request
+    usage: str = ""  # the usage caps file it was started with (OPENTRADER_USAGE)
 
 
 class Instances:
@@ -188,14 +189,15 @@ class Instances:
 
     def ensure(self, customer: Customer, hold: bool = False) -> Instance:
         """The customer's instance, started (or restarted: it stopped, or the operator
-        changed whether it may trade live) when need be. `hold`: it is busy until `release`."""
+        changed whether it may trade live or which usage caps file is theirs) when need be.
+        `hold`: it is busy until `release`."""
         with self._starting_lock(customer.name):  # one start or stop at a time per customer
             with self._lock:
                 found = self._running.get(customer.name)
                 if (
                     found is not None
                     and found.process.poll() is None
-                    and found.live_allowed == customer.live_allowed
+                    and self._current(found, customer)
                 ):
                     found.used = self.clock()
                     found.busy += hold
@@ -236,7 +238,15 @@ class Instances:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        found = Instance(customer.name, process, sock, secret, customer.live_allowed, self.clock())
+        found = Instance(
+            customer.name,
+            process,
+            sock,
+            secret,
+            customer.live_allowed,
+            self.clock(),
+            usage=env["OPENTRADER_USAGE"],
+        )
         end = time.monotonic() + self.start_seconds
         while not socket_answers(sock):
             if process.poll() is not None or time.monotonic() > end:
@@ -305,12 +315,17 @@ class Instances:
     def stop_idle(self, idle_seconds: float) -> list[str]:
         return [n for n in self.running() if self.stop(n, idle_seconds)]
 
-    def live_allowed(self, name: str) -> bool | None:
-        """Whether `name`'s running instance was started allowed to trade live (None: none
-        runs)."""
+    def stale(self, customer: Customer) -> bool:
+        """Whether the customer's running instance was started otherwise than they are now:
+        allowed to trade live or not, or with another usage caps file (usage/NAME.toml added
+        or deleted since: it reads only the one it was given, and a missing one is no caps)."""
         with self._lock:
-            found = self._running.get(name)
-            return None if found is None else found.live_allowed
+            found = self._running.get(customer.name)
+        return found is not None and not self._current(found, customer)
+
+    def _current(self, found: Instance, customer: Customer) -> bool:
+        usage = str(self.layout.usage(customer.name))
+        return found.live_allowed == customer.live_allowed and found.usage == usage
 
     def stop_all(self) -> None:
         """Every instance, stopped side by side: each may take seconds to end its signal loop,
@@ -672,10 +687,11 @@ class Gateway:
     # -- upkeep --------------------------------------------------------------------------
     def sweep(self, idle_seconds: float = 0) -> list[str]:
         """Stop the instances of customers disabled or removed; restart those whose live
-        trading the operator has changed since they started (a desk made paper-only must not
-        go on trading live, by its signal loop or standing rules, until its customer's next
-        request); and (with `idle_seconds`) stop those unused that long. Returns the names
-        stopped or restarted."""
+        trading or usage caps file the operator has changed since they started (a desk made
+        paper-only must not go on trading live, by its signal loop or standing rules, until
+        its customer's next request, nor one go uncapped when usage/NAME.toml is deleted);
+        and (with `idle_seconds`) stop those unused that long. Returns the names stopped or
+        restarted."""
         try:
             allowed = {n: c for n, c in self.roster.all().items() if not c.disabled}
         except (HostedError, r.LoginError):
@@ -685,7 +701,7 @@ class Gateway:
             customer = allowed.get(name)
             if customer is None:
                 stopped += [name] if self.instances.stop(name) else []
-            elif self.instances.live_allowed(name) not in (None, customer.live_allowed):
+            elif self.instances.stale(customer):
                 try:
                     self.instances.ensure(customer)
                 except HostedError:
