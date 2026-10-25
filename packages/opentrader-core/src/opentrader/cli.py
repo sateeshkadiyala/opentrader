@@ -851,6 +851,9 @@ def connect_oauth(
     except KeychainUnavailableError as exc:
         print(f"error: {exc}; the sign-in is saved there", file=sys.stderr)
         return 1
+    if not (1 if paste else 0) <= port <= 65535:  # 0, any free port: for tests, unregistered
+        print(f"error: --oauth-port must be 1 to 65535, not {port}", file=sys.stderr)
+        return 2
     mode = ref_mode(parsed)
     flows = oauth.Flows()
     callback = None
@@ -859,7 +862,7 @@ def connect_oauth(
             callback = oauth.LoopbackCallback(port)
         except OSError as exc:
             print(
-                f"error: can't listen on 127.0.0.1:{port} ({exc.strerror}); try --paste",
+                f"error: can't listen on 127.0.0.1:{port} ({exc.strerror or exc}); try --paste",
                 file=sys.stderr,
             )
             return 1
@@ -875,6 +878,8 @@ def connect_oauth(
             live_enabled=live_enabled(str(parsed), journal_path),
         )
     except oauth.OAuthError as exc:
+        if callback is not None:
+            callback.close()
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"Connecting {desc.title} as {parsed} ({mode}). Sign in and allow access at:\n")
@@ -887,7 +892,8 @@ def connect_oauth(
             print("\ncancelled; nothing was saved")
             return 1
         code, state = oauth.code_from(pasted)
-        state = state or flows.only()  # the code alone, as the user copied it: this sign-in's
+        if oauth.is_bare_code(pasted):
+            state = flows.only()  # the code alone, as the user copied it: this sign-in's
         got = {"code": code, "state": state}
     else:
         if open_browser is None:
@@ -900,7 +906,7 @@ def connect_oauth(
             pass
         print(f"Waiting up to {oauth.FLOW_SECONDS // 60} minutes for the browser (Ctrl-C stops).")
         try:
-            got = callback.wait()
+            got = callback.wait(flows.only())
         except KeyboardInterrupt:
             print("\ncancelled; nothing was saved")
             return 1

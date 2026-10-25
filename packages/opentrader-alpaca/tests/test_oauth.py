@@ -1,5 +1,6 @@
 """Connect with Alpaca: OAuth end to end against the fake, with no network."""
 
+import socket
 import threading
 import urllib.parse
 
@@ -327,3 +328,76 @@ def test_on_a_server_alpaca_comes_back_to_the_public_url(tmp_path, fake, memory_
     assert done.status == 200 and "Connected alpaca:paper" in done.body
     page = web.handle("GET", "/settings/connectors", host, b"", "127.0.0.1")
     assert page.status == 303  # to the sign-in page
+
+
+def test_the_local_listener_waits_for_this_sign_ins_state():
+    callback = oauth.LoopbackCallback(0)
+    got: list = []
+    waiting = threading.Thread(target=lambda: got.append(callback.wait("st8")))
+    waiting.start()
+    port = callback._server.socket.getsockname()[1]
+    # an idle connection (a browser's preconnect) doesn't hold up the real redirect
+    idle = socket.create_connection(("127.0.0.1", port))
+    try:
+        # any page can send a request here; one without this sign-in's state doesn't end it
+        stray = httpx.get(f"{callback.redirect_uri}?code=evil&state=other", trust_env=False)
+        assert stray.status_code == 400
+        assert httpx.get(f"{callback.redirect_uri}?code=evil", trust_env=False).status_code == 400
+        odd = httpx.get(f"{callback.redirect_uri}?code=evil&state=%C3%A9", trust_env=False)
+        assert odd.status_code == 400
+        done = httpx.get(f"{callback.redirect_uri}?code=good&state=st8", trust_env=False)
+        assert done.status_code == 200
+    finally:
+        idle.close()
+    waiting.join(10)
+    assert got == [{"code": "good", "state": "st8"}]
+
+
+def test_the_local_listener_takes_no_port_in_use():
+    callback = oauth.LoopbackCallback(0)
+    try:
+        sock = callback._server.socket
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 0
+        assert sock.getsockname()[0] == "127.0.0.1"
+        with pytest.raises(OSError):
+            oauth.LoopbackCallback(sock.getsockname()[1])
+    finally:
+        callback.close()
+
+
+def test_a_pasted_address_must_bring_its_state_back(monkeypatch, capsys, fake, memory_keychain):
+    def paste(prompt=""):
+        out = capsys.readouterr().out
+        url = next(w for w in out.split() if w.startswith("https://app.alpaca.markets/"))
+        code = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(fake.grant(url)).query))["code"]
+        return f"http://127.0.0.1:8701/callback?code={code}"  # the state left off
+
+    monkeypatch.setattr("builtins.input", paste)
+    assert cli.main(["connect", "alpaca:paper", "--oauth", "--paste", "--journal", ""]) == 1
+    assert "isn't one this opentrader started" in capsys.readouterr().err
+    assert memory_keychain.saved == {}
+    assert oauth.is_bare_code("C0DE") and not oauth.is_bare_code("x?code=C0DE")
+
+
+def test_a_port_out_of_range_is_an_error_not_a_crash(capsys, fake, memory_keychain):
+    assert cli.connect_oauth("alpaca:paper", "", port=70000) == 2
+    assert "--oauth-port must be 1 to 65535" in capsys.readouterr().err
+    assert cli.connect_oauth("alpaca:paper", "", paste=True, port=0) == 2
+    assert memory_keychain.saved == {}
+
+
+def test_settings_drops_a_sign_in_link_once_it_is_over(tmp_path, fake, memory_keychain):
+    web = web_app(tmp_path)
+    clock = web.connectors.flows.clock
+    old, _ = web.connectors.start("alpaca:paper", REDIRECT)
+    assert web.connectors.url_for(old)
+    clock.t += oauth.FLOW_SECONDS
+    page = web.handle("GET", f"/settings/connectors?go={old}", {**HOST, **COOKIE})
+    assert "Continue to Alpaca" not in page.body
+    new, _ = web.connectors.start("alpaca:paper", REDIRECT)
+    assert list(web.connectors._urls) == [new]  # a sign-in never finished isn't kept
+
+
+def test_a_refused_sign_in_names_the_account_it_was_for(fake):
+    check = AlpacaConnector().validate({"oauth_token": "revoked"}, "paper", account="swing")
+    assert not check.ok and "alpaca:swing" in check.error and "default" not in check.error

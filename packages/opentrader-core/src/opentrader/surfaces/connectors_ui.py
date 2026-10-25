@@ -104,10 +104,17 @@ class ConnectorsPanel:
             return None, f"Not connected: {exc}."
         state = url_state(url)
         with self._lock:
+            # only sign-ins still under way: one never finished doesn't stay forever
+            self._urls = {s: u for s, u in self._urls.items() if self.flows.peek(s)}
             self._urls[state] = url
         return state, ""
 
     def url_for(self, state: str) -> str | None:
+        """The broker's sign-in address for a sign-in still under way; None once it's over."""
+        if self.flows.peek(state) is None:
+            with self._lock:
+                self._urls.pop(state, None)
+            return None
         with self._lock:
             return self._urls.get(state)
 

@@ -786,7 +786,7 @@ class AlpacaConnector:
         self, credentials: Mapping[str, str], mode: Mode, **context: Any
     ) -> ValidationResult:
         try:
-            adapter = self.open(credentials, mode)
+            adapter = self.open(credentials, mode, account=context.get("account"))
             raw = adapter._request(adapter._trading, "GET", "/v2/account")
         except Exception as exc:
             return ValidationResult(ok=False, error=f"{type(exc).__name__}: {exc}")

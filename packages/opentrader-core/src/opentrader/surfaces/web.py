@@ -1248,8 +1248,8 @@ class WebApp:
             )
         parts.append(
             '<p class="muted">Connect with Alpaca signs you in at Alpaca: no API keys to copy, '
-            "and the agent never sees the sign-in. Paper accounts only from here; a live "
-            "account needs <code>opentrader live enable</code> in a terminal first.</p>"
+            "and the agent never sees the sign-in. A live account signs in here only once "
+            "<code>opentrader live enable</code> is on for it, from a terminal.</p>"
         )
         return "Connectors", "\n".join(parts)
 

@@ -5,8 +5,8 @@ once: `OPENTRADER_<CONNECTOR>_OAUTH_CLIENT_ID` and `..._OAUTH_CLIENT_SECRET`, or
 `opentrader connect <connector> --oauth-app` to the keychain or the secrets file (as
 `<connector>:oauth-app:client_id` and `client_secret`). A user then signs in at the broker:
 the authorization code flow, with a one-time `state` checked on the way back (a sign-in is
-good for 10 minutes, as the broker's code is). The code is exchanged for an access token,
-checked with one real call, and saved in the same store as keys, as
+good for 10 minutes; Alpaca only calls its code "temporary"). The code is exchanged for an
+access token, checked with one real call, and saved in the same store as keys, as
 `<connector>:<account>:oauth_token`, replacing that account's saved keys; `resolve_credentials`
 then hands it to the connector as `oauth_token`. `opentrader disconnect` deletes it.
 
@@ -27,7 +27,8 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer, ThreadingMixIn
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -44,7 +45,7 @@ from .descriptor import Connector, Mode
 from .registry import ConnectorRef
 
 APP_ACCOUNT = "oauth-app"
-FLOW_SECONDS = 600  # an authorization code lasts 10 minutes at Alpaca
+FLOW_SECONDS = 600  # from Connect to the code coming back; the code itself is short-lived
 CALLBACK_PATH = "/callback"
 DEFAULT_PORT = 8701  # the CLI's local callback, http://127.0.0.1:8701/callback
 
@@ -236,51 +237,96 @@ def forget_token(connector: str, account: str | None, *, backend: Any | None = N
     return True
 
 
+def is_bare_code(pasted: str) -> bool:
+    """Whether the user pasted the code alone, not an address. An address must bring its
+    own `state` back: one without it is never taken as this sign-in's."""
+    text = pasted.strip()
+    return "?" not in text and "=" not in text
+
+
 def code_from(pasted: str) -> tuple[str, str]:
     """(code, state) from what the user pasted: the address the browser landed on, or the
     code alone (then the state is unknown, and "" is returned for it)."""
     text = pasted.strip()
-    if "?" not in text and "=" not in text:
+    if is_bare_code(text):
         return text, ""
     query = {k: v[-1] for k, v in parse_qs(urlsplit(text).query).items()}
     return query.get("code", ""), query.get("state", "")
 
 
+class _LoopbackServer(ThreadingMixIn, TCPServer):
+    # no SO_REUSEADDR: on Windows it lets a second listener take a port that is in use, and
+    # the code would go to whichever one the system picks
+    allow_reuse_address = False
+    daemon_threads = True
+
+
 class LoopbackCallback:
-    """The CLI's redirect: one request to http://127.0.0.1:<port>/callback, then done."""
+    """The CLI's redirect: http://127.0.0.1:<port>/callback, done at the first request that
+    brings back this sign-in's `state`. Any other request (a page that knows the port, a
+    browser's idle preconnect) is answered or dropped without ending the wait."""
 
     def __init__(self, port: int = DEFAULT_PORT) -> None:
         got: dict[str, str] = {}
         done = threading.Event()
+        lock = threading.Lock()
+        self._expect = ""
+
+        outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 30  # a connection that sends nothing is closed, not waited on
+
             def do_GET(self) -> None:  # noqa: N802
                 url = urlsplit(self.path)
                 if url.path != CALLBACK_PATH:
                     self.send_error(404)
                     return
-                got.update({k: v[-1] for k, v in parse_qs(url.query).items()})
-                body = b"<p>Done. You can close this tab and go back to the terminal.</p>"
-                self.send_response(200)
+                query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+                with lock:
+                    ours = (
+                        not done.is_set()
+                        and bool(outer._expect)
+                        and secrets.compare_digest(
+                            query.get("state", "").encode(), outer._expect.encode()
+                        )
+                    )
+                    if ours:
+                        got.update(query)
+                if not ours:
+                    self._say(400, b"<p>That isn't the sign-in this terminal is waiting for.</p>")
+                    return
+                self._say(200, b"<p>Done. You can close this tab and go back to the terminal.</p>")
+                done.set()
+
+            def _say(self, status: int, body: bytes) -> None:
+                self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
-                done.set()
 
             def log_message(self, *args: Any) -> None:  # the query holds the code
                 pass
 
-        self._server = HTTPServer(("127.0.0.1", port), Handler)
-        self.redirect_uri = f"http://127.0.0.1:{self._server.server_port}{CALLBACK_PATH}"
+        self._server = _LoopbackServer(("127.0.0.1", port), Handler)
+        self.redirect_uri = f"http://127.0.0.1:{self._server.server_address[1]}{CALLBACK_PATH}"
         self._got, self._done = got, done
 
-    def wait(self, timeout: float = FLOW_SECONDS) -> dict[str, str] | None:
+    def wait(self, state: str, timeout: float = FLOW_SECONDS) -> dict[str, str] | None:
+        """What came back for `state` (the sign-in begun for this redirect), or None."""
+        self._expect = state
         thread = threading.Thread(target=self._serve, args=(timeout,), daemon=True)
         thread.start()
-        self._done.wait(timeout)
-        self._server.server_close()
+        try:
+            self._done.wait(timeout)
+        finally:
+            self._server.server_close()
         return dict(self._got) if self._done.is_set() else None
+
+    def close(self) -> None:
+        self._server.server_close()
 
     def _serve(self, timeout: float) -> None:
         self._server.timeout = 1.0
