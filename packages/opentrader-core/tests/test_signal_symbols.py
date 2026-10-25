@@ -508,5 +508,5 @@ def test_the_signal_command_takes_pairs_and_contracts(capsys, tmp_path):
 
 def test_a_signal_run_is_told_not_to_chase():
     prompt = signal_prompt(manual_signal("s1", "AMD", Side.BUY, NOW, entry=D(150)))
-    assert "get_quote" in prompt and "don't chase" in prompt
+    assert "get_quote" in prompt and "Don't chase" in prompt and "within 3%" in prompt
     assert "rationale" in prompt
