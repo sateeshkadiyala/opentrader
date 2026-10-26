@@ -1,6 +1,6 @@
 [project]
-name = "opentrader"
-version = "0.0.1"
+name = "opentrader-core"
+version = "0.1.0"
 description = "An agent harness for traders: one assistant across brokers, data and signals, behind a risk gate."
 readme = "README.md"
 license = "Apache-2.0"

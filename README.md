@@ -11,10 +11,13 @@ trading is off until you turn it on for one account ([Live trading](#live-tradin
 ## Try it
 
 ```shell
-uv sync                             # installs opentrader and every connector
+uv tool install opentrader          # or: pipx install opentrader (every connector included)
 export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY with --model openai:<model>
-uv run opentrader chat              # default model: anthropic:claude-sonnet-5-5
+opentrader chat                     # default model: anthropic:claude-sonnet-5-5
 ```
+
+From a clone of this repository, `uv sync` installs the same, and every command below runs
+as `uv run opentrader ...`.
 
 Before trading, `uv run opentrader doctor` checks each piece with one real call: the risk
 file, the keychain, the journal, the broker account, a quote (and how old it is) and the
@@ -1523,7 +1526,7 @@ checks and how to write your own.
 A connector is a Python package that exposes a class through the `opentrader.connectors` entry
 point; [`packages/opentrader-yfinance`](packages/opentrader-yfinance) is a small example. Every
 adapter must pass the shared contract tests in `opentrader.testing`
-(`pip install "opentrader[testing]"`):
+(`pip install "opentrader-core[testing]"`):
 
 ```python
 from decimal import Decimal

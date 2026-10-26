@@ -16,6 +16,7 @@ resolution-markers = [
 members = [
     "opentrader",
     "opentrader-alpaca",
+    "opentrader-core",
     "opentrader-discord",
     "opentrader-evals",
     "opentrader-hosted",
@@ -1192,7 +1193,49 @@ wheels = [
 
 [[package]]
 name = "opentrader"
-version = "0.0.1"
+version = "0.1.0"
+source = { editable = "packages/opentrader" }
+dependencies = [
+    { name = "opentrader-alpaca" },
+    { name = "opentrader-core" },
+    { name = "opentrader-discord" },
+    { name = "opentrader-ibkr" },
+    { name = "opentrader-schwab" },
+    { name = "opentrader-slack" },
+    { name = "opentrader-telegram" },
+    { name = "opentrader-yfinance" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "opentrader-alpaca", editable = "packages/opentrader-alpaca" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
+    { name = "opentrader-discord", editable = "packages/opentrader-discord" },
+    { name = "opentrader-ibkr", editable = "packages/opentrader-ibkr" },
+    { name = "opentrader-schwab", editable = "packages/opentrader-schwab" },
+    { name = "opentrader-slack", editable = "packages/opentrader-slack" },
+    { name = "opentrader-telegram", editable = "packages/opentrader-telegram" },
+    { name = "opentrader-yfinance", editable = "packages/opentrader-yfinance" },
+]
+
+[[package]]
+name = "opentrader-alpaca"
+version = "0.1.0"
+source = { editable = "packages/opentrader-alpaca" }
+dependencies = [
+    { name = "httpx" },
+    { name = "opentrader-core" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.27" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
+]
+
+[[package]]
+name = "opentrader-core"
+version = "0.1.0"
 source = { editable = "packages/opentrader-core" }
 dependencies = [
     { name = "aisuite", extra = ["anthropic", "mcp", "openai"] },
@@ -1219,116 +1262,101 @@ requires-dist = [
 provides-extras = ["testing", "keyring"]
 
 [[package]]
-name = "opentrader-alpaca"
-version = "0.0.1"
-source = { editable = "packages/opentrader-alpaca" }
-dependencies = [
-    { name = "httpx" },
-    { name = "opentrader" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "httpx", specifier = ">=0.27" },
-    { name = "opentrader", editable = "packages/opentrader-core" },
-]
-
-[[package]]
 name = "opentrader-discord"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-discord" }
 dependencies = [
     { name = "httpx" },
-    { name = "opentrader" },
+    { name = "opentrader-core" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
-    { name = "opentrader", editable = "packages/opentrader-core" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
 ]
 
 [[package]]
 name = "opentrader-evals"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-evals" }
 dependencies = [
-    { name = "opentrader" },
+    { name = "opentrader-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "opentrader", editable = "packages/opentrader-core" }]
+requires-dist = [{ name = "opentrader-core", editable = "packages/opentrader-core" }]
 
 [[package]]
 name = "opentrader-hosted"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-hosted" }
 dependencies = [
-    { name = "opentrader" },
+    { name = "opentrader-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "opentrader", editable = "packages/opentrader-core" }]
+requires-dist = [{ name = "opentrader-core", editable = "packages/opentrader-core" }]
 
 [[package]]
 name = "opentrader-ibkr"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-ibkr" }
 dependencies = [
     { name = "ib-async" },
-    { name = "opentrader" },
+    { name = "opentrader-core" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "ib-async", specifier = ">=2.0" },
-    { name = "opentrader", editable = "packages/opentrader-core" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
 ]
 
 [[package]]
 name = "opentrader-schwab"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-schwab" }
 dependencies = [
     { name = "httpx" },
-    { name = "opentrader" },
+    { name = "opentrader-core" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
-    { name = "opentrader", editable = "packages/opentrader-core" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
 ]
 
 [[package]]
 name = "opentrader-slack"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-slack" }
 dependencies = [
     { name = "httpx" },
-    { name = "opentrader" },
+    { name = "opentrader-core" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
-    { name = "opentrader", editable = "packages/opentrader-core" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
 ]
 
 [[package]]
 name = "opentrader-telegram"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-telegram" }
 dependencies = [
     { name = "httpx" },
-    { name = "opentrader" },
+    { name = "opentrader-core" },
     { name = "telethon" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
-    { name = "opentrader", editable = "packages/opentrader-core" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
     { name = "telethon", specifier = ">=1.36" },
 ]
 
@@ -1339,6 +1367,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "opentrader" },
     { name = "opentrader-alpaca" },
+    { name = "opentrader-core" },
     { name = "opentrader-discord" },
     { name = "opentrader-evals" },
     { name = "opentrader-hosted" },
@@ -1357,8 +1386,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "opentrader", editable = "packages/opentrader-core" },
+    { name = "opentrader", editable = "packages/opentrader" },
     { name = "opentrader-alpaca", editable = "packages/opentrader-alpaca" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
     { name = "opentrader-discord", editable = "packages/opentrader-discord" },
     { name = "opentrader-evals", editable = "packages/opentrader-evals" },
     { name = "opentrader-hosted", editable = "packages/opentrader-hosted" },
@@ -1377,16 +1407,16 @@ dev = [
 
 [[package]]
 name = "opentrader-yfinance"
-version = "0.0.1"
+version = "0.1.0"
 source = { editable = "packages/opentrader-yfinance" }
 dependencies = [
-    { name = "opentrader" },
+    { name = "opentrader-core" },
     { name = "yfinance" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "opentrader", editable = "packages/opentrader-core" },
+    { name = "opentrader-core", editable = "packages/opentrader-core" },
     { name = "yfinance", specifier = ">=0.2.50" },
 ]
 

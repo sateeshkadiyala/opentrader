@@ -1,17 +1,17 @@
 [project]
 name = "opentrader-ibkr"
-version = "0.0.1"
+version = "0.1.0"
 description = "Interactive Brokers paper and live trading for opentrader, through TWS or IB Gateway."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["opentrader", "ib_async>=2.0"]
+dependencies = ["opentrader-core==0.1.0", "ib_async>=2.0"]
 
 [project.entry-points."opentrader.connectors"]
 ibkr = "opentrader_ibkr:IbkrConnector"
 
 [tool.uv.sources]
-opentrader = { workspace = true }
+opentrader-core = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]

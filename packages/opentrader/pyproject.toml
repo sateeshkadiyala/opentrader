@@ -1,0 +1,44 @@
+[project]
+name = "opentrader"
+version = "0.1.0"
+description = "An agent harness for traders: one assistant across brokers, data and signals, behind a risk gate."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+# Everything a trader needs in one install: the core and every connector. The server-side
+# packages (opentrader-hosted) and the evals stay separate.
+dependencies = [
+    "opentrader-core==0.1.0",
+    "opentrader-alpaca==0.1.0",
+    "opentrader-discord==0.1.0",
+    "opentrader-ibkr==0.1.0",
+    "opentrader-schwab==0.1.0",
+    "opentrader-slack==0.1.0",
+    "opentrader-telegram==0.1.0",
+    "opentrader-yfinance==0.1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/sateeshkadiyala/opentrader"
+
+# Declared here as well as in opentrader-core: `uv tool install` and `pipx install` only put
+# the installed package's own commands on the PATH.
+[project.scripts]
+opentrader = "opentrader.cli:main"
+
+[tool.uv.sources]
+opentrader-core = { workspace = true }
+opentrader-alpaca = { workspace = true }
+opentrader-discord = { workspace = true }
+opentrader-ibkr = { workspace = true }
+opentrader-schwab = { workspace = true }
+opentrader-slack = { workspace = true }
+opentrader-telegram = { workspace = true }
+opentrader-yfinance = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true  # no code of its own: the code is in opentrader-core

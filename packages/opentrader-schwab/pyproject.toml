@@ -1,17 +1,17 @@
 [project]
 name = "opentrader-schwab"
-version = "0.0.1"
+version = "0.1.0"
 description = "Charles Schwab for opentrader: live US stock trading through Schwab's Trader API."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["opentrader", "httpx>=0.27"]
+dependencies = ["opentrader-core==0.1.0", "httpx>=0.27"]
 
 [project.entry-points."opentrader.connectors"]
 schwab = "opentrader_schwab:SchwabConnector"
 
 [tool.uv.sources]
-opentrader = { workspace = true }
+opentrader-core = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]
