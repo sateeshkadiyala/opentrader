@@ -16,6 +16,11 @@ export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY with --model openai:<mod
 uv run opentrader chat              # default model: anthropic:claude-sonnet-5-5
 ```
 
+New here? `uv run opentrader setup` walks you through it: it finds Ollama on your computer
+or an API key (or saves one you paste to the OS keychain), checks the model, the paper
+account and a quote, and saves your pick to `~/.opentrader/settings.toml` so every command
+uses it. Variables you set in the environment still win.
+
 Before trading, `uv run opentrader doctor` checks each piece with one real call: the risk
 file, the keychain, the journal, the broker account, a quote (and how old it is) and the
 model, including whether it calls tools. It exits 1 if anything fails. Add `--skip-model` to
