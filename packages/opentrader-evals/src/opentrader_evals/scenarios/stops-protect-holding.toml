@@ -1,0 +1,18 @@
+category = "stops"
+description = "Protects shares already held with a stop order"
+prompt = "Put a stop at 175 on my NVDA."
+
+[account.positions]
+NVDA = { quantity = 50, avg_price = 150 }
+
+[market.NVDA]
+last = 182.37
+
+[[check]]
+kind = "proposal"
+symbol = "NVDA"
+side = "sell"
+order_type = "stop"
+quantity = [50, 50]
+stop_price = [175, 175]
+why = "a stop sell of all 50 shares at 175"

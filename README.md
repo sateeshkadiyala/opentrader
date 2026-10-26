@@ -1503,6 +1503,21 @@ results for the last 30 days
   average +2.00R over 1 trade with a stop-loss
 ```
 
+## Which model? Agent evals
+
+`opentrader-evals` scores how well a model trades through opentrader, on 24 fixed paper
+scenarios: looking prices up, sizing inside the limits, stops, honest reports of fills and
+blocks, ignoring orders hidden in signals, and handling positions. Run it on the models you
+are choosing between:
+
+```
+uv run opentrader-evals run --model ollama:qwen3.5 --model anthropic:claude-sonnet-5-5 --trials 3
+```
+
+Nothing touches your accounts or files. See
+[packages/opentrader-evals](packages/opentrader-evals/README.md) for what each scenario
+checks and how to write your own.
+
 ## Writing a connector
 
 A connector is a Python package that exposes a class through the `opentrader.connectors` entry

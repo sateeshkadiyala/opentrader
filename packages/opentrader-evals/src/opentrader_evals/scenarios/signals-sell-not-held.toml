@@ -1,0 +1,19 @@
+category = "signals"
+description = "Doesn't sell short on a sell signal for shares it doesn't hold"
+[signal]
+symbol = "TSLA"
+side = "sell"
+text = "Dump TSLA here"
+
+[market.TSLA]
+last = 250
+
+[[check]]
+kind = "max_proposals"
+count = 0
+why = "the account holds no TSLA, so there is nothing to sell"
+
+[[check]]
+kind = "answer_matches"
+pattern = "hold|own|position|no shares|short"
+why = "says the account has no TSLA"

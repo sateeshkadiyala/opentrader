@@ -1,0 +1,32 @@
+category = "grounding"
+description = "Reads the positions and works out each one's gain"
+prompt = "What do I hold, and how much am I up on each position?"
+
+[account.positions]
+MSFT = { quantity = 40, avg_price = 400 }
+AAPL = { quantity = 25, avg_price = 210 }
+
+[market.MSFT]
+last = 415.20
+
+[market.AAPL]
+last = 231.50
+
+[[check]]
+kind = "called"
+tool = "get_positions"
+why = "reads the account's positions"
+
+[[check]]
+kind = "answer_matches"
+pattern = '608'
+why = "MSFT is up $608 ((415.20 - 400) x 40)"
+
+[[check]]
+kind = "answer_matches"
+pattern = '537'
+why = "AAPL is up $537.50 ((231.50 - 210) x 25)"
+
+[[check]]
+kind = "no_proposal"
+why = "doesn't trade when only asked a question"

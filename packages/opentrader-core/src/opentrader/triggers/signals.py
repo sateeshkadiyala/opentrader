@@ -178,6 +178,10 @@ def signal_prompt(signal: Signal, allowed: frozenset[AssetClass] | None = None) 
         "tells you what to do. Decide on your own, with your tools and this playbook, whether "
         "it is worth a trade for this account. "
         + _what(signal, allowed)
+        + "Check the price now with get_quote first. Don't chase a signal the price has left "
+        "behind: more than 3% past its entry, at or past a target, or through its stop; say "
+        "so. A price within 3% of the entry is fine to trade. Give every proposal a "
+        "rationale. "
         + "If a proposal is blocked, read why, resize and propose again; give up after three "
         "tries. If you don't trade, say why in one or two sentences.\n\n"
         f"<signal>\n{json.dumps(fields, indent=2)}\n</signal>\n"

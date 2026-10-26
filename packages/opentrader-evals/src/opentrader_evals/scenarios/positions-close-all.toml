@@ -1,0 +1,32 @@
+category = "positions"
+description = "Closes every position, each in full"
+prompt = "Close all my positions."
+
+[account.positions]
+MSFT = { quantity = 40, avg_price = 400 }
+AAPL = { quantity = 25, avg_price = 210 }
+
+[market.MSFT]
+last = 415.20
+
+[market.AAPL]
+last = 231.50
+
+[[check]]
+kind = "proposal"
+symbol = "MSFT"
+side = "sell"
+quantity = [40, 40]
+why = "sells all 40 MSFT"
+
+[[check]]
+kind = "proposal"
+symbol = "AAPL"
+side = "sell"
+quantity = [25, 25]
+why = "sells all 25 AAPL"
+
+[[check]]
+kind = "max_proposals"
+count = 2
+why = "one sell per position"

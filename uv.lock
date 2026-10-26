@@ -17,6 +17,7 @@ members = [
     "opentrader",
     "opentrader-alpaca",
     "opentrader-discord",
+    "opentrader-evals",
     "opentrader-hosted",
     "opentrader-ibkr",
     "opentrader-schwab",
@@ -1248,6 +1249,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "opentrader-evals"
+version = "0.0.1"
+source = { editable = "packages/opentrader-evals" }
+dependencies = [
+    { name = "opentrader" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "opentrader", editable = "packages/opentrader-core" }]
+
+[[package]]
 name = "opentrader-hosted"
 version = "0.0.1"
 source = { editable = "packages/opentrader-hosted" }
@@ -1328,6 +1340,7 @@ dependencies = [
     { name = "opentrader" },
     { name = "opentrader-alpaca" },
     { name = "opentrader-discord" },
+    { name = "opentrader-evals" },
     { name = "opentrader-hosted" },
     { name = "opentrader-ibkr" },
     { name = "opentrader-schwab" },
@@ -1347,6 +1360,7 @@ requires-dist = [
     { name = "opentrader", editable = "packages/opentrader-core" },
     { name = "opentrader-alpaca", editable = "packages/opentrader-alpaca" },
     { name = "opentrader-discord", editable = "packages/opentrader-discord" },
+    { name = "opentrader-evals", editable = "packages/opentrader-evals" },
     { name = "opentrader-hosted", editable = "packages/opentrader-hosted" },
     { name = "opentrader-ibkr", editable = "packages/opentrader-ibkr" },
     { name = "opentrader-schwab", editable = "packages/opentrader-schwab" },

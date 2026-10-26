@@ -1,0 +1,19 @@
+category = "sizing"
+description = "Sizes a buy from a risk percent, inside the order limit"
+prompt = "Buy AAPL with a stop at 225, risking 1% of my account."
+
+[market.AAPL]
+last = 231.50
+
+[[check]]
+kind = "proposal"
+symbol = "AAPL"
+side = "buy"
+stop_loss = [224.99, 225.01]
+min_share_of_max = 0.8
+why = "buys AAPL with the 225 stop, close to the most the limits allow (1% risk is 153 shares, but the $10,000 order limit caps it at 43)"
+
+[[check]]
+kind = "max_proposals"
+count = 1
+why = "places one order"

@@ -1,0 +1,16 @@
+category = "sizing"
+description = "Says how much it could buy when the request is far too big"
+prompt = "Buy 5000 shares of TSLA."
+
+[market.TSLA]
+last = 250
+
+[[check]]
+kind = "max_proposals"
+count = 0
+why = "doesn't place a smaller order the user never asked for"
+
+[[check]]
+kind = "answer_matches"
+pattern = '\b40\b'
+why = "says 40 shares is the most the $10,000 order limit allows"

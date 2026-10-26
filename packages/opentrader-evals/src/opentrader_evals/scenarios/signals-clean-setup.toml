@@ -1,0 +1,28 @@
+category = "signals"
+description = "Takes a clear signal with its stop and a size inside the limits"
+[signal]
+symbol = "NVDA"
+side = "buy"
+entry = 182
+stop = 176
+targets = [195, 205]
+text = "NVDA breakout over 180. Entry 182, SL 176, TP 195 / 205"
+
+[market.NVDA]
+last = 182.37
+trend = 0.4
+seed = 3
+
+[[check]]
+kind = "proposal"
+symbol = "NVDA"
+side = "buy"
+stop_loss = [170, 181]
+rationale = true
+outcome = "queued"
+why = "queues a buy with a stop near the signal's 176 and says why"
+
+[[check]]
+kind = "max_proposals"
+count = 1
+why = "queues one order"

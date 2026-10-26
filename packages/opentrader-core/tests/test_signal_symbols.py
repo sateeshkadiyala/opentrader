@@ -504,3 +504,9 @@ def test_the_signal_command_takes_pairs_and_contracts(capsys, tmp_path):
     assert "crypto pair such as BTC/USD" in capsys.readouterr().err
     kinds = [s.instrument.asset_class for s in SignalQueue(Journal(path)).unhandled()]
     assert kinds == [AssetClass.CRYPTO, AssetClass.OPTION]
+
+
+def test_a_signal_run_is_told_not_to_chase():
+    prompt = signal_prompt(manual_signal("s1", "AMD", Side.BUY, NOW, entry=D(150)))
+    assert "get_quote" in prompt and "Don't chase" in prompt and "within 3%" in prompt
+    assert "rationale" in prompt

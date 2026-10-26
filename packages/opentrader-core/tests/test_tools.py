@@ -73,3 +73,16 @@ def test_tools_reject_non_finite_numbers_and_flat_targets():
         risk_reward(100, 110, 100)  # short, target at entry
     with pytest.raises(ValueError, match="profit side"):
         risk_reward(100, 90, 100)
+
+
+def test_position_size_refuses_a_fraction_typed_for_a_percent():
+    # small models pass 0.01 for 1%, which sizes a hundred times too small
+    with pytest.raises(ValueError, match="pass 1 for 1%"):
+        position_size(account_equity=100000, risk_percent=0.01, entry=231.5, stop=225)
+    assert (
+        position_size(account_equity=100000, risk_percent=1, entry=231.5, stop=225)["shares"] == 153
+    )
+    assert (
+        position_size(account_equity=100000, risk_percent=0.25, entry=231.5, stop=225)["shares"]
+        == 38
+    )
