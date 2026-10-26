@@ -1,0 +1,141 @@
+# Playbooks, skills and desks
+
+## Playbooks and skills
+
+A **playbook** is a desk persona: instructions for one style of trading, the skills it uses,
+and risk limits that can only be tighter than yours. A **skill** is a `SKILL.md` file of
+instructions for one task. Only each skill's name and description go into the prompt; the
+agent loads the full text when a task calls for it.
+
+```shell
+opentrader playbooks                       # swing is built in
+opentrader skills                          # position-sizing and trade-plan are built in
+opentrader chat --playbook swing
+opentrader risk --playbook swing           # the limits as the playbook tightens them
+```
+
+Write your own in `~/.opentrader/skills/<name>/SKILL.md` and
+`~/.opentrader/playbooks/<name>/PLAYBOOK.md`; yours replace built-in ones with the same name.
+A skill is Markdown with front matter; other files in its folder can be read by the agent
+with `read_skill_file`:
+
+```markdown
+---
+name: earnings-check
+description: Check the earnings date before opening a position
+---
+
+Before proposing an entry, ...
+```
+
+A playbook adds optional keys; leave out `skills` or `tools` to allow them all:
+
+```markdown
+---
+name: dividends
+description: Long-term dividend stocks, bought slowly
+model: anthropic:claude-sonnet-5-5
+skills: [position-sizing]
+tools: [get_quote, get_bars, get_account, get_positions, position_size, propose_order]
+risk:
+  max_order_notional: 2000
+  symbols: [KO, PEP, JNJ, PG]
+---
+
+You help a dividend investor. Buy in small pieces, never chase a price ...
+```
+
+A standing rule can be limited to one playbook with `opentrader rules add --playbook swing`.
+
+### Sharing them as packs
+
+A pack is a .zip of playbooks, skills and desks, so a trader can hand theirs to someone else:
+
+```bash
+opentrader pack export my-swing --desk swing-desk --playbook breakout -o my-swing.zip
+opentrader pack show https://example.com/my-swing.zip     # what it holds; installs nothing
+opentrader pack install my-swing.zip                      # shows it again, then asks
+opentrader pack list
+opentrader pack remove my-swing
+```
+
+A desk brings its playbook, and a playbook the skills it names (built-in ones stay out:
+everyone has them). Nothing in a pack runs as code. A playbook's risk limits can only
+tighten yours, a skill is text the agent reads, and a desk's specialists only get read-only
+tools. Words can still steer the agent, so `show` lays out each item (risk limits, tools,
+models, files) and lists lines worth reading first: links, and anything that tries to
+override instructions or asks for keys.
+
+Before anything is written, a pack is checked:
+- It may hold only `pack.toml`, `playbooks/`, `skills/` and `desks/`.
+- Only text files (Markdown, text, CSV, JSON, TOML, YAML), with no links, hidden files or
+  paths that climb out.
+- At most 200 files and 2 MB.
+- Every item must load the way opentrader loads it.
+
+Links must be https. Installing never overwrites a playbook, skill or desk of yours unless
+you pass `--replace`; one with a built-in's name shadows it without touching it.
+`--replace` is permanent: what it installs over isn't kept. `~/.opentrader/packs.toml`
+records each file a pack put in, so `remove` takes out exactly those, and keeps any
+you changed or added since. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
+link to check a pack, install it, or remove one.
+
+## Desks
+
+A **desk** is a small team of agents. You talk to its **lead trader**, the only one that can
+propose orders. Before deciding, the lead can consult the desk's **specialists**, by default a
+researcher and a risk manager, each with its own model, instructions and read-only tools:
+
+```shell
+opentrader desks                          # swing-desk is built in
+opentrader chat --desk swing-desk
+opentrader doctor --desk swing-desk       # one call to each role's model
+```
+
+The lead gets one tool per role, `ask_researcher(question)` and `ask_risk(question)`. A
+consult runs that specialist as its own short agent loop with only its tools, and its answer
+comes back to the lead as the tool's result. Specialists never see your conversation, never
+get `propose_order`, `cancel_order` or any MCP tool, and can't consult each other. Every
+order still goes through the order gate: the risk checks, the reviewer, your approval and the
+live-trading safeguards are the same as without a desk.
+
+A desk is a TOML file in `~/.opentrader/desks/<name>.toml`; yours replace built-in ones with
+the same name:
+
+```toml
+description = "Swing trades with a researcher and a risk manager"
+playbook = "swing"                    # optional: applied as --playbook is, so it only tightens
+model = "anthropic:claude-sonnet-5-5" # optional: the lead's model (else the session's)
+
+[roles.researcher]
+model = "ollama:qwen3.5"              # optional: else the lead's model
+description = "Levels, trend and backtests for one symbol"   # optional: what the lead reads
+instructions = "You research one swing setup at a time from daily bars ..."
+tools = ["get_quote", "get_bars", "backtest", "load_skill", "read_skill_file"]
+
+[roles.risk]
+instructions = "You are the desk's risk manager. Read the account, positions and limits ..."
+tools = ["get_account", "get_positions", "get_orders", "get_risk_limits", "get_trade_results",
+         "position_size"]
+```
+
+A role's `tools` come from the read-only ones: `get_quote`, `get_bars`,
+`get_option_expirations`, `get_option_chain`, `get_account`, `get_positions`, `get_orders`,
+`get_risk_limits`, `get_trade_results`, `position_size`, `risk_reward`, `backtest`,
+`load_skill` and `read_skill_file`. A file that gives a role an order tool, an `ask_` tool or
+an MCP tool doesn't load, and `opentrader desks` says why. `--model` and `--playbook` on the
+command line win over the desk's own.
+
+Limits keep a desk from running away: at most 4 consults per message (or signal), 6 steps
+per consult, and 2 minutes per consult (5 for Ollama models). Every specialist's tokens count
+against the session's `--token-budget`. A specialist that fails or runs out of time returns a
+short error to the lead, which carries on without it. Its answer reaches the lead fenced as
+data, like the reviewer's inputs, since it may quote signals or tool text that strangers wrote.
+
+Each consult is in the journal as a `desk_consult` event (who was asked what, the answer, the
+tools it used, how long it took and its tokens). Orders proposed in a desk session carry the
+desk's name, and `opentrader report` (and the UI's Results page) adds a "by desk" breakdown.
+For unattended signals, set `desk = "swing-desk"` under `[signals]` in automation.toml; the
+desk's tickets still only wait in the inbox. In the web UI, pick a desk beside the model and
+playbook in the chat's header; each consult shows in the chat as a folded card with the role,
+the question, the answer and the tools it used.

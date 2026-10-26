@@ -9,4 +9,4 @@ it in the OS keychain. Add a `[[notify]]` entry with `ref = "slack:desk"` to aut
 and try it with `opentrader notify test slack:desk`.
 
 It only posts: there are no Approve buttons, so tickets are approved in the web UI or with
-`opentrader inbox approve`. See the main README's "Notifications" section.
+`opentrader inbox approve`. See "Notifications" in docs/signals.md.

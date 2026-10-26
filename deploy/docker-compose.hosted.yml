@@ -1,5 +1,5 @@
 # opentrader for several customers: the hosted gateway behind Caddy. Read "Hosting it for
-# several customers" in the README first. Customers are paper-only unless you opt one in.
+# several customers" in docs/self-hosting.md first. Customers are paper-only unless you opt one in.
 #
 #   cd deploy
 #   echo "OPENTRADER_DOMAIN=trade.example.com" > .env    # its DNS points at this server

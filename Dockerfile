@@ -1,5 +1,5 @@
 # opentrader's web UI on your own server, behind a TLS proxy. See "Run it on your own server"
-# in the README, and deploy/docker-compose.yml for Caddy in front.
+# in docs/self-hosting.md, and deploy/docker-compose.yml for Caddy in front.
 #
 #   docker build -t opentrader .
 #

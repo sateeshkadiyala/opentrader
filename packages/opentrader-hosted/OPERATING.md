@@ -76,7 +76,7 @@ on` is the switch that changes it, one customer at a time.
 - **Terms of service.** Your terms should say that opentrader makes no promise of returns,
   that the customer approves their own trades, and that trading carries risk.
 - **Costs.** The model key is shared, so set a cap in `usage.toml` for every customer (see the
-  main README, "Model usage and monthly caps"), or in `usage/NAME.toml` for one customer.
+  "Model usage and monthly caps" in docs/self-hosting.md), or in `usage/NAME.toml` for one customer.
   Adding or deleting a `usage/NAME.toml` restarts that customer's desk within a minute, on
   the file that applies now. Price the service so the cap covers the model, data and hosting.
 

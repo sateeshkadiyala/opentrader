@@ -11,5 +11,5 @@ Telegram groups and channels as trade signals for
   admin, and calls you forward to it. The bot also sends inbox tickets, with Approve and
   Decline buttons, and the morning brief to your private chat with it.
 
-`telegram-user` only reads. See the main README's "Discord and Telegram groups" and
-"Approving tickets on Telegram" sections for the setup.
+`telegram-user` only reads. See the "Discord and Telegram groups" and
+"Approving tickets on Telegram" sections of docs/signals.md for the setup.

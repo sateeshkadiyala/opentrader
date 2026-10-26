@@ -83,7 +83,7 @@ ever), and every live approval in the browser wants the customer's fresh two-fac
 Customers connect their own Alpaca account from **Settings, Connectors** through your OAuth
 app: register `https://<public URL>/settings/connectors/callback` as its redirect URI and give
 the gateway `OPENTRADER_ALPACA_OAUTH_CLIENT_ID` and `OPENTRADER_ALPACA_OAUTH_CLIENT_SECRET`
-(every instance gets them; see the main README). Every customer comes back to that same
+(every instance gets them; see docs/self-hosting.md). Every customer comes back to that same
 address, on a redirect from Alpaca that doesn't carry the gateway's SameSite=Strict cookie. So
 when a customer's own desk starts a sign-in, the gateway gives that browser a one-time cookie
 for its way back (SameSite=Lax, ten minutes, that sign-in's `state` only), and passes the

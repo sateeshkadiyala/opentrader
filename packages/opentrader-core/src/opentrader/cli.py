@@ -3544,7 +3544,7 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
     if config is None:
         return 2
     if not path.exists():
-        print(f"no automation file at {path}; see the README for an example")
+        print(f"no automation file at {path}; see docs/signals.md for an example")
         return 0
     s = config
     print(f"automation from {path}")
@@ -3609,7 +3609,7 @@ def add_alert(args: argparse.Namespace, journal_path: str | None) -> int:
     print("leave them empty):\n")
     print("  " + message_template(args.name, secret, args.side))
     print(f"\nand set the alert's webhook URL to your tunnel's address plus {WEBHOOK_PATH}.")
-    print("Then run `opentrader run --webhook 8765`; see the README for the tunnel.")
+    print("Then run `opentrader run --webhook 8765`; see docs/signals.md for the tunnel.")
     symbol = min(symbols) if symbols else "SPY"
     test = json.dumps(
         {
@@ -3836,7 +3836,7 @@ def notify_command(args: argparse.Namespace, journal_path: str | None) -> int:
     if config is None:
         return 2
     if not config.notifiers:
-        print(f"no [[notify]] destinations in {path}; see the README's Notifications section")
+        print(f"no [[notify]] destinations in {path}; see Notifications in docs/signals.md")
         return 0 if args.notify_command != "test" else 2
     if args.notify_command == "test":
         if args.ref and args.ref not in {n.ref for n in config.notifiers}:
@@ -4536,7 +4536,7 @@ def _ui_login_setup(folder: Path) -> int:
     print(f"Saved: {path} (0600) holds the password's hash; the two-factor secret is in")
     print(f"{login.kept_in}. That code is used up: sign in with the next one.")
     print("Start it with `opentrader ui --host 0.0.0.0 --tls-cert ... --tls-key ...`, or")
-    print("`--behind-proxy --public-url https://...` behind Caddy (see the README).")
+    print("`--behind-proxy --public-url https://...` behind Caddy (see docs/self-hosting.md).")
     return 0
 
 
