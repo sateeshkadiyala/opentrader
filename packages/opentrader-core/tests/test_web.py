@@ -10,6 +10,7 @@ import pytest
 from opentrader import cli
 from opentrader.builtin import PaperBroker
 from opentrader.core import Account, Instrument, OrderIntent, Position, Quote, Side
+from opentrader.core.paths import MODES_APPLY
 from opentrader.governance import OrderGate, RiskLimits
 from opentrader.governance.calendar import MARKET_TZ
 from opentrader.journal import Journal
@@ -2738,10 +2739,11 @@ def test_login_key_is_kept_private_and_stable(tmp_path):
     assert login_key(path) == (key, "")  # the next run: same key, nothing to say
     rotated, note = login_key(path, new=True)
     assert rotated != key and "new login key" in note and login_key(path)[0] == rotated
-    os.chmod(path, 0o644)  # readable by others: not used
-    loose, note = login_key(path)
-    assert loose != rotated and "read by others" in note
-    assert owner_only(path)
+    if MODES_APPLY:  # a POSIX file mode; Windows has none
+        os.chmod(path, 0o644)  # readable by others: not used
+        loose, note = login_key(path)
+        assert loose != rotated and "read by others" in note
+        assert owner_only(path)
     path.write_text("short")
     os.chmod(path, 0o600)
     assert "didn't hold a key" in login_key(path)[1]

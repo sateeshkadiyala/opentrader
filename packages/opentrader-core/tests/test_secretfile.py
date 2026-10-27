@@ -22,7 +22,7 @@ from opentrader.connectors import (
 from opentrader.connectors.credentials import _keyring, store_name
 from opentrader.connectors.secretfile import FileSecrets, SecretsFileError, secrets_path
 from opentrader.core import Port
-from opentrader.core.paths import home
+from opentrader.core.paths import MODES_APPLY, home
 from opentrader.testing import owner_only
 
 KEY = "k" * 32
@@ -115,6 +115,7 @@ def test_the_key_can_come_from_a_file(monkeypatch, tmp_path, isolated_home):
         require_keychain()
 
 
+@pytest.mark.skipif(not MODES_APPLY, reason="checks POSIX file modes; Windows has none")
 def test_a_key_file_anyone_can_read_is_refused(monkeypatch, tmp_path, isolated_home):
     monkeypatch.setenv("OPENTRADER_SECRETS", "file")
     monkeypatch.delenv("OPENTRADER_SECRETS_KEY", raising=False)
@@ -142,6 +143,7 @@ def test_doctor_fails_a_key_file_beside_the_secrets(monkeypatch, tmp_path, isola
         assert any("inside" in t for level, t in check.lines if level == "fail") is not ok
 
 
+@pytest.mark.skipif(not MODES_APPLY, reason="checks POSIX file modes; Windows has none")
 def test_a_secrets_file_others_can_read_is_refused(file_store, isolated_home):
     store_credentials(DESC, "main", {"api_key": "AK-123"})
     (isolated_home / "secrets.json").chmod(0o644)
@@ -230,6 +232,8 @@ def test_doctor_reports_the_secrets_file(file_store, tmp_path, isolated_home):
     assert any(t.startswith("secrets in the encrypted secrets file") for _, t in lines())
     store_credentials(DESC, "main", {"api_key": "AK-123"})
     assert any("1 entry" in t for level, t in lines() if level == "ok")
+    if not MODES_APPLY:
+        return  # the rest checks a POSIX file mode; Windows has none
     (isolated_home / "secrets.json").chmod(0o640)
     assert any("chmod 600" in t for level, t in lines() if level == "fail")
 

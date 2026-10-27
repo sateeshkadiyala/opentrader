@@ -1101,6 +1101,7 @@ def test_login_reset_deletes_it_and_every_session(
     assert memory_keychain.get_password("opentrader", TOTP_KEY) is None
 
 
+@pytest.mark.skipif(not MODES_APPLY, reason="checks POSIX file modes; Windows has none")
 def test_a_login_file_others_can_read_is_refused(isolated_home):
     path = isolated_home / LOGIN_FILE
     remote.save_login(path, remote.new_login("sam", PASSWORD, 0, "x"))
@@ -1143,6 +1144,8 @@ def test_doctor_checks_the_server_setup(monkeypatch, tmp_path, isolated_home, me
     assert any(t.startswith("ui login for sam") for t in oks)
     assert any(t.startswith("ui-login.json is ") for t in oks) and "public URL https://t.x" in oks
     assert not [t for level, t in lines if level == "fail" and "ui" in t]
+    if not MODES_APPLY:
+        return  # the rest checks a POSIX file mode; Windows has none
     (isolated_home / LOGIN_FILE).chmod(0o640)
     fails = [t for level, t in doctor_lines(tmp_path, server) if level == "fail"]
     assert any("ui-login.json is 0640; run `chmod 600" in t for t in fails)

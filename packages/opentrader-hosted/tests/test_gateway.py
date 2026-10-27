@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import stat
 import threading
 import urllib.parse
@@ -33,6 +34,11 @@ from opentrader.surfaces import remote
 from opentrader.surfaces.connectors_ui import CALLBACK
 from opentrader.surfaces.web import Snapshot, WebApp, WebServer
 from opentrader.testing import owner_only
+
+# The gateway runs each customer's desk behind a unix socket; Python on Windows has none.
+needs_unix_sockets = pytest.mark.skipif(
+    not hasattr(socket, "AF_UNIX"), reason="the gateway needs unix sockets; Windows has none"
+)
 
 PUBLIC = "https://hosted.example"
 HOST = "hosted.example"
@@ -256,6 +262,7 @@ def test_a_cross_site_setup_or_sign_in_is_refused(hosting):
 # -- signing in and reaching your own desk --------------------------------------------------
 
 
+@needs_unix_sockets
 def test_each_customer_reaches_their_own_desk_only(hosting):
     alice, bob = hosting.customer("alice"), hosting.customer("bob")
     assert hosting.spawned == []  # nothing runs before a sign-in
@@ -299,6 +306,7 @@ def test_a_bent_cookie_reaches_no_desk(hosting, bend):
     assert "bob" not in [n for n, _ in hosting.spawned]
 
 
+@needs_unix_sockets
 def test_the_browsers_own_x_opentrader_and_forwarded_headers_never_reach_a_desk(hosting):
     alice = hosting.customer("alice")
     bob = hosting.customer("bob")
@@ -334,6 +342,7 @@ def test_the_browsers_own_x_opentrader_and_forwarded_headers_never_reach_a_desk(
     assert a.split(".", 1)[1] not in json.dumps(hosting.seen)
 
 
+@needs_unix_sockets
 def test_only_the_proxy_may_connect_and_its_forwarded_address_counts(hosting):
     alice = hosting.customer("alice")
     a = cookie_of(hosting.sign_in("alice", alice))
@@ -376,6 +385,7 @@ def test_signing_in_to_your_own_desk_doesnt_clear_your_failed_tries(hosting):
     assert "Too many tries" in hosting.sign_in("bob", bob).body
 
 
+@needs_unix_sockets
 def test_sign_out_and_sign_out_everywhere(hosting):
     alice = hosting.customer("alice")
     a = cookie_of(hosting.sign_in("alice", alice))
@@ -392,6 +402,7 @@ def test_sign_out_and_sign_out_everywhere(hosting):
     assert where(hosting.req("GET", "/", a2)) == "/login"
 
 
+@needs_unix_sockets
 def test_a_disabled_customer_is_signed_out_and_their_desk_stopped(hosting):
     alice = hosting.customer("alice")
     a = cookie_of(hosting.sign_in("alice", alice))
@@ -407,6 +418,7 @@ def test_a_disabled_customer_is_signed_out_and_their_desk_stopped(hosting):
     assert hosting.sign_in("alice", alice).status == 303
 
 
+@needs_unix_sockets
 def test_hosted_desks_are_paper_only_unless_the_operator_allows_live(hosting):
     alice = hosting.customer("alice")
     a = cookie_of(hosting.sign_in("alice", alice))
@@ -419,6 +431,7 @@ def test_hosted_desks_are_paper_only_unless_the_operator_allows_live(hosting):
     assert hosting.desks["alice"].poll() is None
 
 
+@needs_unix_sockets
 def test_idle_desks_and_removed_customers_desks_are_stopped(hosting):
     alice, bob = hosting.customer("alice"), hosting.customer("bob")
     a = cookie_of(hosting.sign_in("alice", alice))
@@ -435,6 +448,7 @@ def test_idle_desks_and_removed_customers_desks_are_stopped(hosting):
     assert hosting.instances.running() == []
 
 
+@needs_unix_sockets
 def test_a_desk_made_paper_only_stops_trading_live_at_the_next_sweep(hosting):
     """Not at the customer's next request: their signal loop and standing rules run without
     one."""
@@ -451,6 +465,7 @@ def test_a_desk_made_paper_only_stops_trading_live_at_the_next_sweep(hosting):
     assert hosting.gateway.sweep() == []
 
 
+@needs_unix_sockets
 def test_a_desk_follows_its_usage_caps_file_and_is_never_left_uncapped(hosting):
     """A desk reads only the caps file it was started with, and a missing one is no caps:
     deleting usage/NAME.toml must put it on the shared usage.toml, not on none."""
@@ -471,6 +486,7 @@ def test_a_desk_follows_its_usage_caps_file_and_is_never_left_uncapped(hosting):
     assert len(hosting.spawned) == 3 and hosting.instances.running() == ["alice"]
 
 
+@needs_unix_sockets
 def test_an_idle_sweep_never_stops_a_desk_mid_request(hosting):
     alice = hosting.customer("alice")
     a = cookie_of(hosting.sign_in("alice", alice))
@@ -509,6 +525,7 @@ def _back_from_the_broker(hosting, state, nonce=None, code="the-code"):
     return hosting.req("GET", f"{CALLBACK}?code={code}&state={state}", raw_cookie=cookie)
 
 
+@needs_unix_sockets
 def test_connect_with_alpaca_comes_back_to_the_desk_that_started_it_only(hosting):
     alice, bob = hosting.customer("alice"), hosting.customer("bob")
     a = cookie_of(hosting.sign_in("alice", alice))
@@ -540,6 +557,7 @@ def test_connect_with_alpaca_comes_back_to_the_desk_that_started_it_only(hosting
     assert hosting.panels["alice"].finished == ["the-code"]
 
 
+@needs_unix_sockets
 def test_the_gateway_stops_every_desk_side_by_side(hosting):
     """A service manager kills what is left after its stop timeout: no desk waits its turn."""
     for name in ("alice", "bob", "carol"):
@@ -559,6 +577,7 @@ def test_the_gateway_stops_every_desk_side_by_side(hosting):
     assert len(stopped) == 3 and hosting.instances.running() == []
 
 
+@needs_unix_sockets
 def test_a_desk_that_cant_start_says_so_without_details(tmp_path, run_dir):
     h = Hosting(tmp_path, run_dir)
 
@@ -577,6 +596,7 @@ def test_a_desk_that_cant_start_says_so_without_details(tmp_path, run_dir):
     assert str(tmp_path) not in resp.body
 
 
+@needs_unix_sockets
 def test_the_sockets_folder_is_the_operators_alone(hosting):
     alice = hosting.customer("alice")
     hosting.req("GET", "/", cookie_of(hosting.sign_in("alice", alice)))
@@ -632,6 +652,7 @@ def test_a_negative_idle_time_is_refused(tmp_path, capsys):
     assert "--idle-minutes" in capsys.readouterr().err
 
 
+@needs_unix_sockets
 def test_the_real_ui_process_behind_the_gateway(tmp_path, run_dir):
     """`opentrader ui --gateway-socket`, started by the gateway as a real process."""
     import subprocess
