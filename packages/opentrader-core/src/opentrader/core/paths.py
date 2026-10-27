@@ -5,6 +5,7 @@ from `home()`, so a server or a container can keep them all on one volume (`/dat
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
@@ -17,3 +18,12 @@ MODES_APPLY = os.name == "posix"
 def home() -> Path:
     """Where opentrader keeps its files (env OPENTRADER_HOME, default ~/.opentrader)."""
     return Path(os.environ.get("OPENTRADER_HOME") or "~/.opentrader").expanduser()
+
+
+def open_no_follow(path: str | os.PathLike[str]) -> int:
+    """Open a file for reading, refusing a link (OSError) rather than following it. Windows
+    has no O_NOFOLLOW, so there the link is looked for first."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow and os.path.islink(path):
+        raise OSError(errno.ELOOP, "a link, not a file", str(path))
+    return os.open(path, os.O_RDONLY | nofollow)

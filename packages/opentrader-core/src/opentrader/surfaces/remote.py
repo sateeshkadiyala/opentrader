@@ -51,6 +51,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from ..core.paths import open_no_follow
+
 LOGIN_FILE = "ui-login.json"
 SESSIONS_FILE = "ui-sessions.json"
 TOTP_KEY = "ui:totp"  # its name in the secret store, under the service "opentrader"
@@ -223,9 +225,8 @@ def new_login(username: str, password: str, step: int, kept_in: str) -> Login:
 def read_private(path: Path) -> Any | None:
     """A JSON file only its owner can read and write; None when there's none. Raises
     LoginError for one others could read, a link, or one that isn't JSON."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = open_no_follow(path)
     except FileNotFoundError:
         return None
     except OSError as exc:

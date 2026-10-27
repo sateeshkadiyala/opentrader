@@ -78,7 +78,7 @@ from ..core.options import (
     resolve_instrument,
     underlying_of,
 )
-from ..core.paths import home
+from ..core.paths import home, open_no_follow
 from ..core.serialize import instrument_from_json, order_from_json
 from ..core.spreads import describe_intent, describe_legs, limit_words
 from ..desks.loader import DeskLibrary, load_desks
@@ -3461,9 +3461,8 @@ def login_key(path: Path, new: bool = False) -> tuple[str, str]:
 
 def _read_key(path: Path) -> tuple[str | None, str]:
     """The saved key, or None and why it can't be used ("" when there's no file)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = open_no_follow(path)
     except FileNotFoundError:
         return None, ""
     except OSError:

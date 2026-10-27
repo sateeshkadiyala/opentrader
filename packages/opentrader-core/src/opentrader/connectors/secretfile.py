@@ -32,7 +32,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..core.paths import MODES_APPLY, home
+from ..core.paths import MODES_APPLY, home, open_no_follow
 from .credentials import KeychainUnavailableError
 
 SECRETS_ENV = "OPENTRADER_SECRETS"  # file, keyring, or auto (unset)
@@ -152,9 +152,8 @@ class FileSecrets:
         return Fernet(_derived[cache])
 
     def _read(self) -> dict[str, Any] | None:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(self.path, flags)
+            fd = open_no_follow(self.path)
         except FileNotFoundError:
             return None
         except OSError as exc:
