@@ -32,6 +32,7 @@ from opentrader.journal import Journal
 from opentrader.surfaces import remote
 from opentrader.surfaces.connectors_ui import CALLBACK
 from opentrader.surfaces.web import Snapshot, WebApp, WebServer
+from opentrader.testing import owner_only
 
 PUBLIC = "https://hosted.example"
 HOST = "hosted.example"
@@ -230,7 +231,7 @@ def test_a_customer_sets_up_from_their_invite_once(hosting):
     assert where(ok) == "/login?ready=1"
     login = remote.load_login(home / remote.LOGIN_FILE)
     assert login.username == "alice"
-    assert stat.S_IMODE((home / "ui-login.json").stat().st_mode) == 0o600
+    assert owner_only(home / "ui-login.json")
     secret = key.replace(" ", "")
     assert hosting.layout.store("alice").get_password("opentrader", remote.TOTP_KEY) == secret
     assert secret not in (home / "secrets.json").read_text()  # encrypted under her key

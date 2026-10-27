@@ -123,9 +123,8 @@ def test_an_instance_gets_its_own_files_and_none_of_the_operators_keys(tmp_path)
     assert "OPENTRADER_PAPER_ONLY" not in layout.env(roster.get("alice"), (), operator)
     (layout.root / "usage").mkdir()
     (layout.root / "usage" / "alice.toml").write_text("")
-    assert layout.env(roster.get("alice"), (), operator)["OPENTRADER_USAGE"].endswith(
-        "usage/alice.toml"
-    )
+    usage = layout.env(roster.get("alice"), (), operator)["OPENTRADER_USAGE"]
+    assert Path(usage).parts[-2:] == ("usage", "alice.toml")
 
 
 def test_an_instance_gets_the_operators_oauth_app_for_connect_with_alpaca(tmp_path):
