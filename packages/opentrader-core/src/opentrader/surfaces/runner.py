@@ -210,6 +210,6 @@ def watch_parent(interval: float = 1.0) -> bool:
 
 def _end() -> None:
     """Stop the way Ctrl-C or `kill` would, so the loop's cleanup runs; then for sure."""
-    os.kill(os.getpid(), signal.SIGTERM)
+    signal.raise_signal(signal.SIGTERM)  # os.kill on Windows ends the process outright
     time.sleep(5)
     os._exit(1)

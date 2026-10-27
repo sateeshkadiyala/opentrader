@@ -61,7 +61,7 @@ def user_command(args: argparse.Namespace) -> int:
             print(f"No customers yet in {layout.root}. Add one with `opentrader-hosted user add`.")
             return 0
         for c in found.values():
-            running = "running" if socket_answers(layout.socket(c.name)) else "stopped"
+            running = "running" if _running(layout, c.name) else "stopped"
             trading = _trading(c.live_allowed)
             print(f"  {c.name:<20} {c.state:<9} {trading:<13} {running:<8} {c.created}")
         return 0
@@ -105,13 +105,22 @@ def user_command(args: argparse.Namespace) -> int:
     return 2
 
 
+def _running(layout: Layout, name: str) -> bool:
+    """Whether a customer's desk answers on its socket. One whose socket path is too long
+    can't have started, so it reads as stopped (the gateway says why when it starts it)."""
+    try:
+        return socket_answers(layout.socket(name))
+    except HostedError:
+        return False
+
+
 def _remove(layout: Layout, roster: Roster, name: str, args: argparse.Namespace) -> int:
     customer = roster.get(name)
     if customer is None:
         raise HostedError(f"no customer is called {name}")
     if not customer.disabled:
         roster.set(name, disabled=True)
-    if socket_answers(layout.socket(name)):
+    if _running(layout, name):
         print(f"{name} is disabled now, but their desk is still running. The gateway stops it")
         print("within a minute; run this again then.")
         return 1

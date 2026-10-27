@@ -34,7 +34,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync --all-packages
-      - run: uv run pytest -q
+      - run: uv run pytest -q -rfE --tb=short
 
   # The wheels a release would publish install cleanly on their own, with the command on PATH.
   package:

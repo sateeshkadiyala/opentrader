@@ -391,13 +391,12 @@ def test_run_says_when_the_model_passes_without_a_reason(monkeypatch, capsys, tm
 
 
 def test_kill_stops_run_through_its_cleanup(monkeypatch, tmp_path):
-    import os
     import signal
 
     from opentrader.triggers import runner
 
     def killed(self):
-        os.kill(os.getpid(), signal.SIGTERM)  # `kill`, or the UI ending (watch_parent)
+        signal.raise_signal(signal.SIGTERM)  # `kill`, or the UI ending (watch_parent)
         return []
 
     monkeypatch.setattr(runner.Automation, "run_once", killed)

@@ -224,3 +224,12 @@ def test_exec_runs_opentrader_as_the_customer(tmp_path, capsys, monkeypatch):
     assert "paper only" in capsys.readouterr().err
     assert cli.main(["exec", "bob", *root, "--", "doctor"]) == 1
     assert cli.main(["exec", "alice", *root]) == 2
+
+
+def test_a_socket_path_too_long_reads_as_stopped(tmp_path, capsys):
+    # macOS temp folders are deep: listing customers mustn't fail on a path no desk can use
+    root = ["--root", str(tmp_path / "r"), "--run-dir", str(tmp_path / ("d" * 120))]
+    assert cli.main(["user", "add", "alice", *root]) == 0
+    capsys.readouterr()
+    assert cli.main(["user", "list", *root]) == 0
+    assert "stopped" in capsys.readouterr().out
