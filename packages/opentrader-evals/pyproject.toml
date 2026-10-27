@@ -1,17 +1,17 @@
 [project]
 name = "opentrader-evals"
-version = "0.0.1"
+version = "0.1.0"
 description = "Scores how well a model trades through opentrader, on fixed paper scenarios."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["opentrader"]
+dependencies = ["opentrader-core==0.1.0"]
 
 [project.scripts]
 opentrader-evals = "opentrader_evals.cli:main"
 
 [tool.uv.sources]
-opentrader = { workspace = true }
+opentrader-core = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]

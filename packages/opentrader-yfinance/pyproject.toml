@@ -1,17 +1,17 @@
 [project]
 name = "opentrader-yfinance"
-version = "0.0.1"
+version = "0.1.0"
 description = "Yahoo Finance market data for opentrader, via the unofficial yfinance library. For personal and development use."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["opentrader", "yfinance>=0.2.50"]
+dependencies = ["opentrader-core==0.1.0", "yfinance>=0.2.50"]
 
 [project.entry-points."opentrader.connectors"]
 yfinance = "opentrader_yfinance:YFinanceConnector"
 
 [tool.uv.sources]
-opentrader = { workspace = true }
+opentrader-core = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]

@@ -71,6 +71,7 @@ from .core.paths import home
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from .desks import Consult, Consults, DeskConfig, DeskError, DeskLibrary, lead_prompt, load_desks
+from .firstrun import apply_settings, setup
 from .governance import (
     GATE_APPROVED,
     HARD_LIMITS,
@@ -139,6 +140,7 @@ from .runtime.engine import (
     TierPolicy,
     ToolRun,
 )
+from .surfaces.chat import explain_error, missing_key
 from .tools import BUILTIN_TOOLS, Tier, ToolRegistry, ToolSpec, tool
 from .triggers import (
     Agent,
@@ -174,6 +176,7 @@ DESK_HELP = (
     "and a risk manager (see `opentrader desks`)"
 )
 EXIT_WORDS = {"exit", "quit", ":q"}
+SETUP_INSTEAD = "run `opentrader setup` to pick another model"
 
 
 def halt_path() -> Path:
@@ -654,6 +657,9 @@ def chat(
     if playbook is not None:
         account += f" · {playbook.name} playbook"
     print(f"opentrader {__version__} · {model} · {feed} · {account} · type 'exit' to quit")
+    key = missing_key(model)
+    if key:
+        print(f"{key} is not set, so {model} can't answer: run `opentrader setup` to pick a model")
     if desk.team is not None:
         roles = ", ".join(f"{r.name} on {r.model or model}" for r in desk.team.roles)
         print(f"{desk.team.name} desk: you talk to the lead, who can ask its {roles}")
@@ -687,7 +693,7 @@ def chat(
         try:
             result = engine.run(session, text)
         except Exception as exc:  # keep the session alive on provider errors
-            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"error: {explain_error(exc, model, SETUP_INSTEAD)}", file=sys.stderr)
             continue
         if gate is not None:
             for order in gate.sync():
@@ -3538,7 +3544,7 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
     if config is None:
         return 2
     if not path.exists():
-        print(f"no automation file at {path}; see the README for an example")
+        print(f"no automation file at {path}; see docs/signals.md for an example")
         return 0
     s = config
     print(f"automation from {path}")
@@ -3603,7 +3609,7 @@ def add_alert(args: argparse.Namespace, journal_path: str | None) -> int:
     print("leave them empty):\n")
     print("  " + message_template(args.name, secret, args.side))
     print(f"\nand set the alert's webhook URL to your tunnel's address plus {WEBHOOK_PATH}.")
-    print("Then run `opentrader run --webhook 8765`; see the README for the tunnel.")
+    print("Then run `opentrader run --webhook 8765`; see docs/signals.md for the tunnel.")
     symbol = min(symbols) if symbols else "SPY"
     test = json.dumps(
         {
@@ -3830,7 +3836,7 @@ def notify_command(args: argparse.Namespace, journal_path: str | None) -> int:
     if config is None:
         return 2
     if not config.notifiers:
-        print(f"no [[notify]] destinations in {path}; see the README's Notifications section")
+        print(f"no [[notify]] destinations in {path}; see Notifications in docs/signals.md")
         return 0 if args.notify_command != "test" else 2
     if args.notify_command == "test":
         if args.ref and args.ref not in {n.ref for n in config.notifiers}:
@@ -4530,7 +4536,7 @@ def _ui_login_setup(folder: Path) -> int:
     print(f"Saved: {path} (0600) holds the password's hash; the two-factor secret is in")
     print(f"{login.kept_in}. That code is used up: sign in with the next one.")
     print("Start it with `opentrader ui --host 0.0.0.0 --tls-cert ... --tls-key ...`, or")
-    print("`--behind-proxy --public-url https://...` behind Caddy (see the README).")
+    print("`--behind-proxy --public-url https://...` behind Caddy (see docs/self-hosting.md).")
     return 0
 
 
@@ -4618,12 +4624,21 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    apply_settings()  # the model and keys `opentrader setup` saved, where the env has none
     parser = argparse.ArgumentParser(prog="opentrader")
     parser.add_argument("--version", action="version", version=f"opentrader {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     state = home()
     risk_default = os.environ.get("OPENTRADER_RISK", str(state / "risk.toml"))
     journal_default = os.environ.get("OPENTRADER_JOURNAL", str(state / "journal.db"))
+
+    setup_cmd = sub.add_parser(
+        "setup", help="start here: pick a model, check the paper account, try a first chat"
+    )
+    setup_cmd.add_argument("--model", help="use this provider:model instead of picking one")
+    setup_cmd.add_argument(
+        "--skip-check", action="store_true", help="don't check the model, account and data"
+    )
 
     chat_cmd = sub.add_parser("chat", help="talk to the agent in this terminal")
     chat_cmd.add_argument(
@@ -5114,6 +5129,21 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--journal", default=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
+    if args.command == "setup":
+        paper_default = os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json"))
+
+        def check(model: str) -> int:
+            return doctor(
+                model,
+                os.environ.get("OPENTRADER_DATA") or None,
+                None,
+                os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER,
+                risk_default,
+                journal_default,
+                paper_state=paper_default,
+            )
+
+        return setup(args.model, check=check, skip_check=args.skip_check)
     if args.command == "chat":
         paper = str(Path(args.paper_state).expanduser()) if args.paper_state else None
         journal = str(Path(args.journal).expanduser()) if args.journal else None

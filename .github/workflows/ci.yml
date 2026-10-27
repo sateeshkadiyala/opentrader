@@ -20,3 +20,18 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest -q
+
+  # The wheels a release would publish install cleanly on their own, with the command on PATH.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv build --all-packages -o dist
+      - run: uv tool install --find-links dist opentrader
+      - run: $(uv tool dir --bin)/opentrader --version
+      - run: $(uv tool dir --bin)/opentrader connectors
+        env:
+          OPENTRADER_HOME: ${{ runner.temp }}/opentrader-home

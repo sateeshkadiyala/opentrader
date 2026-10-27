@@ -7,5 +7,5 @@ intent, invite it to the server with permission to view the channels and read th
 then `opentrader connect discord:main`.
 
 It can also send you alerts and the morning brief, in one channel (where it needs Send
-Messages) or a direct message: see the main README's "Notifications" section. It sends
+Messages) or a direct message: see "Notifications" in docs/signals.md. It sends
 nowhere else, with no buttons and no mentions.

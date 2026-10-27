@@ -1,0 +1,263 @@
+"""`opentrader setup`: from a fresh install to a checked paper account and a first chat.
+
+It picks a model (a provider key already in the environment, a model Ollama is serving on
+this computer, or a key pasted now), checks the paper account, a quote and the model with one
+real call each, and says what to try first. The choice is saved to settings.toml in the
+opentrader home, so every command uses it without flags:
+
+    model = "ollama:qwen3:8b"
+    saved_keys = ["anthropic"]   # provider keys `setup` saved to the keychain
+
+`apply_settings` runs at the start of every command. The environment always wins: a set
+OPENTRADER_MODEL or provider key is never replaced. A pasted key goes to the OS keychain (or
+the encrypted secrets file), never to settings.toml, and is never printed.
+"""
+
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import sys
+import tomllib
+import urllib.request
+from collections.abc import Callable, MutableMapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .connectors import credentials
+from .connectors.credentials import (
+    KEYRING_SERVICE,
+    KeychainUnavailableError,
+    require_keychain,
+    store_name,
+)
+from .core.paths import home
+from .surfaces.chat import PROVIDER_KEYS, PROVIDER_NAMES
+
+# the model each provider starts with when a key is pasted or found
+STARTER_MODELS = {"anthropic": "anthropic:claude-sonnet-5-5"}
+PASTE_PROVIDERS = ("anthropic", "openai")
+OLLAMA_SHOWN = 5  # local models listed, at most
+OLLAMA_TIMEOUT = 1.5
+
+
+def settings_path() -> Path:
+    return home() / "settings.toml"
+
+
+def key_user(provider: str) -> str:
+    """The keychain name a provider's API key is saved under."""
+    return f"model:{provider}:api_key"
+
+
+def load_settings(path: Path | None = None) -> dict[str, Any]:
+    path = path or settings_path()
+    try:
+        data = tomllib.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"warning: {path} ignored: {exc}", file=sys.stderr)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(model: str, saved_keys: list[str], path: Path | None = None) -> Path:
+    path = path or settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keys = ", ".join(json.dumps(k) for k in sorted(set(saved_keys)))
+    path.write_text(
+        "# Written by `opentrader setup`. The environment wins over these.\n"
+        f"model = {json.dumps(model)}\n"
+        f"saved_keys = [{keys}]\n"
+    )
+    return path
+
+
+def apply_settings(
+    environ: MutableMapping[str, str] | None = None, backend: Any | None = None
+) -> None:
+    """Fill in what `opentrader setup` saved, where the environment says nothing: the model,
+    and the provider keys it put in the keychain. A hosted customer's desk never reads
+    provider keys from the keychain: the operator gives them."""
+    env = os.environ if environ is None else environ
+    settings = load_settings()
+    model = settings.get("model")
+    if isinstance(model, str) and model.strip() and not env.get("OPENTRADER_MODEL"):
+        env["OPENTRADER_MODEL"] = model.strip()
+    wanted = [
+        p
+        for p in settings.get("saved_keys") or []
+        if p in PROVIDER_KEYS and not env.get(PROVIDER_KEYS[p])
+    ]
+    if not wanted or env.get("OPENTRADER_HOSTED"):
+        return
+    try:
+        keychain = backend if backend is not None else credentials._keyring()
+        for provider in wanted:
+            value = keychain.get_password(KEYRING_SERVICE, key_user(provider)) if keychain else None
+            if value:
+                env[PROVIDER_KEYS[provider]] = value
+    except Exception as exc:  # the command still runs; the model call will say a key is missing
+        print(f"warning: couldn't read the saved model keys: {type(exc).__name__}", file=sys.stderr)
+
+
+def ollama_models(url: str | None = None, timeout: float = OLLAMA_TIMEOUT) -> list[str]:
+    """The models Ollama serves on this computer, newest first, or [] if it isn't running."""
+    base = url or os.environ.get("OLLAMA_API_URL") or "http://localhost:11434"
+    if "://" not in base:
+        base = f"http://{base}"
+    try:
+        with urllib.request.urlopen(f"{base.rstrip('/')}/api/tags", timeout=timeout) as resp:
+            data = json.loads(resp.read())
+    except (OSError, ValueError):
+        return []
+    rows = [m for m in data.get("models") or [] if isinstance(m, dict) and m.get("name")]
+    rows.sort(key=lambda m: str(m.get("modified_at") or ""), reverse=True)
+    return [str(m["name"]) for m in rows]
+
+
+@dataclass(frozen=True)
+class Choice:
+    label: str
+    model: str | None  # None: ask for one
+    paste: str | None = None  # a provider whose key is pasted now
+
+
+def choices(environ: MutableMapping[str, str], local: list[str]) -> list[Choice]:
+    out = []
+    for provider, model in STARTER_MODELS.items():
+        if environ.get(PROVIDER_KEYS[provider]):
+            out.append(Choice(f"{model}  ({PROVIDER_KEYS[provider]} is set)", model))
+    for name in local[:OLLAMA_SHOWN]:
+        out.append(Choice(f"ollama:{name}  (Ollama, on this computer, no key)", f"ollama:{name}"))
+    for provider in PASTE_PROVIDERS:
+        if not environ.get(PROVIDER_KEYS[provider]):
+            who = PROVIDER_NAMES[provider]
+            out.append(Choice(f"{who}, with an API key you paste now", None, provider))
+    out.append(Choice("another model: type provider:model", None))
+    return out
+
+
+Ask = Callable[[str], str]
+
+
+def setup(
+    model: str | None,
+    *,
+    check: Callable[[str], int],
+    ask: Ask = input,
+    secret: Ask = getpass.getpass,
+    out: Callable[[str], None] = print,
+    local: Callable[[], list[str]] = ollama_models,
+    environ: MutableMapping[str, str] | None = None,
+    backend: Any | None = None,
+    skip_check: bool = False,
+) -> int:
+    """The guided first run. `check` runs doctor on the chosen model and returns its exit
+    code. Ctrl-C or Ctrl-D at any question stops without saving."""
+    env = os.environ if environ is None else environ
+    out("opentrader setup: a paper trading account in a few minutes. No real money moves.")
+    try:
+        picked = _pick_model(model, env, ask, secret, out, local, backend)
+    except (EOFError, KeyboardInterrupt):
+        out("\nstopped; nothing saved")
+        return 1
+    except KeychainUnavailableError as exc:
+        out(f"  {exc}")
+        out("  Set the key in your environment instead, then run setup again.")
+        return 1
+    if picked is None:
+        return 1
+    model, saved = picked
+    previous = load_settings().get("saved_keys") or []
+    path = save_settings(model, [*previous, *saved] if saved else list(previous))
+    env["OPENTRADER_MODEL"] = model
+    out("")
+    out("Step 2 of 3: the account")
+    out("  Paper trading on the built-in simulator, starting with $100,000, with Yahoo Finance")
+    out("  prices. Every order shows you a ticket first, and nothing is placed without your yes.")
+    out("  For an Alpaca paper account later: opentrader connect alpaca:paper --oauth")
+    out("")
+    out("Step 3 of 3: a check")
+    if skip_check:
+        out("  skipped; run `opentrader doctor` any time")
+        failed = 0
+    else:
+        out("  The model gets one small call; the account and a quote are checked too.")
+        failed = check(model)
+    out("")
+    out(f"Saved to {path}. Every command now uses {model}.")
+    if failed:
+        out("Something above failed. Fix it, then run `opentrader doctor` to check again.")
+    out("Try it:")
+    out("  opentrader chat      then ask: What's AAPL at? Or: buy 10 AAPL with a stop 3% below")
+    out("  opentrader ui        the same in your browser, with charts and your journal")
+    return 1 if failed else 0
+
+
+def _pick_model(
+    model: str | None,
+    env: MutableMapping[str, str],
+    ask: Ask,
+    secret: Ask,
+    out: Callable[[str], None],
+    local: Callable[[], list[str]],
+    backend: Any | None,
+) -> tuple[str, list[str]] | None:
+    out("")
+    out("Step 1 of 3: the model")
+    if model:
+        out(f"  {model}")
+        return model, []
+    options = choices(env, local())
+    if not any(c.model and c.model.startswith("ollama:") for c in options):
+        out("  No Ollama on this computer. For a free local model, install it from")
+        out("  https://ollama.com, run `ollama pull qwen3:8b`, then run setup again.")
+    for i, c in enumerate(options, 1):
+        out(f"  {i}) {c.label}")
+    while True:
+        answer = ask("Pick one [1]: ").strip() or "1"
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            break
+        out(f"  Type a number from 1 to {len(options)}.")
+    choice = options[int(answer) - 1]
+    if choice.paste:
+        return _paste_key(choice.paste, env, ask, secret, out, backend)
+    if choice.model:
+        return choice.model, []
+    while True:
+        typed = ask("Model (provider:model, such as ollama:qwen3:8b): ").strip()
+        if ":" in typed and all(typed.split(":", 1)):
+            return typed, []
+        out("  A model is a provider and a name with a colon between, such as ollama:qwen3:8b.")
+
+
+def _paste_key(
+    provider: str,
+    env: MutableMapping[str, str],
+    ask: Ask,
+    secret: Ask,
+    out: Callable[[str], None],
+    backend: Any | None,
+) -> tuple[str, list[str]] | None:
+    who = PROVIDER_NAMES[provider]
+    keychain = require_keychain(backend)
+    value = secret(f"{who} API key (hidden; it goes to {store_name(keychain)}): ").strip()
+    if not value:
+        out("  no key given; nothing saved")
+        return None
+    keychain.set_password(KEYRING_SERVICE, key_user(provider), value)
+    env[PROVIDER_KEYS[provider]] = value
+    out(f"  saved to {store_name(keychain)}")
+    model = STARTER_MODELS.get(provider)
+    if model is None:
+        while True:
+            typed = ask(f"Which {who} model? ({provider}:<name>): ").strip()
+            if typed.startswith(f"{provider}:") and typed.split(":", 1)[1]:
+                model = typed
+                break
+            out(f"  Give it as {provider}:<name>.")
+    return model, [provider]

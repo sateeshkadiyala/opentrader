@@ -1,7 +1,7 @@
 # The hosted gateway for several customers as a systemd service, behind Caddy on the same
 # machine (the same Caddyfile, `reverse_proxy 127.0.0.1:8700`). It listens on 127.0.0.1 only
 # and starts each customer's own `opentrader ui` on a unix socket under /var/lib/opentrader-hosted.
-# Read "Hosting it for several customers" in the README first.
+# Read "Hosting it for several customers" in docs/self-hosting.md first.
 #
 #   sudo useradd --system --home-dir /var/lib/opentrader-hosted --shell /usr/sbin/nologin otgw
 #   sudo git clone https://github.com/sateeshkadiyala/opentrader /opt/opentrader

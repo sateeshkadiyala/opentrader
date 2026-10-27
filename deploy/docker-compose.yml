@@ -1,5 +1,5 @@
-# opentrader behind Caddy on your own server. Read "Run it on your own server" in the README
-# first: this puts a trading desk on the internet. Start with a paper account.
+# opentrader behind Caddy on your own server. Read "Run it on your own server" in
+# docs/self-hosting.md first: this puts a trading desk on the internet. Start with a paper account.
 #
 #   cd deploy
 #   echo "OPENTRADER_DOMAIN=trade.example.com" > .env    # its DNS points at this server

@@ -18,7 +18,7 @@ in at Alpaca instead: Settings → Connectors → Connect with Alpaca in the web
 `opentrader connect alpaca:paper --oauth`. The access token is kept where keys are, sent as
 `Authorization: Bearer`, and never shown. It asks for the `trading` and `data` scopes and
 `env=paper`; a live ref signs in only once `opentrader live enable` is on for it. See
-"Connect with Alpaca" in the main README.
+"Connect with Alpaca" in docs/brokers.md.
 
 `opentrader_alpaca.fake.FakeAlpaca` speaks the OAuth endpoints too (`grant()` plays the
 user's Allow, `/oauth/token`, bearer calls, `revoke()`), so the whole sign-in is tested

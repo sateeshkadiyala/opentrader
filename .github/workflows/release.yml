@@ -1,0 +1,41 @@
+name: release
+
+# Push a tag such as v0.1.0 to publish every package at that version to PyPI. Publishing uses
+# PyPI trusted publishing (no API token); RELEASING.md has the one-time setup.
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: The tag matches the version in the code
+        run: |
+          version=$(uv run --no-project python -c "import tomllib; print(tomllib.load(open('packages/opentrader-core/pyproject.toml','rb'))['project']['version'])")
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, code $version"; exit 1; }
+      - run: uv sync --all-packages
+      - run: uv run pytest -q
+      - run: uv build --all-packages -o dist
+      - run: rm dist/opentrader_evals-*  # a development tool, not released
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
