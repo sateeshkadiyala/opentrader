@@ -98,7 +98,7 @@ class Scenario:
 
 def load(path: Path) -> Scenario:
     try:
-        raw = tomllib.loads(path.read_text())
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ScenarioError(f"{path.name}: {exc}") from None
     try:

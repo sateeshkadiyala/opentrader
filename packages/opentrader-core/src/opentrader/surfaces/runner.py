@@ -91,8 +91,8 @@ class SignalRunner:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return "The signal loop is already running."
-            # The loop's own time stamps in New York time, like the rest of the UI. (Windows
-            # reads TZ differently: there they stay in local time.)
+            # The loop's own time stamps in New York time, like the rest of the UI (Windows
+            # ignores TZ, so the loop also stamps in New York when PARENT_ENV is set)
             zone = {"TZ": str(MARKET_TZ)} if os.name == "posix" else {}
             env = {
                 **os.environ,
@@ -195,6 +195,10 @@ def watch_parent(interval: float = 1.0) -> bool:
             pass  # the check below still ends it, a second later
 
     def orphaned() -> bool:
+        if sys.platform == "win32":
+            # a venv's python.exe starts the real interpreter as its own child, so the parent
+            # process id is the launcher's: ask whether the UI's process is still there
+            return not _alive(parent)
         return os.getppid() != parent
 
     def watch() -> None:
@@ -206,6 +210,24 @@ def watch_parent(interval: float = 1.0) -> bool:
         _end()
     threading.Thread(target=watch, daemon=True, name="watch-parent").start()
     return True
+
+
+def _alive(pid: int) -> bool:
+    """Whether a Windows process is still running."""
+    if sys.platform != "win32":
+        raise NotImplementedError
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+    finally:
+        kernel32.CloseHandle(handle)  # 259 above: STILL_ACTIVE
 
 
 def _end() -> None:

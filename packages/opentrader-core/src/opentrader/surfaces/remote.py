@@ -230,7 +230,7 @@ def read_private(path: Path) -> Any | None:
         return None
     except OSError as exc:
         raise LoginError(f"{path} can't be opened (a link?): {exc.strerror}") from None
-    with os.fdopen(fd) as fh:
+    with os.fdopen(fd, encoding="utf-8") as fh:
         info = os.fstat(fh.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise LoginError(f"{path} isn't a file")
@@ -247,7 +247,7 @@ def write_private(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)  # mode 0600
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=1)
             fh.flush()
             os.fsync(fh.fileno())

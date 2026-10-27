@@ -23,6 +23,7 @@ from opentrader.connectors.credentials import _keyring, store_name
 from opentrader.connectors.secretfile import FileSecrets, SecretsFileError, secrets_path
 from opentrader.core import Port
 from opentrader.core.paths import home
+from opentrader.testing import owner_only
 
 KEY = "k" * 32
 DESC = ConnectorDescriptor(
@@ -49,7 +50,7 @@ def test_saved_keys_round_trip_encrypted(file_store, isolated_home):
     written = store_credentials(DESC, "main", {"api_key": "AK-123", "secret": "shh-456"})
     assert written == ["acme-broker:main:api_key", "acme-broker:main:secret"]
     path = isolated_home / "secrets.json"
-    assert path == secrets_path() and oct(path.stat().st_mode & 0o777) == "0o600"
+    assert path == secrets_path() and owner_only(path)
     text = path.read_text()
     # neither the values nor even the entries' names are in the clear
     for plain in ("AK-123", "shh-456", "acme-broker", "api_key"):

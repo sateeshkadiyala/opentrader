@@ -201,7 +201,7 @@ def load_signals_csv(path: Path) -> list[Signal]:
     """Calls from a CSV with a header `date,symbol,side,entry,stop,target` (entry, stop and
     target may be blank; `date` is ISO, with a time if the call came during the day)."""
     signals = []
-    with path.open(newline="") as fh:
+    with path.open(newline="", encoding="utf-8") as fh:
         for n, row in enumerate(csv.DictReader(fh), start=2):
             try:
                 ts = datetime.fromisoformat((row.get("date") or "").strip())
@@ -316,7 +316,7 @@ class BacktestStore:
         data = result_json(result, trades=500)
         data["saved"] = datetime.now(UTC).isoformat()
         tmp = self.folder / f".{run_id}.tmp"
-        tmp.write_text(json.dumps(data))
+        tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, self.folder / f"{run_id}.json")
         for old in self.list()[self.keep :]:
             (self.folder / f"{old.run_id}.json").unlink(missing_ok=True)
@@ -332,7 +332,7 @@ class BacktestStore:
         if not self.ID.match(run_id):
             return None
         try:
-            data = json.loads((self.folder / f"{run_id}.json").read_text())
+            data = json.loads((self.folder / f"{run_id}.json").read_text(encoding="utf-8"))
             return SavedRun(run_id, datetime.fromisoformat(data["saved"]), data)
         except (OSError, ValueError, KeyError):
             return None

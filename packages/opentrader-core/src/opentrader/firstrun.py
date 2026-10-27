@@ -55,7 +55,7 @@ def key_user(provider: str) -> str:
 def load_settings(path: Path | None = None) -> dict[str, Any]:
     path = path or settings_path()
     try:
-        data = tomllib.loads(path.read_text())
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -71,7 +71,8 @@ def save_settings(model: str, saved_keys: list[str], path: Path | None = None) -
     path.write_text(
         "# Written by `opentrader setup`. The environment wins over these.\n"
         f"model = {json.dumps(model)}\n"
-        f"saved_keys = [{keys}]\n"
+        f"saved_keys = [{keys}]\n",
+        encoding="utf-8",
     )
     return path
 

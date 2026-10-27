@@ -210,6 +210,7 @@ class UsageMeter:
             clock=journal.clock,
             check_same_thread=False,
         )
+        journal.on_close(self.journal.close)
         self.path = path
         self._clock = clock or journal.clock
         self._lock = threading.Lock()
@@ -243,8 +244,12 @@ class UsageMeter:
             if self.path is not None:
                 st = self.path.stat()
                 stamp = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-        except FileNotFoundError:
-            pass
+        except FileNotFoundError as exc:
+            # Windows says "not found" for a path through a file; Linux and macOS say "not a
+            # directory", the OSError below
+            parents = self.path.parents if self.path is not None else ()
+            if any(p.exists() and not p.is_dir() for p in parents):
+                stamp, failed = ("unreadable",), str(exc)
         except OSError as exc:
             stamp, failed = ("unreadable",), str(exc)
         with self._lock:
@@ -414,7 +419,7 @@ def save_caps(path: Path, monthly_tokens: int, warn_pct: int) -> None:
     Raises ValueError when the result wouldn't read back as those caps."""
     from .riskfile import _write_atomic
 
-    old = path.read_text() if path.exists() else ""
+    old = path.read_text(encoding="utf-8") if path.exists() else ""
     current = UsageLimits.from_mapping(tomllib.loads(old)) if old else UsageLimits()
     lines = old.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):

@@ -327,7 +327,7 @@ def _new_key(path: Path) -> None:
     if path.exists():
         return  # kept from before: their secrets.json is under it
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(secrets.token_urlsafe(32) + "\n")
 
 

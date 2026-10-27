@@ -18,6 +18,7 @@ import pytest
 from opentrader import cli
 from opentrader.builtin import PaperBroker
 from opentrader.core import Instrument, OrderIntent, Quote, Side
+from opentrader.core.paths import MODES_APPLY
 from opentrader.governance import LiveAccounts, OrderGate
 from opentrader.journal import Journal
 from opentrader.surfaces import remote
@@ -33,7 +34,7 @@ from opentrader.surfaces.remote import (
     totp,
 )
 from opentrader.surfaces.web import Snapshot, WebApp, WebServer, tls_context
-from opentrader.testing import MemoryKeychain
+from opentrader.testing import MemoryKeychain, owner_only
 from opentrader.triggers import Inbox
 
 D = Decimal
@@ -550,7 +551,7 @@ def test_sessions_survive_a_restart_but_the_file_holds_no_session_id(tmp_path):
     web, _, clock, _ = remote_app(tmp_path)
     sid = sid_of(sign_in(web, clock))
     path = web.remote.login_path.parent / SESSIONS_FILE
-    assert sid not in path.read_text() and remote.file_mode(path) == "0600"
+    assert sid not in path.read_text() and owner_only(path)
     again = RemoteAuth(web.remote.plan, path.parent, store=web.remote.store, clock=clock)
     assert again.session(sid) is not None
     # a new login (setup after reset) voids every session made before it
@@ -1028,7 +1029,7 @@ def test_login_setup_checks_a_code_then_saves(monkeypatch, capsys, isolated_home
     assert "key: JBSW Y3DP" in out and "doesn't match" in out
     assert memory_keychain.get_password("opentrader", TOTP_KEY) == SECRET
     path = isolated_home / LOGIN_FILE
-    assert remote.file_mode(path) == "0600"
+    assert owner_only(path)
     text = path.read_text()
     assert PASSWORD not in text and SECRET not in text and '"kdf": "scrypt"' in text
     login = remote.load_login(path)
@@ -1074,7 +1075,11 @@ def test_login_show_never_prints_a_secret(monkeypatch, capsys, isolated_home, me
     remote.save_login(isolated_home / LOGIN_FILE, login)
     assert cli.main(["ui", "login", "show"]) == 0
     out = capsys.readouterr().out
-    assert "UI login: sam" in out and "(0600)" in out and "the OS keychain (found)" in out
+    assert (
+        "UI login: sam" in out
+        and ("(0600)" in out or not MODES_APPLY)
+        and "the OS keychain (found)" in out
+    )
     assert "signed in now: 0 sessions" in out
     for secret in (SECRET, PASSWORD, login.password["hash"], login.password["salt"]):
         assert secret not in out
@@ -1136,7 +1141,7 @@ def test_doctor_checks_the_server_setup(monkeypatch, tmp_path, isolated_home, me
     lines = doctor_lines(tmp_path, server)
     oks = [text for level, text in lines if level == "ok"]
     assert any(t.startswith("ui login for sam") for t in oks)
-    assert "ui-login.json is 0600" in oks and "public URL https://t.x" in oks
+    assert any(t.startswith("ui-login.json is ") for t in oks) and "public URL https://t.x" in oks
     assert not [t for level, t in lines if level == "fail" and "ui" in t]
     (isolated_home / LOGIN_FILE).chmod(0o640)
     fails = [t for level, t in doctor_lines(tmp_path, server) if level == "fail"]
@@ -1250,6 +1255,10 @@ def test_the_ui_serves_on_a_unix_socket_only_its_owner_can_open(tmp_path):
 
     web, _, _, _ = instance_app(tmp_path)
     path = os.path.join(tempfile.mkdtemp(prefix="ot"), "ui.sock")  # a socket's path is short
+    if not hasattr(socket, "AF_UNIX"):  # Windows: refused, saying where it works
+        with pytest.raises(OSError, match="Linux or macOS"):
+            WebServer(web, unix=path)
+        return
     server = WebServer(web, unix=path)
     server.start()
     try:
@@ -1277,13 +1286,15 @@ def test_a_remote_browser_never_sees_an_errors_internals(tmp_path, monkeypatch, 
         raise RuntimeError("token=abc123 at /srv/customers/alice")
 
     monkeypatch.setattr(web, "handle", broken)
+    unix = hasattr(socket, "AF_UNIX")  # Windows has no unix sockets: there, over TCP
     path = os.path.join(tempfile.mkdtemp(prefix="ot"), "ui.sock")
-    server = WebServer(web, unix=path)
+    server = WebServer(web, unix=path) if unix else WebServer(web, port=0)
     server.start()
     try:
-        conn = http.client.HTTPConnection("localhost")
-        conn.sock = socket.socket(socket.AF_UNIX)
-        conn.sock.connect(path)
+        conn = http.client.HTTPConnection("localhost", server.port or None)
+        if unix:
+            conn.sock = socket.socket(socket.AF_UNIX)
+            conn.sock.connect(path)
         conn.request("GET", "/", headers={"Host": "trade.example"})
         resp = conn.getresponse()
         body = resp.read().decode()

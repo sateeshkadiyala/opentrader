@@ -152,13 +152,14 @@ def test_report_dates_are_new_york_days_wherever_the_machine_is(capsys, tmp_path
     path = tmp_path / "journal.db"
     gate, data, _, journal = desk(path)
     play_a_week(gate, data)
+    tzset = getattr(time, "tzset", lambda: None)  # Windows can't move the machine's zone
     monkeypatch.setenv("TZ", "Asia/Tokyo")  # noon in New York is the next day here
-    time.tzset()
+    tzset()
     try:
         assert cli.main(["report", "--journal", str(path), "--days", "0"]) == 0
     finally:
         monkeypatch.undo()
-        time.tzset()
+        tzset()
     out = capsys.readouterr().out
     results = trade_results(journal)
     for t in results.trades:

@@ -17,6 +17,8 @@ from opentrader_telegram import (
 from opentrader import cli
 from opentrader.connectors import ConnectorRegistry, check_ports
 from opentrader.core import Action, Notification, Notifier, ReplyChannel
+from opentrader.core.paths import MODES_APPLY
+from opentrader.testing import owner_only
 
 TOKEN = "123:SECRET-token"
 OPENED = datetime.fromtimestamp(1_760_886_000, UTC)  # when the test feeds open
@@ -281,7 +283,7 @@ def test_user_login_happens_at_connect_and_stays_private(home):
     result = connector.validate(CREDS, "paper", account="me")
     assert result.ok and result.identity == "Telegram account @sateesh"
     assert client.started == ("+15550100", "12345")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert owner_only(path)
     assert connector.forget("me") == [f"Deleted the Telegram login at {path}."]
     assert not path.exists() and connector.forget("me") == []
 
@@ -303,7 +305,7 @@ def test_session_file_is_private_from_the_start(home, monkeypatch):
         TelegramUserConnector()._client_factory(CREDS, "me")
     finally:
         os.umask(old)
-    assert seen["mode"] == 0o600
+    assert seen["mode"] == 0o600 or not MODES_APPLY
 
 
 def test_a_failed_login_still_locks_the_session_file(home):
@@ -319,7 +321,7 @@ def test_a_failed_login_still_locks_the_session_file(home):
     client.start = interrupted
     with pytest.raises(KeyboardInterrupt):
         user_connector(client).validate(CREDS, "paper", account="me")
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert owner_only(path)
 
 
 def test_disconnect_deletes_the_login_without_a_keychain(home, monkeypatch, capsys):

@@ -284,8 +284,8 @@ def _check_front_matter(root: Path) -> None:
             for event in yaml.parse(text.split("\n---", 1)[0][3:], Loader=yaml.SafeLoader):
                 if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
                     raise PackError(
-                        f"{path.relative_to(root)}: no YAML anchors or aliases (& and *) "
-                        "in a pack's front matter"
+                        f"{path.relative_to(root).as_posix()}: no YAML anchors or aliases "
+                        "(& and *) in a pack's front matter"
                     )
         except yaml.YAMLError:
             continue  # the loader says what's wrong
@@ -401,7 +401,7 @@ def _check_own_skills(folder: Path, pb: Playbook, root: Path) -> None:
     installed without showing up in `pack show`."""
     for sub in _folders(folder / "skills"):
         if not (sub / "SKILL.md").is_file():
-            raise PackError(f"{sub.relative_to(root)}: has no SKILL.md")
+            raise PackError(f"{sub.relative_to(root).as_posix()}: has no SKILL.md")
     _, errors = _read_skills(folder / "skills", "pack")
     if errors:
         raise PackError(_relative(errors[0], root))
@@ -434,7 +434,9 @@ def _replaces(installed: Any) -> str:
 
 
 def _relative(text: str, root: Path) -> str:
-    return text.replace(str(root) + "/", "")
+    """`text` with each path under `root` given relative to it, with / between its parts."""
+    under = re.escape(str(root) + os.sep) + r"(\S+?)(?=:|\s|$)"
+    return re.sub(under, lambda m: m.group(1).replace(os.sep, "/"), text)
 
 
 def _playbook_details(pb: Playbook) -> tuple[str, ...]:
@@ -461,7 +463,7 @@ def _flags(root: Path) -> list[Flag]:
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        where = str(path.relative_to(root))
+        where = path.relative_to(root).as_posix()
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             text = " ".join(line.split())
             for pattern, why in ((_LINK, "link"), (_STEER, "read this")):
