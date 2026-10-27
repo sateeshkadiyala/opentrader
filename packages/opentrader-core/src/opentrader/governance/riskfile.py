@@ -266,7 +266,7 @@ def _edit(text: str, values: Mapping[str, str]) -> str:
             i += 1
             continue
         m = _KEY_LINE.match(line.rstrip("\r\n"))
-        full = f"{table}.{m.group(2)}" if m is not None and table else (m and m.group(2))
+        full = "" if m is None else f"{table}.{m.group(2)}" if table else m.group(2)
         if m is None or full not in values or full in done:
             out.append(line)
             i += 1

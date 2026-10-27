@@ -103,10 +103,10 @@ def price_chart(
     for name, value in levels:
         merged.setdefault(float(value), []).append(name)
     placed: list[tuple[float, float, str]] = []
-    for value, names in sorted(merged.items(), reverse=True):
-        (y,) = _scale([value], lo, hi, top, bottom)
+    for at, names in sorted(merged.items(), reverse=True):
+        (y,) = _scale([at], lo, hi, top, bottom)
         label_y = max(y - 4, placed[-1][1] + 14) if placed else y - 4
-        placed.append((y, label_y, f"{' / '.join(names)} {value:,.2f}"))
+        placed.append((y, label_y, f"{' / '.join(names)} {at:,.2f}"))
     for y, label_y, label in placed:
         parts.append(
             f'<line class="level" x1="{left}" x2="{right}" y1="{y:.1f}" y2="{y:.1f}"/>'

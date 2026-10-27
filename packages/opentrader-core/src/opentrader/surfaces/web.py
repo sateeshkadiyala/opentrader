@@ -796,11 +796,11 @@ class WebApp:
             symbol = query.get("s", "").strip().upper()
             if self.live_quote is None or not SYMBOL.match(symbol):
                 return Response(404, "{}", (), "application/json")
-            data = self.live_quote(symbol)
-            last = _quote_price(data.quote)
+            found = self.live_quote(symbol)
+            last = _quote_price(found.quote)
             if last is None:
                 return Response(200, json.dumps({"html": None}), (), "application/json")
-            html = _quote_inner(last, data.prev_close, data.quote)
+            html = _quote_inner(last, found.prev_close, found.quote)
             return Response(200, json.dumps({"html": html}), (), "application/json")
         if path == "/inbox/poll":
             # every page asks: the count goes in the tab's title, and new tickets can notify
@@ -925,8 +925,8 @@ class WebApp:
             return self._post_trade(path, form)
         back = self._safe_back(form.get("back", "/"))
         if path in ("/signals/start", "/signals/stop") and self.runner is not None:
-            done = self.runner.start() if path == "/signals/start" else self.runner.stop()
-            return _back("/activity", done)
+            said = self.runner.start() if path == "/signals/start" else self.runner.stop()
+            return _back("/activity", said)
         if path == "/orders/cancel" and self.cancel is not None:
             return _back(back, self._order_words(self.cancel(form.get("order", "")[:100])))
         if path == "/positions/close" and self.close is not None:
@@ -2598,11 +2598,12 @@ class WebApp:
                 for name, e in sorted(packs.items())
             ]
             parts.append(_table(["Pack", "What it's for", "Installed", ""], rows))
-        for title, found in (
+        shelves: tuple[tuple[str, dict[str, Any]], ...] = (
             ("Playbooks", lib.playbooks),
             ("Skills", lib.skills),
             ("Desks", desks.desks),
-        ):
+        )
+        for title, found in shelves:
             parts.append(f"<h2>{title}</h2>")
             parts.append(
                 _table(
@@ -3667,7 +3668,12 @@ class WebServer:
             path = Path(unix)
             if path.is_socket():
                 path.unlink()  # left by a UI that stopped
-            self.httpd: _Server = _UnixServer(unix, Handler, bind_and_activate=False)
+            # an AF_UNIX server's address is its path; typeshed only knows TCP's (host, port)
+            self.httpd: _Server = _UnixServer(
+                unix,  # type: ignore[arg-type]
+                Handler,
+                bind_and_activate=False,
+            )
         else:
             server = _Server6 if ":" in host else _Server
             self.httpd = server((host.strip("[]"), port), Handler, bind_and_activate=False)
@@ -5534,8 +5540,8 @@ def _exit_card(
     `crypto_pct`, for coins: a stop is a stop-limit sell with its limit that far below."""
     now = ""
     if old is not None:
-        price = old.intent.stop_price if what == "stop" else old.intent.limit_price
-        now = f" It replaces the {what} at {price} ({escape(old.order_id)})."
+        at = old.intent.stop_price if what == "stop" else old.intent.limit_price
+        now = f" It replaces the {what} at {at} ({escape(old.order_id)})."
     units = "coins" if crypto_pct is not None else "shares"
     if what == "stop" and crypto_pct is not None:
         how = (
@@ -5841,14 +5847,14 @@ def _backtest_result(d: dict[str, Any]) -> str:
         parts.append('<ul class="facts">' + "".join(f"<li>{f}</li>" for f in facts) + "</ul>")
     trades = d.get("trades") or []
     if trades:
-        head = ["Opened", "Closed", "Symbol", "Shares", "Entry", "Exit", "P&L", "R", "Exit by"]
+        columns = ["Opened", "Closed", "Symbol", "Shares", "Entry", "Exit", "P&L", "R", "Exit by"]
         rows = [_backtest_trade(t) for t in reversed(trades[-200:])]
         parts.append("<h2>Latest trades</h2>")
-        parts.append(_table(head, rows[:15], num=(3, 4, 5, 6, 7)))
+        parts.append(_table(columns, rows[:15], num=(3, 4, 5, 6, 7)))
         if len(rows) > 15:
             parts.append(
                 f'<details class="help"><summary>All {len(rows)} trades</summary>'
-                f"{_table(head, rows, num=(3, 4, 5, 6, 7))}</details>"
+                f"{_table(columns, rows, num=(3, 4, 5, 6, 7))}</details>"
             )
     else:
         parts.append(_empty("No trades: the strategy never bought in this period."))
@@ -5904,7 +5910,7 @@ def _calendars(results: Results, since: datetime | None, most: int = 6) -> str:
     today = datetime.now(MARKET_TZ).date()
     if since is not None:
         first = since.astimezone(MARKET_TZ).date()
-        months = []
+        months: list[tuple[int, int]] = []
         y, m = today.year, today.month
         while (y, m) >= (first.year, first.month) and len(months) < most:
             months.append((y, m))
@@ -6146,7 +6152,10 @@ _RISK_HELP = {
 
 
 def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
-    numbers, switches, lists, reviewer = [], [], [], []
+    numbers: list[str] = []
+    switches: list[str] = []
+    lists: list[str] = []
+    reviewer: list[str] = []
     for name in riskfile.editable():
         value = typed.get(name, riskfile.form_value(current, name))
         words = escape(name.replace("_", " "))

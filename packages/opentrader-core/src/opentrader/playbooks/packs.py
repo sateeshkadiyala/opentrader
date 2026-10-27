@@ -353,10 +353,14 @@ def _items(root: Path, library: Library, desks: Any) -> list[Item]:
         except PlaybookError as exc:
             raise PackError(_relative(str(exc), root)) from None
         _same_name("skills", folder, skill.name)
-        installed = library.skills.get(skill.name)
+        installed_skill = library.skills.get(skill.name)
         items.append(
             Item(
-                "skill", skill.name, skill.description, _skill_details(skill), _replaces(installed)
+                "skill",
+                skill.name,
+                skill.description,
+                _skill_details(skill),
+                _replaces(installed_skill),
             )
         )
     desk_dir = root / "desks"
@@ -365,17 +369,17 @@ def _items(root: Path, library: Library, desks: Any) -> list[Item]:
             desk = read_desk(path, "pack")
         except (DeskError, OSError) as exc:
             raise PackError(_relative(str(exc), root)) from None
-        installed = desks.desks.get(desk.name) if desks is not None else None
-        details = [f"playbook {desk.playbook}"] if desk.playbook else []
+        installed_desk = desks.desks.get(desk.name) if desks is not None else None
+        notes = [f"playbook {desk.playbook}"] if desk.playbook else []
         if desk.playbook and desk.playbook not in have_books:
-            details.append(f"needs the {desk.playbook} playbook, which you don't have")
+            notes.append(f"needs the {desk.playbook} playbook, which you don't have")
         if desk.model:
-            details.append(f"lead model {desk.model}")
+            notes.append(f"lead model {desk.model}")
         for role in desk.roles:
             model = f", model {role.model}" if role.model else ""
-            details.append(f"role {role.name}: tools {', '.join(role.tools) or 'none'}{model}")
+            notes.append(f"role {role.name}: tools {', '.join(role.tools) or 'none'}{model}")
         items.append(
-            Item("desk", desk.name, desk.description, tuple(details), _replaces(installed))
+            Item("desk", desk.name, desk.description, tuple(notes), _replaces(installed_desk))
         )
     seen: set[tuple[str, str]] = set()
     for i in items:  # a playbook's own skills belong to it, and may share a name with others

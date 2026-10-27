@@ -445,7 +445,12 @@ class Outbox:
         upto = self._upto()
         for i, alert in enumerate(alerts):
             done = (dest.id, alert.kind, alert.key)
-            payload = {"kind": alert.kind, "ref": dest.ref, "dest": dest.id, "key": alert.key}
+            payload: dict[str, Any] = {
+                "kind": alert.kind,
+                "ref": dest.ref,
+                "dest": dest.id,
+                "key": alert.key,
+            }
             payload["title"] = alert.notification.title[:80]
             payload["upto"] = upto
             if len(alerts) > 1:

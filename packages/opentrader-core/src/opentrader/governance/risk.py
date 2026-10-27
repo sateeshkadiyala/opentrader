@@ -1131,8 +1131,8 @@ def check_option(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult(
             "option",
             False,
-            f"a cash-secured put needs {_money(need)} set aside; {_money(max(free, 0))} of cash "
-            f"is free{also} (naked puts are never allowed)",
+            f"a cash-secured put needs {_money(need)} set aside; "
+            f"{_money(max(free, Decimal(0)))} of cash is free{also} (naked puts are never allowed)",
         )
     return CheckResult("option", True, f"secured by {_money(need)} of cash")
 

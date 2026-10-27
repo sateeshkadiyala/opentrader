@@ -897,6 +897,7 @@ def connect_oauth(
         return 2
     print(f"Connecting {desc.title} as {parsed} ({mode}). Sign in and allow access at:\n")
     print(f"  {url}\n")
+    got: dict[str, str] | None
     if callback is None:
         print("The browser then goes to 127.0.0.1 and may show an error page; that's expected.")
         try:
@@ -1815,6 +1816,7 @@ def doctor(
         check.note(f"model {model}: skipped")
     else:
         # the checks' calls count too, under "doctor", the reviewer's as well
+        assert meter is not None  # without one the model checks were skipped above
         gateway = MeteredGateway(AisuiteGateway(), meter, "doctor")
         check.note(f"model {model}")
         _doctor_model(model, check, gateway)
@@ -3122,10 +3124,10 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
                 moved.append(f"{why}. Look at it again with `opentrader inbox approve`")
                 return False
             # market prices, not order prices: a limit ticket's limit never moves
-            why = drifted(item.ref_price or item.est_price, ticket.ref_price or ticket.est_price)
-            if why:
-                moved.append(why)
-            return why is None
+            drift = drifted(item.ref_price or item.est_price, ticket.ref_price or ticket.est_price)
+            if drift:
+                moved.append(drift)
+            return drift is None
 
         try:
             # its own list: a ticket refused here is released for the next try, while one
@@ -3159,7 +3161,7 @@ def add_signal(args: argparse.Namespace, journal_path: str | None) -> int:
         return 2
     try:
         values = [_positive(v, n) for v, n in ((args.entry, "--entry"), (args.stop, "--stop"))]
-        targets = tuple(_positive(t, "--target") for t in args.target or ())
+        targets = tuple(_above_zero(t, "--target") for t in args.target or ())
         symbol = signal_instrument(args.symbol).symbol
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -3181,8 +3183,10 @@ def add_signal(args: argparse.Namespace, journal_path: str | None) -> int:
 
 
 def _positive(value: str | None, name: str) -> Decimal | None:
-    if value is None:
-        return None
+    return None if value is None else _above_zero(value, name)
+
+
+def _above_zero(value: str, name: str) -> Decimal:
     try:
         number = Decimal(value)
     except InvalidOperation:
@@ -3227,7 +3231,8 @@ def run_lock(journal_path: str) -> Any:
         try:
             import msvcrt
 
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            # typeshed declares these only when checking for Windows
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         except ImportError:
             return f
         except OSError:
@@ -3257,7 +3262,11 @@ def exit_on_sigterm() -> Callable[[], None]:
         raise SystemExit(128 + signum)
 
     previous = signal.signal(signal.SIGTERM, terminated)
-    return lambda: signal.signal(signal.SIGTERM, previous)
+
+    def restore() -> None:
+        signal.signal(signal.SIGTERM, previous)
+
+    return restore
 
 
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
@@ -4437,13 +4446,13 @@ def ui_login(action: str) -> int:
         return 0
     if action == "reset":
         try:
-            login = r.load_login(path)
+            old = r.load_login(path)
         except r.LoginError:
-            login = None  # a broken file is removed as well
-        if login is None and not path.exists():
+            old = None  # a broken file is removed as well
+        if old is None and not path.exists():
             print("No UI login to reset.")
             return 0
-        who = login.username if login is not None else "an unreadable login"
+        who = old.username if old is not None else "an unreadable login"
         if not _confirm(f"Delete the UI login ({who}) and sign out every session? [y/N] "):
             print("Nothing changed.")
             return 1
@@ -5254,34 +5263,34 @@ def main(argv: list[str] | None = None) -> int:
         "notify",
         "challenge",
     ):
-        path = _path(args.journal)
+        journal_path = _path(args.journal)
         if args.command == "challenge":
-            return challenge_command(args, path)
+            return challenge_command(args, journal_path)
         if args.command == "notify":
-            return notify_command(args, path)
+            return notify_command(args, journal_path)
         if args.command == "ui":
             if getattr(args, "ui_command", None) == "login":
                 return ui_login(args.login_command)
-            return serve_ui(args, path)
+            return serve_ui(args, journal_path)
         if args.command == "brief":
-            return show_brief(args, path)
+            return show_brief(args, journal_path)
         if args.command == "alerts":
             if args.alerts_command == "add":
-                return add_alert(args, path)
+                return add_alert(args, journal_path)
             if args.alerts_command == "revoke":
-                return revoke_alert(path, args.name)
-            return list_alerts(path)
+                return revoke_alert(journal_path, args.name)
+            return list_alerts(journal_path)
         if args.command == "signal":
-            return add_signal(args, path)
+            return add_signal(args, journal_path)
         if args.command == "run":
-            return run_automation(args, path)
+            return run_automation(args, journal_path)
         if args.command == "jobs":
-            return list_jobs(args.config, path)
+            return list_jobs(args.config, journal_path)
         if args.inbox_command == "approve":
-            return approve_inbox(args, path)
+            return approve_inbox(args, journal_path)
         if args.inbox_command == "decline":
-            return decline_inbox(path, args.ticket)
-        return show_inbox(path, args.all)
+            return decline_inbox(journal_path, args.ticket)
+        return show_inbox(journal_path, args.all)
     return 2
 
 

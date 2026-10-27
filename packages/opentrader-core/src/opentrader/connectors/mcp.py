@@ -492,6 +492,7 @@ def _oauth_provider(
     are none; it never opens a browser on its own."""
     from mcp.client.auth import OAuthClientProvider
     from mcp.shared.auth import OAuthClientMetadata
+    from pydantic import AnyUrl
 
     redirect = f"http://127.0.0.1:{config.oauth_port}/callback"
     storage = _TokenStorage(store, config.name, redirect)
@@ -519,7 +520,7 @@ def _oauth_provider(
         server_url=config.url or "",
         client_metadata=OAuthClientMetadata(
             client_name="opentrader",
-            redirect_uris=[redirect],
+            redirect_uris=[AnyUrl(redirect)],
             grant_types=["authorization_code", "refresh_token"],
             response_types=["code"],
             token_endpoint_auth_method="none",

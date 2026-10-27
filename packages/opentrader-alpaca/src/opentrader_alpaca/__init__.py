@@ -462,11 +462,10 @@ class AlpacaAdapter:
             if crypto:  # keyed by symbol, as the crypto API serves several at once
                 rows = rows.get(instrument.symbol) or [] if isinstance(rows, dict) else []
             for b in rows:
-                values = [_dec(b.get(k)) for k in ("o", "h", "l", "c")]
+                o, h, low, c = (_dec(b.get(k)) for k in ("o", "h", "l", "c"))
                 ts = _when(b.get("t"))
-                if ts is None or any(v is None for v in values):
+                if ts is None or o is None or h is None or low is None or c is None:
                     continue
-                o, h, low, c = values
                 bars.append(
                     Bar(instrument, timeframe, ts, o, h, low, c, _dec(b.get("v")) or Decimal(0))
                 )
@@ -660,6 +659,7 @@ class AlpacaAdapter:
             _price((by_symbol.get(leg.instrument.symbol) or {}).get("filled_avg_price"))
             for leg in intent.legs
         ]
+        known = [p for p in prices if p is not None]
         avg = _dec(row.get("filled_avg_price"))
         return Order(
             row["id"],
@@ -669,7 +669,7 @@ class AlpacaAdapter:
             abs(avg) if avg is not None else None,  # Alpaca signs a credit negative
             _when(row.get("submitted_at")),
             payload,
-            leg_prices=tuple(prices) if all(p is not None for p in prices) else (),
+            leg_prices=tuple(known) if len(known) == len(prices) else (),
         )
 
     def _intent_from(self, row: Mapping[str, Any], alpaca_type: str) -> OrderIntent:

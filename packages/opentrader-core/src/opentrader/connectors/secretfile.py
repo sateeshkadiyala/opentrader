@@ -195,7 +195,7 @@ class FileSecrets:
 
     def _save(self, saved: dict[str, dict[str, str]]) -> None:
         data = self._read()
-        kdf = dict(data["kdf"]) if data else {**SCRYPT, "name": "scrypt"}
+        kdf: dict[str, Any] = dict(data["kdf"]) if data else {**SCRYPT, "name": "scrypt"}
         if not data:
             kdf["salt"] = base64.b64encode(secrets.token_bytes(16)).decode()
         salt = base64.b64decode(kdf["salt"])

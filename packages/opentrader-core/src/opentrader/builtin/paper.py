@@ -62,7 +62,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from ..connectors.descriptor import AuthField, ConnectorDescriptor, Mode, ValidationResult
 from ..core.approval import ApprovedOrder
@@ -456,6 +456,7 @@ class PaperBroker:
                     )
         # what it needs in cash: a debit, or what an opening credit spread can lose
         if intent.side is Side.BUY:
+            assert intent.limit_price is not None  # a spread always has its net limit
             need = intent.limit_price * intent.quantity * shape.multiplier
         else:
             need = Decimal(0) if all(closes) else shape.max_loss
@@ -546,17 +547,21 @@ class PaperBroker:
         touch = _touch(quote, intent.side)
         if touch is None:
             return order  # no price yet; rests until one arrives
+        # OrderIntent checks that each order type carries the prices it needs
         if intent.order_type is OrderType.LIMIT:
             limit = intent.limit_price
+            assert limit is not None
             marketable = touch <= limit if intent.side is Side.BUY else touch >= limit
             if not marketable:
                 return order
             price = limit
         elif intent.order_type is OrderType.STOP:
+            assert intent.stop_price is not None
             if touch > intent.stop_price:
                 return order  # not triggered yet
             price = touch
         elif intent.order_type is OrderType.STOP_LIMIT:
+            assert intent.stop_price is not None and intent.limit_price is not None
             triggered = bool(order.broker_payload.get("triggered"))
             if not triggered and touch > intent.stop_price:
                 return order  # not triggered yet
@@ -608,7 +613,7 @@ class PaperBroker:
                     self._orders[oid] = dataclasses.replace(other, status=OrderStatus.CANCELED)
             return
         i = order.intent
-        legs = []
+        legs: list[dict[str, Any]] = []
         if i.stop_loss is not None:
             legs.append(dict(order_type=OrderType.STOP, stop_price=i.stop_loss))
         if i.take_profit is not None:
@@ -999,7 +1004,7 @@ def _bar_day(ts: datetime) -> date:
     return utc.date() if utc.time() == time(0) else ts.astimezone(MARKET_TZ).date()
 
 
-def _usable(price: Decimal | None) -> bool:
+def _usable(price: Decimal | None) -> TypeGuard[Decimal]:
     return price is not None and price.is_finite() and price > 0
 
 

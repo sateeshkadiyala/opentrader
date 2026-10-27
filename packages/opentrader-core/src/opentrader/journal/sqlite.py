@@ -268,7 +268,9 @@ class Journal:
         with self._lock:
             rows = self._db.execute(sql, args).fetchall()
         return [
-            JournalEvent(r[0], datetime.fromisoformat(r[1]), *r[2:7], json.loads(r[7]))
+            JournalEvent(
+                r[0], datetime.fromisoformat(r[1]), r[2], r[3], r[4], r[5], r[6], json.loads(r[7])
+            )
             for r in rows
         ]
 

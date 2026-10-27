@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import Any, Protocol
 
 from ..core.models import Instrument, OptionRight, OrderStatus, Timeframe
 from ..core.options import (
@@ -124,7 +124,11 @@ def _strike(q: OptionQuote) -> Decimal:
     return q.instrument.option.strike if q.instrument.option else Decimal(0)
 
 
-def option_tools(data: OptionsDataPort) -> list[Callable[..., Any]]:
+class _OptionsFeed(MarketDataPort, OptionsDataPort, Protocol):
+    """A feed that quotes and serves option chains, as option_tools needs."""
+
+
+def option_tools(data: _OptionsFeed) -> list[Callable[..., Any]]:
     @tool(Tier.READ)
     def get_option_expirations(symbol: str) -> list:
         """List the expiration dates of a stock's listed options, nearest first.

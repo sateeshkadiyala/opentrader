@@ -37,7 +37,7 @@ opentrader-yfinance = { workspace = true }
 members = ["packages/*"]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["mypy>=1.13", "pytest>=8", "ruff>=0.6"]
 
 [tool.ruff]
 line-length = 100
@@ -45,6 +45,11 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["packages/*/src"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["packages"]

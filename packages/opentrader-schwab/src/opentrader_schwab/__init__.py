@@ -680,11 +680,10 @@ class SchwabAdapter:
             raise
         bars = []
         for c in (body or {}).get("candles") or []:
-            values = [_dec(c.get(k)) for k in ("open", "high", "low", "close")]
+            o, h, low, close = (_dec(c.get(k)) for k in ("open", "high", "low", "close"))
             ts = _millis(c.get("datetime"))
-            if ts is None or any(v is None for v in values):
+            if ts is None or o is None or h is None or low is None or close is None:
                 continue
-            o, h, low, close = values
             bars.append(
                 Bar(
                     instrument, timeframe, ts, o, h, low, close, _dec(c.get("volume")) or Decimal(0)
