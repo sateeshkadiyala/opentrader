@@ -309,7 +309,7 @@ def test_signal_run_inbox_approve_from_the_command_line(monkeypatch, capsys, tmp
             assert len(turns) < 2 or "<signal>" in prompt
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nobody is there"))
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = str(tmp_path / "journal.db")
@@ -380,7 +380,7 @@ def test_run_says_when_the_model_passes_without_a_reason(monkeypatch, capsys, tm
         def complete(self, **kwargs):
             return AssistantTurn("")
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = str(tmp_path / "journal.db")
     cli.main(["signal", "buy", "ABC", "--journal", journal])

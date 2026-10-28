@@ -191,7 +191,7 @@ def chat(monkeypatch, tmp_path, isolated_home, usage):
     (isolated_home / "usage.toml").parent.mkdir(parents=True, exist_ok=True)
     (isolated_home / "usage.toml").write_text(usage)
     model = Model()
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: model)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", lambda: model)
     inputs = iter(["hello", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     journal = tmp_path / "journal.db"
@@ -221,7 +221,7 @@ def test_usage_command_shows_the_month_by_model_and_surface(
     (isolated_home / "usage.toml").write_text(
         'monthly_tokens = 1000\n\n[models."fake:big"]\ninput_per_million = 10\n'
     )
-    monkeypatch.setattr(cli, "Journal", lambda path, **kw: Journal(path, clock=clock))
+    monkeypatch.setattr(cli.risk, "Journal", lambda path, **kw: Journal(path, clock=clock))
     assert cli.main(["usage", "--journal", str(tmp_path / "journal.db")]) == 0
     out = capsys.readouterr().out
     assert "model usage in October 2026 (New York time)" in out
@@ -439,7 +439,7 @@ def test_hosted_a_broken_usage_file_isnt_shown_to_the_customer(tmp_path, monkeyp
 
 def test_the_doctor_makes_no_unmetered_model_call(monkeypatch, capsys, tmp_path, isolated_home):
     model = Model()
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: model)
+    monkeypatch.setattr(cli.checks, "AisuiteGateway", lambda: model)
     isolated_home.mkdir(parents=True, exist_ok=True)
     (isolated_home / "usage.toml").write_text("monthly_tokens = 'lots'\n")
     journal = tmp_path / "journal.db"

@@ -290,8 +290,8 @@ def test_a_ticket_is_approved_from_telegram(monkeypatch, capsys, tmp_path):
     chat = FakeChat()
     config = tmp_path / "automation.toml"
     config.write_text('[notify]\nref = "telegram:main"\nchat = "555"\n')
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
-    monkeypatch.setattr(cli, "open_destination", lambda n, feeds=(): chat)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.alerts, "open_destination", lambda n, feeds=(): chat)
     monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nobody is there"))
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = str(tmp_path / "journal.db")

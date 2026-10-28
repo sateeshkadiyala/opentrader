@@ -33,7 +33,7 @@ def test_unknown_data_connector_degrades_gracefully(capsys):
 
 @pytest.mark.usefixtures("old_quotes_ok")
 def test_chat_exits_cleanly(monkeypatch, capsys, tmp_path):
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: object())
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", lambda: object())
     inputs = iter(["", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     (tmp_path / "ABC.csv").write_text(CSV)
@@ -95,7 +95,7 @@ def test_chat_places_an_approved_order_and_journals_it(monkeypatch, capsys, tmp_
         def complete(self, **kwargs):
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     inputs = iter(["buy 4 abc", "y", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     (tmp_path / "ABC.csv").write_text(CSV)
@@ -276,7 +276,7 @@ def test_chat_places_a_rule_covered_order_without_asking(monkeypatch, capsys, tm
         def complete(self, **kwargs):
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     inputs = iter(["buy 4 abc", "exit"])  # no "y": the rule approves
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     (tmp_path / "ABC.csv").write_text(CSV)
@@ -335,7 +335,7 @@ def test_chat_with_a_playbook(monkeypatch, capsys, tmp_path, isolated_home):
             seen["last"] = messages[-1]
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     inputs = iter(["buy 4 abc", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     (tmp_path / "ABC.csv").write_text(CSV)
@@ -390,7 +390,7 @@ def test_doctor_model_call(monkeypatch, capsys, tmp_path):
                 raise RuntimeError("bad key")
             return answers[model.split(":")[1]]
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.checks, "AisuiteGateway", Gateway)
     assert cli.main(_doctor_argv(tmp_path, "--model", "x:tools")) == 0
     assert "ok    model x:tools answered and called a tool (12 tokens)" in capsys.readouterr().out
     assert cli.main(_doctor_argv(tmp_path, "--model", "x:talks")) == 0
@@ -420,7 +420,7 @@ def test_chat_ends_when_the_token_budget_is_spent(monkeypatch, capsys, tmp_path)
         def complete(self, **kwargs):
             return AssistantTurn("hi", usage=Usage(400, 200))
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     inputs = iter(["one", "two", "never asked"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     (tmp_path / "ABC.csv").write_text(CSV)

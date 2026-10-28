@@ -1,0 +1,147 @@
+"""`playbooks`, `skills`, `pack` and `desks`: what the agent can be told to be."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from ..core.paths import home
+from ..playbooks import Library
+from ..playbooks.packs import (
+    PackError,
+    conflicts,
+    export_pack,
+    fetch_pack,
+    install_pack,
+    installed_packs,
+    printable,
+    read_pack,
+    remove_pack,
+)
+from ..triggers.alerts import safe_error
+from .common import _confirm, desk_library, library
+
+
+def list_playbooks() -> int:
+    lib = library()
+    if not lib.playbooks:
+        print("no playbooks installed")
+        return 0
+    width = max(len(n) for n in lib.playbooks)
+    for pb in sorted(lib.playbooks.values(), key=lambda p: p.name):
+        print(f"  {pb.name:<{width}}  {pb.description}  [{pb.source}]")
+        if pb.risk:
+            limits = ", ".join(f"{k} = {json.dumps(v)}" for k, v in pb.risk.items())
+            print(f"  {'':<{width}}  tighter limits: {limits}")
+    print("use one with: opentrader chat --playbook <name>")
+    print(f"add your own in {home() / 'playbooks'}/<name>/PLAYBOOK.md")
+    return 0
+
+
+def list_skills() -> int:
+    lib = library()
+    if not lib.skills:
+        print("no skills installed")
+        return 0
+    width = max(len(n) for n in lib.skills)
+    for skill in sorted(lib.skills.values(), key=lambda s: s.name):
+        print(f"  {skill.name:<{width}}  {skill.description}  [{skill.source}]")
+    print(f"add your own in {home() / 'skills'}/<name>/SKILL.md")
+    return 0
+
+
+def pack_command(args: argparse.Namespace) -> int:
+    what = args.pack_command or "list"
+    where = home()
+    try:
+        if what == "list":
+            return list_packs(where)
+        if what == "remove":
+            removed, kept = remove_pack(args.name, where)
+            print(f"removed {args.name}: " + (", ".join(removed) or "nothing was left to remove"))
+            if kept:
+                print(
+                    f"kept {', '.join(kept)}: you changed or added files there since the "
+                    "install, so they're yours now; delete them yourself if you don't want them"
+                )
+            return 0
+        if what == "export":
+            data = export_pack(
+                library(),
+                desk_library(),
+                name=args.name,
+                description=args.description or "",
+                playbooks=args.playbook or (),
+                skills=args.skill or (),
+                desk_names=args.desk or (),
+            )
+            out = Path(args.output or f"{args.name}.zip").expanduser()
+            if out.exists() and not args.force:
+                print(f"error: {out} exists; --force writes over it", file=sys.stderr)
+                return 2
+            with read_pack(data, Library(), label=str(out)) as pack:  # as others will see it
+                described = pack.describe()
+            out.write_bytes(data)  # only once it reads back as a pack
+            print("\n".join(described))
+            print(f"wrote {out}; anyone can check it with `opentrader pack show {out.name}`")
+            return 0
+        source = args.source
+        data = fetch_pack(source) if "://" in source else Path(source).expanduser().read_bytes()
+        with read_pack(data, library(), desk_library(), label=source) as pack:
+            print("\n".join(pack.describe()))
+            if what == "show":
+                return 0
+            taken = conflicts(pack, where)
+            question = f"install {pack.name}? [y/N] "
+            if taken and args.replace:
+                question = (
+                    f"install {pack.name} over {', '.join(taken)}? What it replaces is deleted "
+                    "for good: `pack remove` won't bring it back. [y/N] "
+                )
+            if not args.yes and not _confirm(question):
+                print("nothing installed")
+                return 1
+            paths = install_pack(pack, where, source=source, replace=args.replace)
+    except (PackError, OSError) as exc:
+        print(f"error: {safe_error(str(exc))}", file=sys.stderr)
+        return 2
+    print(f"installed {pack.name} into {where}: {', '.join(paths)}")
+    print("`opentrader pack remove " + pack.name + "` takes it out again")
+    return 0
+
+
+def list_packs(where: Path) -> int:
+    packs = installed_packs(where)
+    if not packs:
+        print("no packs installed; `opentrader pack install FILE_OR_LINK` adds one")
+        return 0
+    for name, e in sorted(packs.items()):
+        print(printable(f"  {name}  {e.get('description', '')}"))
+        print(
+            printable(f"    from {e.get('source', '?')} on {str(e.get('installed_at', ''))[:10]}")
+        )
+        print(printable(f"    {', '.join(e.get('paths', [])) or '(nothing left)'}"))
+    return 0
+
+
+def list_desks() -> int:
+    lib = desk_library()
+    if not lib.desks:
+        print("no desks installed")
+        return 0
+    width = max(len(n) for n in lib.desks)
+    for desk in sorted(lib.desks.values(), key=lambda d: d.name):
+        pad = " " * width
+        print(f"  {desk.name:<{width}}  {desk.description}  [{desk.source}]")
+        lead = desk.model or "the session's model"
+        book = f", {desk.playbook} playbook" if desk.playbook else ""
+        print(f"  {pad}  lead trader on {lead}{book}")
+        for role in desk.roles:
+            model = role.model or "the lead's model"
+            print(f"  {pad}  {role.name} on {model}: {role.summary()}")
+            print(f"  {pad}    tools: {', '.join(role.tools) or 'none'}")
+    print("use one with: opentrader chat --desk <name>")
+    print(f"add your own in {home() / 'desks'}/<name>.toml")
+    return 0

@@ -448,7 +448,7 @@ def test_a_tap_does_not_place_a_ticket_the_reviewer_now_rejects(monkeypatch, fre
     gate.queue = None
     [item] = inbox.pending(clock())
     clock.now += timedelta(minutes=20)  # the ok the user saw is stale: asked again
-    monkeypatch.setattr(cli, "_inbox_gate", lambda args, journal, item: gate)
+    monkeypatch.setattr(cli.automation, "_inbox_gate", lambda args, journal, item: gate)
     said = cli.tap_placer(None, journal, inbox)(item, "telegram:me")
     assert said.startswith("Not placed: the reviewer was asked again and now ")
     assert "Still in the inbox" in said and gate.broker.orders() == []
@@ -909,7 +909,7 @@ def test_cli_run_queues_with_the_verdict_and_yes_does_not_approve_a_reject(
         def complete(self, **kwargs):
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Agent)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Agent)
     fake = fake_reviewer(monkeypatch, verdict("reject", "Signal is a pump"))
     monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nobody is there"))
     (tmp_path / "ABC.csv").write_text(CSV)
@@ -943,7 +943,7 @@ def test_cli_chat_ticket_shows_the_verdict(monkeypatch, capsys, tmp_path, review
         def complete(self, **kwargs):
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Agent)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Agent)
     fake_reviewer(monkeypatch, verdict("ok", "Small and sensible"))
     inputs = iter(["buy 4 abc", "y", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
@@ -968,12 +968,12 @@ def test_doctor_checks_the_reviewer(monkeypatch, capsys, tmp_path, reviewer_risk
     argv = ["doctor", "--data", "csv", "--data-dir", str(tmp_path), "--symbol", "AAPL"]
     argv += ["--risk", str(path)]
     fake = fake_reviewer(monkeypatch, verdict("ok", "health check"))
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: fake)  # the doctor's own, metered
+    monkeypatch.setattr(cli.checks, "AisuiteGateway", lambda: fake)  # the doctor's own, metered
     assert cli.main([*argv, "--skip-model"]) == 0
     assert f"reviewer {MODEL}: skipped" in capsys.readouterr().out and fake.calls == []
 
     monkeypatch.setattr(
-        cli, "_doctor_model", lambda model, check, gateway=None: check.ok("model fine")
+        cli.checks, "_doctor_model", lambda model, check, gateway=None: check.ok("model fine")
     )
     assert cli.main(argv) == 0
     out = capsys.readouterr().out

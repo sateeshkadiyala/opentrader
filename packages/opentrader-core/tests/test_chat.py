@@ -226,8 +226,8 @@ def test_a_chat_call_reaches_the_inbox(monkeypatch, capsys, tmp_path):
     config = tmp_path / "automation.toml"
     config.write_text('[[sources]]\nref = "telegram:main"\nchats = ["-100"]\n')
     feed = Feed([msg("BUY ABC @ 10.5 SL 9")])
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
-    monkeypatch.setattr(cli, "open_feeds", lambda cfg: [(s, feed) for s in cfg.sources])
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.automation, "open_feeds", lambda cfg: [(s, feed) for s in cfg.sources])
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = str(tmp_path / "journal.db")
     desk = ["--data", "csv", "--data-dir", str(tmp_path), "--paper-state", ""]

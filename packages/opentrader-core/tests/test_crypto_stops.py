@@ -492,8 +492,8 @@ def test_the_run_loop_syncs_while_a_crypto_stop_waits_for_its_fill(monkeypatch, 
         return "data", "broker"
 
     now = [1000.0]
-    monkeypatch.setattr(cli, "open_connectors", open_connectors)
-    monkeypatch.setattr(cli, "OrderGate", Gate)
+    monkeypatch.setattr(cli.automation, "open_connectors", open_connectors)
+    monkeypatch.setattr(cli.automation, "OrderGate", Gate)
     monkeypatch.setattr(cli.clock, "monotonic", lambda: now[0])
     args = argparse.Namespace(data=None, data_dir=None, paper_state=None, broker="alpaca:paper")
     journal = Journal(clock=lambda: NOW)
@@ -513,7 +513,7 @@ def test_the_run_loop_syncs_while_a_crypto_stop_waits_for_its_fill(monkeypatch, 
 
     # and `opentrader run` calls it with no [[notify]] at all
     calls = []
-    monkeypatch.setattr(cli, "order_sync", lambda *a: lambda: calls.append(1))
+    monkeypatch.setattr(cli.automation, "order_sync", lambda *a: lambda: calls.append(1))
     monkeypatch.setattr(runner.Automation, "run_once", lambda self: [])
     config = str(tmp_path / "none.toml")
     path = str(tmp_path / "journal.db")
