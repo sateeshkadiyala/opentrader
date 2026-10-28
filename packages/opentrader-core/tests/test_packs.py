@@ -23,8 +23,8 @@ from opentrader.playbooks.packs import (
     read_pack,
     remove_pack,
 )
-from opentrader.surfaces import web as web_mod
 from opentrader.surfaces.web import Snapshot, WebApp
+from opentrader.surfaces.web import settings as web_settings
 
 PLAYBOOK = """---
 name: breakout
@@ -278,7 +278,7 @@ HEADERS = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
 
 def test_library_page(tmp_path, isolated_home, monkeypatch):
     served = {"body": make_zip(GOOD)}
-    monkeypatch.setattr(web_mod, "fetch_pack", lambda url, **kw: served["body"])
+    monkeypatch.setattr(web_settings, "fetch_pack", lambda url, **kw: served["body"])
     journal = Journal(check_same_thread=False)
     app = WebApp(
         journal,
@@ -684,7 +684,7 @@ def test_the_web_page_offers_to_install_over_whatever_is_in_the_way(
     tmp_path, isolated_home, monkeypatch
 ):
     data = make_zip(GOOD)
-    monkeypatch.setattr(web_mod, "fetch_pack", lambda url, **kw: data)
+    monkeypatch.setattr(web_settings, "fetch_pack", lambda url, **kw: data)
     # a folder of yours that doesn't load as a skill: not "replaces yours", but in the way
     (isolated_home / "skills/range-check").mkdir(parents=True)
     (isolated_home / "skills/range-check/notes.md").write_text("mine")

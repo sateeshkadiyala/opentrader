@@ -943,7 +943,7 @@ def test_slow_or_silent_connections_are_capped_and_timed_out(tmp_path, monkeypat
     import socket
     import time
 
-    from opentrader.surfaces import web as webmod
+    from opentrader.surfaces.web import server as webmod
 
     monkeypatch.setattr(webmod, "MAX_CONNECTIONS", 2)
     monkeypatch.setattr(webmod, "HANDSHAKE_SECONDS", 0.5)
