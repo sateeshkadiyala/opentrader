@@ -692,3 +692,15 @@ def test_crypto_stops_go_as_gtc_stop_limit_sells():
     assert [o.status for o in a.orders() if o.order_id == listed[0].order_id] == [
         OrderStatus.FILLED
     ]
+
+
+def test_orders_go_out_with_the_gates_client_id_and_are_found_by_it():
+    a, fake = adapter()
+    sent = contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1)))
+    order = a.submit(sent)
+    assert json.loads(fake.requests[-1].content)["client_order_id"] == sent.client_id
+    assert a.find(sent.client_id).order_id == order.order_id
+    assert a.find("ot-never-sent") is None
+    # Alpaca takes each client id once, so a lost answer retried can't place it twice
+    assert "client_order_id must be unique" in a.submit(sent).broker_payload["reason"]
+    assert len(a.orders()) == 1

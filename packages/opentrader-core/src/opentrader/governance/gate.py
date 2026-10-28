@@ -29,7 +29,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from ..core.approval import Approval, issue
+from ..core.approval import Approval, issue, new_client_id
 from ..core.crypto import floor_quantity, stop_limit_price
 from ..core.models import (
     AssetClass,
@@ -41,7 +41,7 @@ from ..core.models import (
     TimeInForce,
 )
 from ..core.options import EXPIRY_EVENTS, SETTLEMENT_SOURCES
-from ..core.ports import BrokerPort, MarketDataPort
+from ..core.ports import BrokerPort, FindsOrders, MarketDataPort
 from ..core.spreads import spread_fills
 from ..journal import Journal, JournalEvent
 from .calendar import MARKET_TZ
@@ -71,6 +71,15 @@ TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED, Orde
 PLACING_TIMEOUT = timedelta(minutes=2)
 # How long after its buy filled a stop waits for coins to sell (a position listed late).
 FREE_WAIT = timedelta(minutes=10)
+# An approved order with no answer from the broker after this long is looked up by its
+# client id (see `OrderGate.sync`); orders approved longer ago than UNCONFIRMED_FOR aren't.
+SEND_GRACE = timedelta(minutes=2)
+UNCONFIRMED_FOR = timedelta(days=3)
+
+
+class SubmitUnknown(RuntimeError):
+    """Sending an order failed and the broker couldn't be asked whether it arrived anyway, so
+    it may be live. Nothing may send it again: the next sync looks it up."""
 
 
 def _same_price(price: Decimal | None, journaled: Any) -> bool:
@@ -326,9 +335,6 @@ class OrderGate:
             )
 
         approval = Approval(approved_by, self._clock(), report.passed_names, note)
-        self.journal.record(
-            "approval", {"approval": approval}, account_ref=account, ticket_id=ticket_id
-        )
         sent, plan = intent, None
         if intent.instrument.asset_class is AssetClass.CRYPTO and intent.stop_loss is not None:
             # no crypto brackets: the gate places the stop once the buy fills (see `sync`)
@@ -340,14 +346,16 @@ class OrderGate:
                 "approved_by": approved_by,
             }
             sent = replace(intent, stop_loss=None, take_profit=None)
+        # journaled before it goes out, with what a lost answer needs to find it again
+        client_id = new_client_id()
+        approved: dict[str, Any] = {"approval": approval, "client_id": client_id}
+        if plan is not None:
+            approved["protect"] = plan
+        self.journal.record("approval", approved, account_ref=account, ticket_id=ticket_id)
         try:
-            order = self.broker.submit(issue(sent, approval))
+            order = self.broker.submit(issue(sent, approval, client_id))
         except Exception as exc:
-            msg = f"{type(exc).__name__}: {exc}"
-            self.journal.record(
-                "order_error", {"error": msg}, account_ref=account, ticket_id=ticket_id
-            )
-            raise
+            order = self._lost_answer(exc, client_id, account, ticket_id)
         self._record_order(order, ticket_id)
         message = f"order {order.status.value}"
         if rule is not None:
@@ -364,6 +372,74 @@ class OrderGate:
             message += self._protection_words(order.order_id)
         return ProposalResult(ticket_id, "submitted", report, order, message, approved_by, review)
 
+    def _lost_answer(self, exc: Exception, client_id: str, account: str, ticket_id: str) -> Order:
+        """Sending failed: the order the broker took anyway, when it can be asked and has it
+        (the answer was lost, not the order). Otherwise the error is journaled and raised,
+        as `SubmitUnknown` when the broker couldn't be asked."""
+        msg = f"{type(exc).__name__}: {exc}"
+        if isinstance(self.broker, FindsOrders):
+            try:
+                found = self.broker.find(client_id)
+            except Exception:
+                self.journal.record(
+                    "order_error",
+                    {"error": msg, "unknown": True},
+                    account_ref=account,
+                    ticket_id=ticket_id,
+                )
+                raise SubmitUnknown(
+                    f"{msg}; the broker couldn't be asked whether the order arrived, so it "
+                    "may be live: opentrader looks it up on the next sync and won't send it "
+                    "again"
+                ) from exc
+            if found is not None:
+                return found
+        self.journal.record("order_error", {"error": msg}, account_ref=account, ticket_id=ticket_id)
+        raise exc
+
+    def _unconfirmed(self) -> None:
+        """Look up approved orders the broker never answered for (the process stopped while
+        sending, or the connection dropped and the broker couldn't be asked), by their client
+        id, once: journaled as found, with a crypto buy's stop plan, or as `order_checked`
+        when the broker has none. Orders still being sent (SEND_GRACE) are left alone."""
+        if not isinstance(self.broker, FindsOrders):
+            return
+        now = self._clock()
+        since = now - UNCONFIRMED_FOR
+        answered = {
+            e.ticket_id
+            for kind in ("order", "order_checked", "order_error")
+            for e in self.journal.events(kind=kind, since=since)
+            if not e.payload.get("unknown")  # an error that left it unknown isn't an answer
+        }
+        for approved in self.journal.events(kind="approval", since=since):
+            client_id = approved.payload.get("client_id")
+            if not client_id or approved.ticket_id in answered or now - approved.ts < SEND_GRACE:
+                continue
+            try:
+                found = self.broker.find(client_id)
+            except Exception:
+                continue  # the broker can't be asked now: tried again on the next sync
+            account = approved.account_ref
+            if found is None:
+                self.journal.record(
+                    "order_checked",
+                    {"client_id": client_id, "found": False},
+                    account_ref=account,
+                    ticket_id=approved.ticket_id,
+                )
+                continue
+            self._record_order(found, approved.ticket_id)
+            plan = approved.payload.get("protect")
+            if plan and found.status is not OrderStatus.REJECTED:
+                self.journal.record(
+                    "protective_stop",
+                    plan,
+                    account_ref=account,
+                    ticket_id=approved.ticket_id,
+                    order_id=found.order_id,
+                )
+
     def cancel(self, order_id: str) -> Order:
         order = self.broker.cancel(order_id)
         self._record_order(order, self._ticket_for(order_id))
@@ -374,7 +450,8 @@ class OrderGate:
         and the stop-loss and take-profit legs a broker places once a bracketed buy fills.
         Orders the broker books for a contract at expiry (linked to the last order on it) are
         journaled the same way, with an `option_exercise`, `option_assignment` or
-        `option_expired` event saying what happened.
+        `option_expired` event saying what happened. Approved orders the broker never
+        answered for are looked up first (see `_unconfirmed`), so none is lost or sent twice.
 
         Also takes the day's opening equity snapshot, the daily-loss baseline, the first time it
         runs each market day. The CLI calls this when a session starts and after every turn.
@@ -383,6 +460,7 @@ class OrderGate:
         self._start_of_day_equity(
             account.account_ref, account.equity, self._market_day_start(self._clock())
         )
+        self._unconfirmed()
         known = self._journaled_orders()
         if not known:
             return []
