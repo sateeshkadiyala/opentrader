@@ -298,6 +298,30 @@ class RateLimit:
             return True
 
 
+def _drain(request: Any) -> None:
+    """Read one request's head and body, which a client may send in several pieces, up to
+    MAX_BODY past the head. Stops early when the client goes quiet or closes."""
+    data = b""
+    limit = MAX_BODY + 8192
+    while b"\r\n\r\n" not in data and len(data) < limit:
+        piece = request.recv(limit - len(data))
+        if not piece:
+            return
+        data += piece
+    head, _, rest = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length" and value.strip().isdigit():
+            length = min(int(value.strip()), MAX_BODY)
+    left = length - len(rest)
+    while left > 0:
+        piece = request.recv(min(left, 65536))
+        if not piece:
+            return
+        left -= len(piece)
+
+
 class _Server(ThreadingHTTPServer):
     """A threading server that handles at most `slots` requests at once."""
 
@@ -316,7 +340,7 @@ class _Server(ThreadingHTTPServer):
                 request.settimeout(0.5)
                 # read the request first: closing with it unread resets the connection, and
                 # the client sees a broken pipe instead of the 503
-                request.recv(MAX_BODY + 8192)
+                _drain(request)
                 request.sendall(head.encode() + body)
             except OSError:
                 pass
