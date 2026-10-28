@@ -717,3 +717,99 @@ def test_a_fill_carries_alpacas_fill_time():
     a, fake = adapter()
     order = a.submit(contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1))))
     assert order.status is OrderStatus.FILLED and order.filled_at == fake.now
+
+
+def option_gate(fake):
+    from opentrader.core import AssetClass
+    from opentrader.governance import OrderGate, RiskLimits
+    from opentrader.journal import Journal
+
+    a, _ = adapter(fake)
+    journal = Journal(clock=lambda: fake.now)
+    limits = RiskLimits(asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}))
+    return OrderGate(a, a, journal, limits, lambda t: True, clock=lambda: fake.now), journal
+
+
+def buy_call(gate, contracts=1):
+    from opentrader.core import resolve_instrument
+
+    intent = OrderIntent(
+        "alpaca:paper",
+        resolve_instrument(CALL),
+        Side.BUY,
+        D(contracts),
+        OrderType.LIMIT,
+        limit_price=D("2.60"),
+    )
+    return gate.propose(intent).order
+
+
+def activity(kind, symbol, qty, **row):
+    return {
+        "id": f"20261120::{kind}-{symbol}",
+        "activity_type": kind,
+        "date": "2026-11-20",
+        "symbol": symbol,
+        "qty": qty,
+        "status": "executed",
+        **row,
+    }
+
+
+def test_an_exercise_alpaca_reports_closes_the_call_and_books_the_shares():
+    from opentrader.journal import trade_results
+
+    fake = FakeAlpaca(AAPL=190, **{CALL: 2.5})
+    gate, journal = option_gate(fake)
+    bought = buy_call(gate)
+    fake.activities += [
+        activity("OPEXC", CALL, "-1", net_amount="0"),
+        activity("OPTRD", "AAPL", "100", price="190", net_amount="-19000"),
+        activity("OPEXP", "MSFT261120C00400000", "-1"),  # not opentrader's: left alone
+    ]
+    gate.sync()
+    [event] = journal.events(kind="option_exercise")
+    assert event.payload["message"] == "AAPL 190 call exercised: bought 100 AAPL at 190"
+    assert event.payload["cash"] == "-19000" and event.payload["settled"] == "shares"
+    results = trade_results(journal)
+    [trade] = results.trades
+    assert trade.symbol == CALL and trade.exit_price == 0 and trade.exit == "exercise"
+    assert trade.closed_at == datetime(2026, 11, 20, 21, 0, tzinfo=UTC)  # 4pm in New York
+    assert [(lot.symbol, lot.quantity, lot.price) for lot in results.open_lots] == [
+        ("AAPL", D(100), D(190))
+    ]
+    settled = {e.order_id: e.payload["order"]["parent_id"] for e in journal.events(kind="order")}
+    assert settled["alpaca-act-20261120::OPEXC-" + CALL] == bought.order_id
+    assert not any("MSFT" in oid for oid in settled)
+    gate.sync()
+    assert len(journal.events(kind="fill")) == 3  # read again: nothing journaled twice
+
+
+def test_a_contract_alpaca_expires_worthless_is_closed_at_nothing():
+    from opentrader.journal import trade_results
+
+    fake = FakeAlpaca(AAPL=180, **{CALL: 2.5})
+    gate, journal = option_gate(fake)
+    buy_call(gate, contracts=2)
+    fake.activities.append(activity("OPEXP", CALL, "-2"))
+    gate.sync()
+    [event] = journal.events(kind="option_expired")
+    assert event.payload["message"] == "2 AAPL 190 calls expired worthless"
+    [trade] = trade_results(journal).trades
+    assert trade.quantity == 2 and trade.exit_price == 0 and trade.exit == "expiry"
+    assert trade_results(journal).open_lots == ()
+
+
+def test_settlements_are_read_at_most_every_few_minutes():
+    fake = FakeAlpaca(AAPL=190)
+    a, _ = adapter(fake)
+    a.settlements()
+    a.settlements()
+    reads = [r for r in fake.requests if r.url.path == "/v2/account/activities"]
+    assert len(reads) == 1
+    assert set(reads[0].url.params["activity_types"].split(",")) == {
+        "OPEXC",
+        "OPASN",
+        "OPEXP",
+        "OPTRD",
+    }

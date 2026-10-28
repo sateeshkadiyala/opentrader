@@ -88,6 +88,19 @@ class LooksUpOrders(Protocol):
 
 
 @runtime_checkable
+class ReportsSettlements(Protocol):
+    """A broker that settles option contracts itself and says so apart from its orders
+    (Alpaca: account activities). The gate journals what it reports like a paper account's
+    expiry orders, linked to the order that opened each contract."""
+
+    def settlements(self) -> list[Order]:
+        """Recent exercises, assignments and expiries as filled orders: the contract's
+        closing order carries `broker_payload["option_event"]` (see `builtin.paper`), and
+        it and any share order name the contract in `broker_payload["contract"]`."""
+        ...
+
+
+@runtime_checkable
 class SignalSource(Protocol):
     """A chat connector's feed. `opentrader run` polls it on every pass."""
 

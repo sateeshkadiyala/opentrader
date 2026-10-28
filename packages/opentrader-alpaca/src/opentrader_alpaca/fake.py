@@ -66,6 +66,9 @@ class FakeAlpaca:
         self.key_id = "PKTEST"
         self.secret = "secret"
         self.now = datetime(2026, 10, 15, 16, 0, tzinfo=UTC)
+        # Non-trade activities, as Alpaca lists them: a test adds exercises, assignments and
+        # expiries here (see `AlpacaAdapter.settlements`).
+        self.activities: list[dict[str, Any]] = []
         self.splits: dict[str, float] = {}  # symbol -> ratio of a split on the latest bar's day
         self.client_id, self.client_secret = "fake-client", "fake-client-secret"
         self.codes: dict[str, dict[str, str]] = {}  # code -> what was granted
@@ -102,6 +105,9 @@ class FakeAlpaca:
             if len(parts) == 4 and parts[:2] == ["v2", "stocks"] and parts[3] == "bars":
                 return self._bars(parts[2], request)
             return self._json(404, {"message": "not found"})
+        if path == "/v2/account/activities":
+            kinds = set(request.url.params.get("activity_types", "").split(","))
+            return self._json(200, [a for a in self.activities if a["activity_type"] in kinds])
         if path == "/v2/account":
             return self._json(200, self._account())
         if path == "/v2/positions":

@@ -500,7 +500,9 @@ def test_expiries_alert_once_and_their_fills_dont():
     assert [n.title for n in a.sent] == [
         "AAPL 190 call exercised",
         "AAPL 180 put expired worthless",
+        "Check the stops on AAPL",  # the 100 shares the exercise bought have none
     ]
+    assert "The 100 AAPL held have no stop" in a.sent[2].body
     body = "AAPL 190 call exercised: bought 100 AAPL at 190. Cash -$19,000.00."
     assert a.sent[0].body == body
     assert a.sent[0].level == "warning" and a.sent[1].level == "info"

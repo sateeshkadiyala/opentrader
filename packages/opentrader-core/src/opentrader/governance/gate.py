@@ -41,7 +41,13 @@ from ..core.models import (
     TimeInForce,
 )
 from ..core.options import EXPIRY_EVENTS, SETTLEMENT_SOURCES
-from ..core.ports import BrokerPort, FindsOrders, LooksUpOrders, MarketDataPort
+from ..core.ports import (
+    BrokerPort,
+    FindsOrders,
+    LooksUpOrders,
+    MarketDataPort,
+    ReportsSettlements,
+)
 from ..core.spreads import spread_fills
 from ..journal import Journal, JournalEvent
 from .calendar import MARKET_TZ
@@ -80,6 +86,14 @@ UNCONFIRMED_FOR = timedelta(days=3)
 class SubmitUnknown(RuntimeError):
     """Sending an order failed and the broker couldn't be asked whether it arrived anyway, so
     it may be live. Nothing may send it again: the next sync looks it up."""
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def _num(value: Decimal) -> str:
+    return format(value.normalize(), "f")
 
 
 def _filled(last: JournalEvent | None) -> tuple[Decimal, Decimal | None]:
@@ -505,7 +519,110 @@ class OrderGate:
             if self._record_order(order, ticket_id):
                 changed.append(order)
         unlisted = self._unlisted(account.account_ref, orders)
-        return changed + unlisted + self._protect(orders)
+        settled = self._settled(account.account_ref)
+        changed = changed + unlisted + settled
+        self._stops_after_settlement(account.account_ref, changed)
+        return changed + self._protect(orders)
+
+    def _settled(self, account_ref: str) -> list[Order]:
+        """What a broker that settles contracts itself reports (see `ReportsSettlements`),
+        journaled for the contracts opentrader opened: linked to the last order on each, the
+        share order first, then the contract's with its `option_event`."""
+        if not isinstance(self.broker, ReportsSettlements):
+            return []
+        try:
+            reported = self.broker.settlements()
+        except Exception:
+            return []  # the broker can't be read now: tried again on the next sync
+        if not reported:
+            return []
+        opened: dict[str, tuple[str, str | None]] = {}  # contract: last order on it, ticket
+        for event in self.journal.events(kind="order", account_ref=account_ref):
+            intent = event.payload["order"]["intent"]
+            if intent.get("source") in SETTLEMENT_SOURCES:
+                continue
+            symbols = [intent["instrument"]["symbol"]]
+            symbols += [leg["instrument"]["symbol"] for leg in intent.get("legs") or ()]
+            for symbol in symbols:
+                opened[symbol] = (event.order_id or "", event.ticket_id)
+        changed = []
+        for order in sorted(reported, key=lambda o: "option_event" in o.broker_payload):
+            found = opened.get(str(order.broker_payload.get("contract")))
+            if found is None:
+                continue  # a contract opened outside opentrader: the broker's own business
+            parent_id, ticket_id = found
+            order = replace(order, parent_id=parent_id)
+            if self._record_order(order, ticket_id):
+                changed.append(order)
+        return changed
+
+    def _stops_after_settlement(self, account_ref: str, changed: Sequence[Order]) -> None:
+        """After an exercise or assignment moved shares, the stops on them: canceled when
+        the shares are all gone (called away, say), so none sells shares no longer held,
+        which would open a short; said when they would sell more than is left, or when
+        shares arrived with no stop. Each is journaled as `settlement_stops`, for alerts."""
+        moved: dict[str, tuple[Decimal, str]] = {}  # underlying: shares moved, what happened
+        for order in changed:
+            event = order.broker_payload.get("option_event")
+            if not isinstance(event, dict) or event.get("kind") not in EXPIRY_EVENTS:
+                continue
+            try:
+                shares = Decimal(str(event.get("shares") or 0))
+            except ArithmeticError:
+                continue
+            if shares:
+                moved[str(event["underlying"])] = (shares, str(event.get("message") or ""))
+        if not moved:
+            return
+        try:
+            positions = self.broker.positions()
+            orders = self.broker.orders()
+        except Exception:
+            return  # the broker can't be read now; the desk still shows shares without a stop
+        for symbol, (shares, what) in moved.items():
+            held = sum((p.quantity for p in positions if p.instrument.symbol == symbol), Decimal(0))
+            stops = [
+                o
+                for o in orders
+                if o.intent.instrument.symbol == symbol
+                and o.intent.side is Side.SELL
+                and o.intent.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
+                and o.status not in TERMINAL
+            ]
+            selling = sum((o.intent.quantity - o.filled_quantity for o in stops), Decimal(0))
+            canceled, failed = [], []
+            if held <= 0 and stops:
+                for stop in stops:
+                    try:
+                        self.cancel(stop.order_id)
+                        canceled.append(stop.order_id)
+                    except Exception as exc:
+                        failed.append(f"{stop.order_id} ({type(exc).__name__}: {exc})")
+                message = (
+                    f"{what}. No {symbol} is left, so its "
+                    f"{_count(len(canceled), 'stop')} {'was' if len(canceled) == 1 else 'were'}"
+                    f" canceled: {'it' if len(canceled) == 1 else 'they'} would have sold "
+                    "shares you no longer hold."
+                )
+                if failed:
+                    message += f" Couldn't cancel {', '.join(failed)}: cancel it at the broker."
+            elif held > 0 and selling > held:
+                message = (
+                    f"{what}. {_num(held)} {symbol} are left, but stops would sell "
+                    f"{_num(selling)}: change them on the symbol's page."
+                )
+            elif held > 0 and shares > 0 and not stops:
+                message = (
+                    f"{what}. The {_num(held)} {symbol} held have no stop: add one on the "
+                    "symbol's page if you want one."
+                )
+            else:
+                continue
+            self.journal.record(
+                "settlement_stops",
+                {"symbol": symbol, "message": message, "canceled": canceled, "failed": failed},
+                account_ref=account_ref,
+            )
 
     def _unlisted(self, account_ref: str, orders: Sequence[Order]) -> list[Order]:
         """This account's orders still open in the journal that the broker's listing left
