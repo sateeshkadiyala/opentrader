@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import time
 import urllib.error
@@ -177,7 +178,9 @@ def test_run_explains_a_port_in_use(capsys, tmp_path):
         taken.listen()
         port = taken.getsockname()[1]
         assert cli.start_webhook(str(tmp_path / "j.db"), ("127.0.0.1", port)) is None
-    assert f"lsof -i :{port}" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "another program has that port" in err
+    assert f"findstr :{port}" in err if os.name == "nt" else f"lsof -i :{port}" in err
 
 
 def test_alerts_follow_the_journal_order(alerts):
@@ -212,6 +215,7 @@ def test_junk_posts_dont_starve_real_alerts(tmp_path):
         b'{"alert": "x", "secret": "s", "n": 1' + b"0" * 5000 + b"}",
         b"[" * 100000 + b"]" * 100000,
     ],
+    ids=["huge-number", "deep-nesting"],  # short ids: Windows caps an environment variable
 )
 def test_parse_alert_refuses_malformed_json(alerts, raw):
     store, _ = alerts

@@ -703,7 +703,7 @@ class McpBridge:
             if state.runner is not None:
                 state.runner.cancel()
         except Exception as exc:
-            state.error = state.mask(_describe(exc))
+            state.error = state.mask(_describe(exc, state.config.command))
         finally:
             state.connecting = False
 
@@ -829,7 +829,7 @@ class McpBridge:
     def _errlog(self, server: str) -> IO[str]:
         """Server stderr goes to ~/.opentrader/logs/mcp-<server>.log, not the terminal."""
         if self._log_dir is None:
-            log = open(os.devnull, "w")  # noqa: SIM115 - closed in close()
+            log = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115 - closed in close()
         else:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             log = open(self._log_dir / f"mcp-{server}.log", "a", encoding="utf-8")  # noqa: SIM115
@@ -940,8 +940,9 @@ class _http:
             await self._client.aclose()
 
 
-def _describe(exc: BaseException) -> str:
-    """The innermost useful message of an exception, unwrapping anyio's exception groups."""
+def _describe(exc: BaseException, command: str | None = None) -> str:
+    """The innermost useful message of an exception, unwrapping anyio's exception groups.
+    `command` is the server's program, for when starting it failed."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
     if isinstance(exc, McpLoginRequired):
@@ -950,8 +951,8 @@ def _describe(exc: BaseException) -> str:
     if cause is not None and isinstance(cause, McpLoginRequired):
         return str(cause)
     text = str(exc).strip()
-    if isinstance(exc, FileNotFoundError) and exc.filename:
-        return f"command not found: {exc.filename}"
+    if isinstance(exc, FileNotFoundError) and (exc.filename or command):
+        return f"command not found: {exc.filename or command}"  # Windows names no file
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 

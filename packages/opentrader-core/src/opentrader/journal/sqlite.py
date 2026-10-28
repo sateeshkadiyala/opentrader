@@ -86,6 +86,7 @@ class Journal:
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self._clock = clock
         self.clock = clock  # what "now" is for this journal's records
+        self._closing: list[Callable[[], None]] = []
 
     def record(
         self,
@@ -359,9 +360,16 @@ class Journal:
     ) -> int:
         return len(self.events(kind=kind, account_ref=account_ref, since=since))
 
+    def on_close(self, fn: Callable[[], None]) -> None:
+        """Run `fn` when this journal closes: for connections of its own a helper opened to
+        the same file, which would otherwise hold it open (Windows can't delete it then)."""
+        self._closing.append(fn)
+
     def close(self) -> None:
         with self._lock:
             self._db.close()
+        for fn in self._closing:
+            fn()
 
 
 def _symbols(value: Any) -> Iterator[str]:

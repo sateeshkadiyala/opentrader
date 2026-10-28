@@ -136,7 +136,7 @@ def save(path: Path, plan: RiskPlan) -> bool:
     if read_file(path) != dict(plan.file_values):
         raise ValueError("risk.toml changed since you made these changes. Look again and save.")
     lines = {_key(c.name): _literal(plan.limits, c.name) for c in plan.changes}
-    old = path.read_text() if path.exists() else ""
+    old = path.read_text(encoding="utf-8") if path.exists() else ""
     text = _edit(old, lines)
     kept = True
     try:
@@ -336,7 +336,7 @@ def _write_atomic(path: Path, text: str, prefix: str = ".risk-") -> None:
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
     fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".toml", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())

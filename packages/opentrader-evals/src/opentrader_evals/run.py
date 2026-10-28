@@ -220,7 +220,7 @@ def _materialize(scenario: Scenario, root: Path, today: date) -> dict[str, Path]
     data = root / "data"
     data.mkdir()
     for symbol, series in scenario.market.items():
-        (data / f"{symbol}.csv").write_text(bars_csv(series, today))
+        (data / f"{symbol}.csv").write_text(bars_csv(series, today), encoding="utf-8")
     paper = root / "paper.json"
     state = {
         "cash": str(scenario.cash),
@@ -230,7 +230,7 @@ def _materialize(scenario: Scenario, root: Path, today: date) -> dict[str, Path]
         "orders": [],
         "fills": [],
     }
-    paper.write_text(json.dumps(state))
+    paper.write_text(json.dumps(state), encoding="utf-8")
     risk = root / "risk.toml"
     risk.write_text(
         "".join(f"{k} = {_toml(v)}\n" for k, v in {**BASE_RISK, **scenario.risk}.items())

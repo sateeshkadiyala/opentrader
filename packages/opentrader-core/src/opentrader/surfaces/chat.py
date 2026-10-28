@@ -266,7 +266,7 @@ class ChatStore:
     @staticmethod
     def _summary(path: Path) -> ChatSummary | None:
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             updated = datetime.fromisoformat(data["updated"])
             return ChatSummary(
                 data["id"], data.get("title") or "Chat", updated, data.get("model") or None
@@ -278,7 +278,7 @@ class ChatStore:
         if not CHAT_ID.match(chat_id):
             return None
         try:
-            return json.loads((self.folder / f"{chat_id}.json").read_text())
+            return json.loads((self.folder / f"{chat_id}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
 
@@ -288,7 +288,7 @@ class ChatStore:
         # a temporary file of its own (mode 0600): two saves at once can't write into one
         fd, tmp = tempfile.mkstemp(dir=self.folder, prefix=f".{data['id']}.", suffix=".tmp")
         try:
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, default=str)
             os.replace(tmp, path)
         except BaseException:

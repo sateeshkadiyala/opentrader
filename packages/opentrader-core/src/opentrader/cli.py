@@ -6,6 +6,7 @@ commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs`, `inbox`, `br
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import math
@@ -17,7 +18,7 @@ import time as clock
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -67,7 +68,7 @@ from .connectors.mcp import (
 from .connectors.tools import broker_tools, market_data_tools
 from .core.models import Instrument, OrderIntent, OrderStatus, Side
 from .core.options import EXPIRY_EVENTS, OptionsDataPort, describe_contract, resolve_instrument
-from .core.paths import home
+from .core.paths import MODES_APPLY, home
 from .core.ports import BrokerPort, MarketDataPort, Notifier, Port
 from .core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from .desks import Consult, Consults, DeskConfig, DeskError, DeskLibrary, lead_prompt, load_desks
@@ -1601,7 +1602,7 @@ def _doctor_secrets(check: Checkup, remote: bool) -> bool:
             if not remote:
                 check.note("        connector keys must come from environment variables")
             return False
-        if mode is not None and mode != "0600":
+        if mode is not None and MODES_APPLY and mode != "0600":
             check.fail(f"secrets file {backend.path} is {mode}; run `chmod 600 {backend.path}`")
             return False
         key_file = os.environ.get(KEY_FILE_ENV) if not os.environ.get(KEY_ENV) else None
@@ -1649,7 +1650,9 @@ def _doctor_remote(server: UiServer, check: Checkup, store_ok: bool) -> None:
         mode = file_mode(home() / name)
         if mode is None:
             continue
-        if mode == "0600":
+        if not MODES_APPLY:
+            check.ok(f"{name} is in your user folder (Windows has no file modes to check)")
+        elif mode == "0600":
             check.ok(f"{name} is 0600")
         else:
             check.fail(f"{home() / name} is {mode}; run `chmod 600 {home() / name}`")
@@ -3212,6 +3215,18 @@ def progress(kind: str, data: Any) -> None:
         print(f"          · the {data.role} {said} ({data.seconds:.1f}s)", flush=True)
 
 
+def loop_zone() -> tzinfo | None:
+    """The zone of the signal loop's time stamps: New York in a loop the UI started, as its
+    Activity page says (TZ does that too, but Windows ignores it), else this computer's."""
+    from .surfaces.runner import PARENT_ENV
+
+    return MARKET_TZ if os.environ.get(PARENT_ENV) else None
+
+
+def _stamp() -> str:
+    return datetime.now(loop_zone()).strftime("%H:%M:%S")
+
+
 def run_lock(journal_path: str) -> Any:
     """Hold the lock that lets one signal loop work a journal at a time, so two loops don't
     hand the same signal to the agent twice. Returns the open lock file, to keep open while
@@ -3220,7 +3235,7 @@ def run_lock(journal_path: str) -> Any:
         return True  # a journal no other process can see
     path = Path(f"{journal_path}.run.lock")
     try:
-        f = open(path, "a+")  # noqa: SIM115 (held for the life of the loop)
+        f = open(path, "a+", encoding="utf-8")  # noqa: SIM115 (held for the life of the loop)
     except OSError:
         return True  # nowhere to put a lock: carry on without one
     try:
@@ -3231,6 +3246,7 @@ def run_lock(journal_path: str) -> Any:
         try:
             import msvcrt
 
+            f.seek(0)  # every loop locks the same first byte, wherever "a+" left it
             # typeshed declares these only when checking for Windows
             msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         except ImportError:
@@ -3333,7 +3349,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         )
         if desk.gate is None:
             raise SetupError("no broker or market data; orders can't be proposed")
-        stamp = datetime.now().strftime("%H:%M:%S")
+        stamp = _stamp()
         with_desk = f" with the {team} desk" if team else ""
         print(f"{stamp}  {origin}: asking {desk.model}{with_desk}", flush=True)
         return Agent(desk.engine, desk.session)
@@ -3343,7 +3359,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         return 2
 
     def call_arrived(signal: Any) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S")
+        stamp = _stamp()
         side = signal.side.value if signal.side else "idea"
         who = f" from {signal.author}" if signal.author else ""
         what = describe_contract(signal.instrument)
@@ -3421,7 +3437,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
                 notify_pass(args, journal, inbox, config, approvals, calendar, outbox, sync)
             outcomes = automation.run_once()
             for outcome in outcomes:
-                stamp = datetime.now().strftime("%H:%M:%S")
+                stamp = _stamp()
                 if outcome.error:
                     print(f"{stamp}  {outcome.origin}: failed, {outcome.error}")
                 elif outcome.tickets:
@@ -3514,7 +3530,7 @@ def notify_pass(
 ) -> None:
     """Act on taps and send Telegram's tickets, send the other alerts, and the morning
     brief where it is due. Nothing here may stop the run: each failure is a line."""
-    stamp = datetime.now().strftime("%H:%M:%S")
+    stamp = _stamp()
     if approvals is not None:
         try:
             for line in approvals.run_once():
@@ -3544,7 +3560,7 @@ def check_fills(sync: Callable[[], None] | None) -> None:
         sync()
     except Exception as exc:  # the broker being down must not stop the run
         error = safe_error(f"{type(exc).__name__}: {exc}")
-        print(f"{datetime.now():%H:%M:%S}  couldn't check for fills: {error}", flush=True)
+        print(f"{_stamp()}  couldn't check for fills: {error}", flush=True)
 
 
 def list_jobs(config_path: str, journal_path: str | None) -> int:
@@ -3665,23 +3681,26 @@ def _listen_address(value: str) -> tuple[str, int]:
 
 def start_webhook(journal_path: str, address: tuple[str, int]) -> WebhookServer | None:
     def arrived(signal: Any, fresh: bool) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S")
+        stamp = _stamp()
         what = f"{signal.side.value if signal.side else 'idea'} {signal.instrument.symbol}"
         status = "queued" if fresh else "a repeat, ignored"
         print(f"{stamp}  {signal.source}: {what} {status}", flush=True)
 
     def refused(reason: str) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S")
+        stamp = _stamp()
         print(f"{stamp}  webhook refused an alert: {reason}", flush=True)
 
     try:
         server = WebhookServer(journal_path, *address, on_signal=arrived, on_refused=refused)
     except OSError as exc:
         print(f"error: can't listen on {address[0]}:{address[1]}: {exc}", file=sys.stderr)
-        if "in use" in str(exc):
+        # Windows says 10048 for a port in use, or 10013 when its owner holds it exclusively
+        if exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) in (10013, 10048):
+            port = address[1]
+            which = f"`netstat -ano | findstr :{port}`" if os.name == "nt" else f"`lsof -i :{port}`"
             print(
                 f"another program has that port, often an earlier `opentrader run`; "
-                f"`lsof -i :{address[1]}` shows which, or pick another port",
+                f"{which} shows which, or pick another port",
                 file=sys.stderr,
             )
         return None
@@ -4436,7 +4455,7 @@ def ui_login(action: str) -> int:
         login = status.login
         found = {True: "found", False: "NOT found", None: "not checked"}[status.secret_found]
         print(f"UI login: {login.username}, set up {login.created}")
-        print(f"  {path} ({status.mode})")
+        print(f"  {path} ({status.mode})" if MODES_APPLY else f"  {path}")
         print(f"  password: scrypt (n={login.password.get('n')}), never stored in the clear")
         every = f"TOTP, {r.DIGITS} digits every {r.STEP}s"
         print(f"  two-factor: {every}; secret in {login.kept_in} ({found})")

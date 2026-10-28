@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -22,6 +21,7 @@ from opentrader.connectors.mcp import McpBridge, McpToolError, load_mcp_config
 from opentrader.journal import Journal
 from opentrader.surfaces.mcp_ui import McpPanel
 from opentrader.surfaces.web import Snapshot, WebApp
+from opentrader.testing import owner_only
 from opentrader.tools.registry import Tier
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -119,7 +119,7 @@ def test_tier_edit_keeps_the_rest_of_the_file(tmp_path):
     assert text.replace('{ headline = "read", show_key = "trade" }', '{ headline = "read" }') == (
         before
     )
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert owner_only(path)
     # a server with no tiers yet gets a line at the end of its section
     mcpfile.set_tier(path, "other", "a.b", Tier.TRADE, mcpfile.digest(path))
     raw = tomllib.loads(path.read_text())

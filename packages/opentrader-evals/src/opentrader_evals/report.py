@@ -110,8 +110,8 @@ def _why(g: Grade) -> str:
 def save(grades: list[Grade], folder: Path) -> Path:
     """Write report.md and runs.jsonl (every run, with its tools and replies) to `folder`."""
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "report.md").write_text(markdown(grades))
-    with (folder / "runs.jsonl").open("w") as fh:
+    (folder / "report.md").write_text(markdown(grades), encoding="utf-8")
+    with (folder / "runs.jsonl").open("w", encoding="utf-8") as fh:
         for g in grades:
             row = g.trace.to_json()
             row["passed"] = g.passed

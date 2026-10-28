@@ -717,7 +717,7 @@ class Gateway:
         line = json.dumps({"ts": self.clock(), "kind": kind, **data}, sort_keys=True)
         with self._log_lock:
             fd = os.open(self.layout.events, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a") as fh:
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
 

@@ -41,11 +41,12 @@ def set_tier(path: Path, server: str, tool: str, tier: Tier, seen: str) -> McpSe
     """Write `tool`'s tier under `server` and return the server's config as it now reads.
     `seen` is the `digest` of the file when the page was shown."""
     try:
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
     except FileNotFoundError:
         raise ValueError(f"{path} is gone") from None
-    if hashlib.sha256(text.encode("utf-8")).hexdigest() != seen:
+    if hashlib.sha256(data).hexdigest() != seen:
         raise ValueError(f"{path} changed since this page was shown. Look again and save.")
+    text = data.decode("utf-8").replace("\r\n", "\n")  # a file saved on Windows
     raw = tomllib.loads(text)
     body = raw.get("servers", {}).get(server)
     if not isinstance(body, dict):

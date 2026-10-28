@@ -45,6 +45,10 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+# text files are UTF-8 everywhere: Windows would otherwise read and write its locale's code page
+extend-select = ["PLW1514"]
+preview = true
+explicit-preview-rules = true
 
 [tool.mypy]
 python_version = "3.11"
