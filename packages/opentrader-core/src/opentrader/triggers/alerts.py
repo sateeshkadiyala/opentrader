@@ -366,7 +366,10 @@ class Outbox:
             Alert(
                 "fills",
                 str(e.order_id),
-                Notification(f"Filled: {symbol}", f"{what}.{money}"),
+                Notification(
+                    f"{'Partly filled' if e.payload.get('partial') else 'Filled'}: {symbol}",
+                    f"{what}.{money}",
+                ),
                 e.ticket_id,
                 e.id,
             )

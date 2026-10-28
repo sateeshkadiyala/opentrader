@@ -157,7 +157,8 @@ class Journal:
     def record_order_if(
         self,
         order_id: str,
-        records: Sequence[tuple[str, dict[str, Any]]],
+        records: Sequence[tuple[str, dict[str, Any]]]
+        | Callable[[JournalEvent | None], Sequence[tuple[str, dict[str, Any]]]],
         *,
         account_ref: str | None,
         ticket_id: str | None,
@@ -166,6 +167,7 @@ class Journal:
         """Record each (kind, payload) for an order only if `allow` passes on its latest
         "order" event (None when there's none yet), in one write-locked transaction like
         `record_if`: two processes syncing the same fill record it once. True when recorded.
+        `records` may be a function of that event, for what depends on it (a fill's size).
         """
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
@@ -174,6 +176,8 @@ class Journal:
                 if not allow(last[0] if last else None):
                     self._db.rollback()
                     return False
+                if callable(records):
+                    records = records(last[0] if last else None)
                 for kind, payload in records:
                     self._insert(kind, payload, account_ref, ticket_id, order_id)
             except BaseException:

@@ -41,7 +41,7 @@ from ..core.models import (
     TimeInForce,
 )
 from ..core.options import EXPIRY_EVENTS, SETTLEMENT_SOURCES
-from ..core.ports import BrokerPort, FindsOrders, MarketDataPort
+from ..core.ports import BrokerPort, FindsOrders, LooksUpOrders, MarketDataPort
 from ..core.spreads import spread_fills
 from ..journal import Journal, JournalEvent
 from .calendar import MARKET_TZ
@@ -80,6 +80,24 @@ UNCONFIRMED_FOR = timedelta(days=3)
 class SubmitUnknown(RuntimeError):
     """Sending an order failed and the broker couldn't be asked whether it arrived anyway, so
     it may be live. Nothing may send it again: the next sync looks it up."""
+
+
+def _filled(last: JournalEvent | None) -> tuple[Decimal, Decimal | None]:
+    """How much of an order its last journaled state had filled, and at what average."""
+    if last is None:
+        return Decimal(0), None
+    o = last.payload["order"]
+    avg = o.get("avg_fill_price")
+    return Decimal(str(o.get("filled_quantity") or 0)), Decimal(str(avg)) if avg else None
+
+
+def _part_price(order: Order, before: Decimal, before_avg: Decimal | None) -> Decimal | None:
+    """The average price of what filled since `before`, from the order's running average."""
+    avg = order.avg_fill_price
+    if avg is None or before <= 0 or before_avg is None:
+        return avg
+    part = (avg * order.filled_quantity - before_avg * before) / (order.filled_quantity - before)
+    return Decimal(format(part.quantize(Decimal("0.000001")).normalize(), "f"))  # no 1E+2
 
 
 def _same_price(price: Decimal | None, journaled: Any) -> bool:
@@ -486,7 +504,29 @@ class OrderGate:
                 continue
             if self._record_order(order, ticket_id):
                 changed.append(order)
-        return changed + self._protect(orders)
+        unlisted = self._unlisted(account.account_ref, orders)
+        return changed + unlisted + self._protect(orders)
+
+    def _unlisted(self, account_ref: str, orders: Sequence[Order]) -> list[Order]:
+        """This account's orders still open in the journal that the broker's listing left
+        out (it lists only recent ones), asked for one by one where the broker can say."""
+        if not isinstance(self.broker, LooksUpOrders):
+            return []
+        listed = {o.order_id for o in orders}
+        known: dict[str, tuple[str, str | None]] = {}
+        for event in self.journal.events(kind="order", account_ref=account_ref):
+            known[event.order_id or ""] = (event.payload["order"]["status"], event.ticket_id)
+        changed = []
+        for order_id, (status, ticket_id) in known.items():
+            if OrderStatus(status) in TERMINAL or order_id in listed:
+                continue
+            try:
+                order = self.broker.order(order_id)
+            except Exception:
+                continue  # the broker can't be asked now: tried again on the next sync
+            if order is not None and self._record_order(order, ticket_id):
+                changed.append(order)
+        return changed
 
     def check(self, intent: OrderIntent, *, replacing: Sequence[str] = ()) -> Ticket:
         """The ticket `propose` would show for `intent` right now, with every risk check and
@@ -855,32 +895,57 @@ class OrderGate:
         return datetime.combine(local.date(), time(0), MARKET_TZ).astimezone(UTC)
 
     def _record_order(self, order: Order, ticket_id: str | None) -> bool:
-        """Journal an order's new state. Repeats of the last journaled state are skipped, so a
-        cancel of a filled order or a second sync never records the fill again; the check and
-        the write are one transaction, so neither does a sync in another process at once."""
-        records: list[tuple[str, dict[str, Any]]] = [("order", {"order": order})]
-        if order.status is OrderStatus.FILLED:
-            fill: dict[str, Any] = {
-                "quantity": order.filled_quantity,
-                "price": order.avg_fill_price,
-            }
-            if order.intent.legs:  # a spread: what each leg filled at, for results
-                fill["legs"] = spread_fills(order)
-            book = order.broker_payload.get("book_price")
-            if book is not None:  # an exercise: what results book it at (see builtin.paper)
-                fill["book_price"] = str(book)
-            records.append(("fill", fill))
+        """Journal an order's new state, and a `fill` for what filled since the last one: the
+        whole order when it fills at once, or each part of a partial fill (an order canceled
+        or expired part filled included). Repeats of the last journaled state are skipped, so
+        a cancel of a filled order or a second sync never records the fill again; the check
+        and the write are one transaction, so neither does a sync in another process at once.
+        A spread's fill is journaled once it is done filling, with each leg's fills."""
+
+        def records(last: JournalEvent | None) -> list[tuple[str, dict[str, Any]]]:
+            out: list[tuple[str, dict[str, Any]]] = [("order", {"order": order})]
+            before, before_avg = _filled(last)
+            if order.intent.legs:
+                if order.status is OrderStatus.FILLED:
+                    fill: dict[str, Any] = {
+                        "quantity": order.filled_quantity,
+                        "price": order.avg_fill_price,
+                        "legs": spread_fills(order),  # what each leg filled at, for results
+                    }
+                    out.append(("fill", fill))
+                return out
+            if order.filled_quantity > before:
+                quantity = order.filled_quantity - before
+                fill = {"quantity": quantity, "price": _part_price(order, before, before_avg)}
+                if order.status is not OrderStatus.FILLED:
+                    fill["partial"] = True
+                book = order.broker_payload.get("book_price")
+                if book is not None:  # an exercise: what results book it at (builtin.paper)
+                    fill["book_price"] = str(book)
+                out.append(("fill", fill))
             event = order.broker_payload.get("option_event")
-            if isinstance(event, dict) and event.get("kind") in EXPIRY_EVENTS:
-                records.append((str(event["kind"]), dict(event)))
+            if (
+                order.status is OrderStatus.FILLED
+                and isinstance(event, dict)
+                and event.get("kind") in EXPIRY_EVENTS
+            ):
+                out.append((str(event["kind"]), dict(event)))
+            return out
+
+        def changed(last: JournalEvent | None) -> bool:
+            if last is None:
+                return True
+            return (
+                last.payload["order"]["status"] != order.status.value
+                or order.filled_quantity > _filled(last)[0]
+            )
+
         return self.journal.record_order_if(
             order.order_id,
             records,
             account_ref=order.intent.account_ref,
             ticket_id=ticket_id,
-            allow=lambda last: (
-                last is None or last.payload["order"]["status"] != order.status.value
-            ),
+            allow=changed,
         )
 
     def _ticket_for(self, order_id: str) -> str | None:
