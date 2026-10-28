@@ -230,6 +230,9 @@ class Order:
     broker_payload: dict[str, Any] = field(default_factory=dict, compare=False)
     parent_id: str | None = None  # set on the stop-loss and take-profit legs of a bracket
     leg_prices: tuple[Decimal, ...] = ()  # a filled spread: each leg's price, as its legs
+    # When the broker says it last filled (None when it doesn't say): fills are journaled
+    # when a sync sees them, which can be hours later, so results date them by this.
+    filled_at: datetime | None = None
 
 
 @dataclass(frozen=True)

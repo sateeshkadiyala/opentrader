@@ -794,6 +794,7 @@ class IbkrAdapter:
             parent = by_ib_id.get((o.clientId, o.parentId))
             parent_id = _order_id(parent) if parent is not None else None
         submitted = trade.log[0].time if trade.log else None
+        executions = getattr(trade, "fills", None) or []
         return Order(
             _order_id(trade),
             intent,
@@ -803,6 +804,7 @@ class IbkrAdapter:
             submitted,
             payload,
             parent_id=parent_id,
+            filled_at=executions[-1].time if executions else None,
         )
 
     def _intent_from(self, trade: Any) -> OrderIntent:

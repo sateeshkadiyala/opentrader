@@ -82,6 +82,7 @@ def order_from_json(d: dict[str, Any]) -> Order:
         d.get("broker_payload") or {},
         d.get("parent_id"),
         tuple(Decimal(str(p)) for p in d.get("leg_prices") or ()),
+        _when(d.get("filled_at")),
     )
 
 

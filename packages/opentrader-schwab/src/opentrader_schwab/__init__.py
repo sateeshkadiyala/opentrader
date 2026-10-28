@@ -493,6 +493,7 @@ class SchwabAdapter:
                 "schwab_status": row.get("status"),
                 "reason": row.get("statusDescription") or "",
             },
+            filled_at=_fill_time(row) if filled > 0 else None,
         )
 
     def _intent_from(self, row: Mapping[str, Any]) -> OrderIntent:
@@ -738,6 +739,17 @@ def _fill_price(row: Mapping[str, Any]) -> Decimal | None:
                 total += price * qty
                 shares += qty
     return (total / shares).quantize(Decimal("0.0001")) if shares else None
+
+
+def _fill_time(row: Mapping[str, Any]) -> datetime | None:
+    """When the order last filled: its latest execution, else when it closed."""
+    times = [
+        when
+        for activity in row.get("orderActivityCollection") or []
+        for leg in activity.get("executionLegs") or []
+        if (when := _when(leg.get("time"))) is not None
+    ]
+    return max(times) if times else _when(row.get("closeTime"))
 
 
 def _hourly(bars: list[Bar]) -> list[Bar]:

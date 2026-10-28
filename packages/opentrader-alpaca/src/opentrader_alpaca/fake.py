@@ -306,8 +306,18 @@ class FakeAlpaca:
         prices[first] += (limit - paid) / ratio[first]
         for leg, price in zip(legs, prices, strict=True):
             self._apply(leg["symbol"], leg["side"], Decimal(leg["qty"]), price)
-            leg.update(status="filled", filled_qty=leg["qty"], filled_avg_price=str(price))
-        order.update(status="filled", filled_qty=order["qty"], filled_avg_price=str(limit))
+            leg.update(
+                status="filled",
+                filled_qty=leg["qty"],
+                filled_avg_price=str(price),
+                filled_at=_iso(self.now),
+            )
+        order.update(
+            status="filled",
+            filled_qty=order["qty"],
+            filled_avg_price=str(limit),
+            filled_at=_iso(self.now),
+        )
 
     def _apply(self, symbol: str, side: str, qty: Decimal, price: Decimal) -> None:
         held, avg = self.positions.get(symbol, (Decimal(0), Decimal(0)))
@@ -405,7 +415,12 @@ class FakeAlpaca:
                 return
             price = limit
         self._apply(order["symbol"], order["side"], Decimal(order["qty"]), price)
-        order.update(status="filled", filled_qty=order["qty"], filled_avg_price=str(price))
+        order.update(
+            status="filled",
+            filled_qty=order["qty"],
+            filled_avg_price=str(price),
+            filled_at=_iso(self.now),
+        )
         for leg in order.get("legs", []):  # the buy filled: its legs go live
             leg["status"] = "new"
         parent = self.orders.get(order.get("_parent", ""))
