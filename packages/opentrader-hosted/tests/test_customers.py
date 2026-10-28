@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import stat
+from pathlib import Path
 
 import pytest
 from opentrader_hosted import cli
@@ -17,6 +18,8 @@ from opentrader_hosted.customers import (
 )
 
 from opentrader.connectors.secretfile import SecretsFileError
+from opentrader.core.paths import MODES_APPLY
+from opentrader.testing import owner_only
 
 
 class Clock:
@@ -47,8 +50,8 @@ def test_adding_a_customer_makes_private_folders_a_key_and_an_invite(tmp_path):
     roster = Roster(layout)
     code = roster.add("alice")
     for folder in (layout.root, layout.home("alice"), layout.keys, layout.run):
-        assert mode(folder) == 0o700
-    assert mode(layout.key_file("alice")) == 0o600 and mode(layout.roster) == 0o600
+        assert mode(folder) == 0o700 or not MODES_APPLY
+    assert owner_only(layout.key_file("alice")) and owner_only(layout.roster)
     assert code not in layout.roster.read_text()  # only its SHA-256
     assert roster.redeem(code).name == "alice" and roster.get("alice").state == "invited"
     assert roster.redeem(code + "x") is None and roster.redeem("") is None
@@ -80,7 +83,7 @@ def test_one_customers_key_never_opens_anothers_secrets(tmp_path):
     assert layout.key_file("alice").read_text() != layout.key_file("bob").read_text()
     layout.store("alice").set_password("opentrader", "ui:totp", "ALICESECRET")
     raw = (layout.home("alice") / "secrets.json").read_text()
-    assert "ALICESECRET" not in raw and mode(layout.home("alice") / "secrets.json") == 0o600
+    assert "ALICESECRET" not in raw and owner_only(layout.home("alice") / "secrets.json")
     # bob's key against alice's file: an error, never her secrets
     (layout.home("bob") / "secrets.json").write_text(raw)
     (layout.home("bob") / "secrets.json").chmod(0o600)
@@ -109,7 +112,7 @@ def test_an_instance_gets_its_own_files_and_none_of_the_operators_keys(tmp_path)
     home = str(layout.home("alice"))
     assert env["PATH"] == "/usr/bin" and env["ANTHROPIC_API_KEY"] == "sk-model"
     assert env["OPENTRADER_HOME"] == home and env["HOME"] == home
-    assert env["OPENTRADER_JOURNAL"] == f"{home}/journal.db"
+    assert env["OPENTRADER_JOURNAL"] == str(layout.home("alice") / "journal.db")
     assert env["OPENTRADER_SECRETS"] == "file"
     assert env["OPENTRADER_SECRETS_KEY_FILE"] == str(layout.key_file("alice"))
     assert env["OPENTRADER_PAPER_ONLY"] == "1" and env["OPENTRADER_HOSTED"] == "1"
@@ -120,9 +123,8 @@ def test_an_instance_gets_its_own_files_and_none_of_the_operators_keys(tmp_path)
     assert "OPENTRADER_PAPER_ONLY" not in layout.env(roster.get("alice"), (), operator)
     (layout.root / "usage").mkdir()
     (layout.root / "usage" / "alice.toml").write_text("")
-    assert layout.env(roster.get("alice"), (), operator)["OPENTRADER_USAGE"].endswith(
-        "usage/alice.toml"
-    )
+    usage = layout.env(roster.get("alice"), (), operator)["OPENTRADER_USAGE"]
+    assert Path(usage).parts[-2:] == ("usage", "alice.toml")
 
 
 def test_an_instance_gets_the_operators_oauth_app_for_connect_with_alpaca(tmp_path):
@@ -219,8 +221,20 @@ def test_exec_runs_opentrader_as_the_customer(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("APCA_API_KEY_ID", "operator-key")
     assert cli.main(["exec", "alice", *root, "--", "live", "enable", "alpaca:live"]) == 0
     cmd, env, cwd = ran[-1]
-    assert cmd[-3:] == ["live", "enable", "alpaca:live"] and cwd.endswith("homes/alice")
+    assert cmd[-3:] == ["live", "enable", "alpaca:live"] and Path(cwd).parts[-2:] == (
+        "homes",
+        "alice",
+    )
     assert env["OPENTRADER_PAPER_ONLY"] == "1" and "APCA_API_KEY_ID" not in env
     assert "paper only" in capsys.readouterr().err
     assert cli.main(["exec", "bob", *root, "--", "doctor"]) == 1
     assert cli.main(["exec", "alice", *root]) == 2
+
+
+def test_a_socket_path_too_long_reads_as_stopped(tmp_path, capsys):
+    # macOS temp folders are deep: listing customers mustn't fail on a path no desk can use
+    root = ["--root", str(tmp_path / "r"), "--run-dir", str(tmp_path / ("d" * 120))]
+    assert cli.main(["user", "add", "alice", *root]) == 0
+    capsys.readouterr()
+    assert cli.main(["user", "list", *root]) == 0
+    assert "stopped" in capsys.readouterr().out

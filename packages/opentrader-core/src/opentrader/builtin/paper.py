@@ -921,7 +921,7 @@ class PaperBroker:
         # a name of this process's own, so two writers never share a half-written file
         tmp = self._path.with_name(f".{self._path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            tmp.write_text(json.dumps(state, indent=2, default=str))
+            tmp.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
             tmp.replace(self._path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -938,7 +938,7 @@ class PaperBroker:
             self._stamp = stamp
 
     def _load(self, path: Path) -> None:
-        state = json.loads(path.read_text())
+        state = json.loads(path.read_text(encoding="utf-8"))
         self.cash = Decimal(state["cash"])
         self._positions = {s: (Decimal(q), Decimal(a)) for s, (q, a) in state["positions"].items()}
         orders = [order_from_json(o) for o in state.get("orders", [])]
@@ -954,7 +954,7 @@ def _file_lock(path: Path | None) -> Iterator[None]:
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_name(path.name + ".lock"), "a") as fh:
+    with open(path.with_name(path.name + ".lock"), "a", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             yield

@@ -78,7 +78,7 @@ from ..core.options import (
     resolve_instrument,
     underlying_of,
 )
-from ..core.paths import home
+from ..core.paths import home, open_no_follow
 from ..core.serialize import instrument_from_json, order_from_json
 from ..core.spreads import describe_intent, describe_legs, limit_words
 from ..desks.loader import DeskLibrary, load_desks
@@ -3440,7 +3440,7 @@ def login_key(path: Path, new: bool = False) -> tuple[str, str]:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".ui-key-", dir=path.parent)  # mkstemp: mode 0600
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(key + "\n")
             fh.flush()
             os.fsync(fh.fileno())
@@ -3461,14 +3461,13 @@ def login_key(path: Path, new: bool = False) -> tuple[str, str]:
 
 def _read_key(path: Path) -> tuple[str | None, str]:
     """The saved key, or None and why it can't be used ("" when there's no file)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = open_no_follow(path)
     except FileNotFoundError:
         return None, ""
     except OSError:
         return None, f"{path} can't be read (a link?), so made a new login key"
-    with os.fdopen(fd) as fh:
+    with os.fdopen(fd, encoding="utf-8") as fh:
         info = os.fstat(fh.fileno())
         if not stat.S_ISREG(info.st_mode):
             return None, f"{path} isn't a file, so made a new login key"
@@ -3547,7 +3546,7 @@ class _Server6(_Server):
 
 
 class _UnixServer(_Server):
-    address_family = getattr(socket, "AF_UNIX", socket.AF_INET)
+    address_family = getattr(socket, "AF_UNIX", socket.AF_INET)  # WebServer checks it's there
     allow_reuse_address = False
 
     def server_bind(self) -> None:
@@ -3664,6 +3663,8 @@ class WebServer:
                 pass  # the URL carries the login key; keep it out of the terminal
 
         if unix is not None:
+            if not hasattr(socket, "AF_UNIX"):
+                raise OSError("a unix socket needs Linux or macOS (the hosted gateway's setup)")
             path = Path(unix)
             if path.is_socket():
                 path.unlink()  # left by a UI that stopped

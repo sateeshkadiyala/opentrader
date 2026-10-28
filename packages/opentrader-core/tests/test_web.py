@@ -10,10 +10,12 @@ import pytest
 from opentrader import cli
 from opentrader.builtin import PaperBroker
 from opentrader.core import Account, Instrument, OrderIntent, Position, Quote, Side
+from opentrader.core.paths import MODES_APPLY
 from opentrader.governance import OrderGate, RiskLimits
 from opentrader.governance.calendar import MARKET_TZ
 from opentrader.journal import Journal
 from opentrader.surfaces.web import Snapshot, WebApp, WebServer
+from opentrader.testing import owner_only
 from opentrader.triggers import Inbox, SignalQueue, manual_signal
 
 D = Decimal
@@ -527,8 +529,6 @@ def test_chat_shows_cards_and_folds_tools(tmp_path):
 
 
 def test_chats_are_saved_and_picked_up_again(tmp_path):
-    import os
-    import stat
 
     from opentrader.runtime.engine import TurnResult
     from opentrader.surfaces.chat import ChatStore, WebChat
@@ -563,7 +563,7 @@ def test_chats_are_saved_and_picked_up_again(tmp_path):
     [saved] = store.list()
     assert saved.title == "first question about NVDA"
     path = tmp_path / "chats" / f"{saved.chat_id}.json"
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert owner_only(path)
 
     chat.reset()
     assert chat.state().entries == ()
@@ -1046,7 +1046,10 @@ def test_activity_times_are_new_york_time(tmp_path):
     from opentrader.surfaces.runner import SignalRunner
 
     web, _, _ = app(tmp_path)
-    script = "import time; print(time.strftime('%Z'))"
+    script = (
+        "from datetime import datetime; from opentrader.cli import loop_zone; "
+        "print(datetime.now(loop_zone()).strftime('%Z'))"
+    )
     web.runner = SignalRunner([sys.executable, "-c", script])
     before = datetime.now(UTC).astimezone(MARKET_TZ)
     web.runner.start()
@@ -1260,7 +1263,7 @@ def test_the_loop_ends_when_the_ui_is_killed(tmp_path):
 
         def gone():
             try:
-                state = Path(f"/proc/{child}/status").read_text()
+                state = Path(f"/proc/{child}/status").read_text(encoding="utf-8")
                 return "\nState:\tZ" in state  # dead, not yet reaped by init
             except FileNotFoundError:
                 return True
@@ -2726,21 +2729,21 @@ def test_locked_tabs_say_how_to_get_the_link(tmp_path):
 
 def test_login_key_is_kept_private_and_stable(tmp_path):
     import os
-    import stat
 
     from opentrader.surfaces.web import login_key
 
     path = tmp_path / "home" / "ui.key"
     key, note = login_key(path)
     assert len(key) >= 32 and "saved in" in note
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert owner_only(path)
     assert login_key(path) == (key, "")  # the next run: same key, nothing to say
     rotated, note = login_key(path, new=True)
     assert rotated != key and "new login key" in note and login_key(path)[0] == rotated
-    os.chmod(path, 0o644)  # readable by others: not used
-    loose, note = login_key(path)
-    assert loose != rotated and "read by others" in note
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if MODES_APPLY:  # a POSIX file mode; Windows has none
+        os.chmod(path, 0o644)  # readable by others: not used
+        loose, note = login_key(path)
+        assert loose != rotated and "read by others" in note
+        assert owner_only(path)
     path.write_text("short")
     os.chmod(path, 0o600)
     assert "didn't hold a key" in login_key(path)[1]

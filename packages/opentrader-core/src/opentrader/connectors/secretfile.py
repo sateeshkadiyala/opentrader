@@ -32,7 +32,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..core.paths import home
+from ..core.paths import MODES_APPLY, home, open_no_follow
 from .credentials import KeychainUnavailableError
 
 SECRETS_ENV = "OPENTRADER_SECRETS"  # file, keyring, or auto (unset)
@@ -64,10 +64,12 @@ def read_key(environ: Mapping[str, str] | None = None) -> tuple[str | None, str]
         path = Path(where).expanduser()
         try:
             mode = stat.S_IMODE(path.stat().st_mode)
-            key = path.read_text().strip()
+            key = path.read_text(encoding="utf-8").strip()
         except OSError as exc:
             return None, f"{KEY_FILE_ENV} names {where}, which can't be read ({exc.strerror})"
-        if mode & 0o007:  # its owner and group (a Docker or systemd secret's) may read it
+        if (
+            MODES_APPLY and mode & 0o007
+        ):  # its owner and group (a Docker or systemd secret's) may read it
             return None, (
                 f"{KEY_FILE_ENV} names {where}, which anyone on this machine can read "
                 f"({mode:04o}); run `chmod 600 {where}` (or 640, or a secret's mode 0440)"
@@ -150,14 +152,13 @@ class FileSecrets:
         return Fernet(_derived[cache])
 
     def _read(self) -> dict[str, Any] | None:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(self.path, flags)
+            fd = open_no_follow(self.path)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise SecretsFileError(f"{self.path} can't be opened (a link?): {exc}") from None
-        with os.fdopen(fd) as fh:
+        with os.fdopen(fd, encoding="utf-8") as fh:
             info = os.fstat(fh.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise SecretsFileError(f"{self.path} isn't a file")
@@ -204,7 +205,7 @@ class FileSecrets:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp = tempfile.mkstemp(prefix=".secrets-", dir=self.path.parent)  # mode 0600
         try:
-            with os.fdopen(fd, "w") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(out, fh)
                 fh.flush()
                 os.fsync(fh.fileno())

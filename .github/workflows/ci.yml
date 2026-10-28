@@ -21,6 +21,21 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run pytest -q
 
+  # The same tests on the other systems traders run it on.
+  test-os:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --all-packages
+      - run: uv run pytest -q -rfE --tb=short
+
   # The wheels a release would publish install cleanly on their own, with the command on PATH.
   package:
     runs-on: ubuntu-latest

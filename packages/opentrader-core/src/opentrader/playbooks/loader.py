@@ -50,7 +50,7 @@ class Skill:
     def files(self) -> list[str]:
         """Other files in the skill's folder, relative to it."""
         return sorted(
-            str(p.relative_to(self.path))
+            p.relative_to(self.path).as_posix()
             for p in self.path.rglob("*")
             if p.is_file() and p.name != "SKILL.md" and not p.name.startswith(".")
         )
