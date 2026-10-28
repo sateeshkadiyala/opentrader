@@ -397,11 +397,12 @@ class OrderGate:
         self.journal.record("order_error", {"error": msg}, account_ref=account, ticket_id=ticket_id)
         raise exc
 
-    def _unconfirmed(self) -> None:
+    def _unconfirmed(self, account_ref: str) -> None:
         """Look up approved orders the broker never answered for (the process stopped while
         sending, or the connection dropped and the broker couldn't be asked), by their client
         id, once: journaled as found, with a crypto buy's stop plan, or as `order_checked`
-        when the broker has none. Orders still being sent (SEND_GRACE) are left alone."""
+        when the broker has none. Orders still being sent (SEND_GRACE) are left alone, and
+        only this broker's account is asked about."""
         if not isinstance(self.broker, FindsOrders):
             return
         now = self._clock()
@@ -409,10 +410,10 @@ class OrderGate:
         answered = {
             e.ticket_id
             for kind in ("order", "order_checked", "order_error")
-            for e in self.journal.events(kind=kind, since=since)
+            for e in self.journal.events(kind=kind, since=since, account_ref=account_ref)
             if not e.payload.get("unknown")  # an error that left it unknown isn't an answer
         }
-        for approved in self.journal.events(kind="approval", since=since):
+        for approved in self.journal.events(kind="approval", since=since, account_ref=account_ref):
             client_id = approved.payload.get("client_id")
             if not client_id or approved.ticket_id in answered or now - approved.ts < SEND_GRACE:
                 continue
@@ -460,7 +461,7 @@ class OrderGate:
         self._start_of_day_equity(
             account.account_ref, account.equity, self._market_day_start(self._clock())
         )
-        self._unconfirmed()
+        self._unconfirmed(account.account_ref)
         known = self._journaled_orders()
         if not known:
             return []

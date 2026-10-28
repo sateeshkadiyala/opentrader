@@ -177,6 +177,21 @@ def test_an_order_that_never_arrived_is_checked_once():
     assert broker.finds == finds
 
 
+def test_another_accounts_broker_is_never_asked():
+    gate, broker, journal, clock = setup()
+    broker.send = "died"
+    with pytest.raises(Killed):
+        gate.propose(buy())
+    clock.wait(minutes=3)
+    other = Flaky(clock)
+    other.paper = PaperBroker(Prices(), account_ref="paper:other", clock=clock)
+    OrderGate(other, Prices(), journal, approver=lambda t: True, clock=clock).sync()
+    assert other.finds == 0 and journal.events(kind="order_checked") == []
+    broker.send = "ok"
+    gate.sync()  # and the account's own broker still finds it
+    assert len(journal.events(kind="order")) == 1
+
+
 def test_old_approvals_are_not_looked_up():
     gate, broker, journal, clock = setup()
     broker.send = "died"
