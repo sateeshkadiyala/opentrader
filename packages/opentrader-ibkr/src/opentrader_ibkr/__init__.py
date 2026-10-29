@@ -176,7 +176,8 @@ def _reference(ticker: Any) -> float | None:
         return float(last)
     if bid is not None and ask is not None:
         return float((bid + ask) / 2)
-    return float(bid or ask) if (bid or ask) else None
+    side = bid or ask
+    return float(side) if side else None
 
 
 def _dec(value: Any) -> Decimal | None:
@@ -337,17 +338,18 @@ class IbkrAdapter:
         connection per client id, and the web UI and its signal loop each hold one."""
         last: BaseException | None = None
         for client_id in range(self._client_id, self._client_id + CLIENT_ID_TRIES):
-            try:
-                self._loop.run(
-                    lambda cid=client_id: self._ib.connectAsync(
-                        self._host,
-                        self._port,
-                        clientId=cid,
-                        timeout=CONNECT_TIMEOUT,
-                        account=self.account_id,  # "" on the first connect
-                    ),
-                    CONNECT_TIMEOUT + 5,
+
+            def connect(cid: int = client_id) -> Any:
+                return self._ib.connectAsync(
+                    self._host,
+                    self._port,
+                    clientId=cid,
+                    timeout=CONNECT_TIMEOUT,
+                    account=self.account_id,  # "" on the first connect
                 )
+
+            try:
+                self._loop.run(connect, CONNECT_TIMEOUT + 5)
             except (TimeoutError, IbkrError) as exc:  # the id is taken, or TWS is slow
                 last = exc
                 continue
@@ -618,12 +620,11 @@ class IbkrAdapter:
         bars = []
         for row in rows:
             ts = _bar_time(row.date)
-            values = [_dec(getattr(row, k)) for k in ("open", "high", "low", "close")]
-            if ts is None or any(v is None for v in values):
+            o, h, low, c = (_dec(getattr(row, k)) for k in ("open", "high", "low", "close"))
+            if ts is None or o is None or h is None or low is None or c is None:
                 continue
             if not (first <= ts.date() <= last if daily else start <= ts <= end):
                 continue
-            o, h, low, c = values
             volume = max(_dec(row.volume) or Decimal(0), Decimal(0))  # -1: none reported
             bars.append(Bar(instrument, timeframe, ts, o, h, low, c, volume))
         if not bars and errors:

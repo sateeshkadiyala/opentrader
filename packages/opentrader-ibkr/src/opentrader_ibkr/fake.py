@@ -195,7 +195,7 @@ class FakeIB:
     # -- orders --------------------------------------------------------------------------
     async def qualifyContractsAsync(self, *contracts: Any) -> list[Any]:  # noqa: N802
         await asyncio.sleep(0)
-        out = []
+        out: list[Any] = []
         for c in contracts:
             key = _key(c)
             if key not in self.prices:

@@ -82,10 +82,10 @@ def _keyring() -> Any | None:
     try:
         import keyring
     except ImportError:
-        keyring = None
+        return None if picked == "keyring" else FileSecrets.from_env()
     if picked == "keyring":
         return keyring
-    if keyring is None or _has_no_backend(keyring):
+    if _has_no_backend(keyring):
         return FileSecrets.from_env()
     return keyring
 

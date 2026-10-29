@@ -590,9 +590,9 @@ def server_plan(
         elif url.path not in ("", "/") or url.query or url.username:
             problems.append("--public-url is the site's root, such as https://trade.example.com")
         else:
-            name, p = _host_port(url.netloc, 443)
-            hosts += [name] if p == 443 else []
-            hosts.append(f"{name}:{p}")
+            name, url_port = _host_port(url.netloc, 443)
+            hosts += [name] if url_port == 443 else []
+            hosts.append(f"{name}:{url_port}")
     if behind_proxy and not public_url:
         problems.append("--behind-proxy needs --public-url https://... (the proxy's address)")
     if not tls_cert and not behind_proxy:

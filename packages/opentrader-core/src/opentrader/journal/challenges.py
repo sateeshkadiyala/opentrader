@@ -211,7 +211,7 @@ def score(journal: Journal, c: Challenge, now: datetime, equity: Decimal | None 
         snaps.append((failed.ts, Decimal(failed.payload["equity"])))  # the equity it failed at
     curve = _curve(c, trades, snaps)
     marked = equity is not None and not c.over(now)
-    if marked:
+    if equity is not None and marked:
         curve.append(equity)
     else:
         equity = curve[-1]
@@ -326,11 +326,11 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
                 out.append(f"{day} {name}: opened {how}, not {c.playbook}")
             try:
                 at_fill = replace(spread, limit_price=Decimal(fill.payload["price"]))
-                risk = analyze(at_fill).max_loss * filled / spread.quantity
+                spread_risk = analyze(at_fill).max_loss * filled / spread.quantity
             except ValueError:
                 continue
             if c.max_risk_pct is not None:
-                pct = risk / c.starting_equity * 100
+                pct = spread_risk / c.starting_equity * 100
                 if pct > c.max_risk_pct:
                     out.append(
                         f"{day} {name}: risked {pct:.1f}% of the account, over "

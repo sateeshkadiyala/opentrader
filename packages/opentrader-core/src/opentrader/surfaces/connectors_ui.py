@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..connectors import ConnectorRef, ConnectorRegistry, KeychainUnavailableError, oauth
 from ..connectors.credentials import credential_sources, forget_credentials, store_name
+from ..connectors.descriptor import Mode
 from ..governance.live import is_live_ref
 
 CALLBACK = "/settings/connectors/callback"
@@ -89,7 +90,7 @@ class ConnectorsPanel:
         app = oauth.oauth_app(parsed.connector)
         if app is None:
             return None, oauth.no_app(connector.descriptor.title, parsed.connector) + "."
-        mode = "live" if is_live_ref(ref) else "paper"
+        mode: Mode = "live" if is_live_ref(ref) else "paper"
         try:
             url = oauth.begin(
                 connector,

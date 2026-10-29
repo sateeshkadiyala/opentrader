@@ -313,6 +313,7 @@ def _names(value: Any, what: str) -> list[str]:
 def _notifiers(raw: Any) -> tuple[Notify, ...]:
     if raw is None:
         return ()
+    found: tuple[Notify, ...]
     if isinstance(raw, Mapping):  # a single [notify], as files had before [[notify]]
         found = (_notify(raw, "[notify]", legacy=True),)
     elif isinstance(raw, list):

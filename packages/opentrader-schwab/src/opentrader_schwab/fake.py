@@ -206,7 +206,11 @@ class FakeSchwab:
         self, spec: dict[str, Any], parent: dict[str, Any] | None, oco: bool = False
     ) -> dict[str, Any]:
         if spec.get("orderStrategyType") == "OCO":
-            group = {"orderStrategyType": "OCO", "orderId": next(self._ids), "_child": True}
+            group: dict[str, Any] = {
+                "orderStrategyType": "OCO",
+                "orderId": next(self._ids),
+                "_child": True,
+            }
             group["_legs"] = [self._add(c, parent, oco=True) for c in spec["childOrderStrategies"]]
             for leg in group["_legs"]:
                 leg["_oco"] = group
