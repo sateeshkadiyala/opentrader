@@ -70,9 +70,18 @@ the two trades add up to the cash that moved and a challenge sees no loss on the
 A real broker may differ. Brokers can exercise or let a contract lapse on their own terms
 (a "do not exercise" request, a long call your account can't pay for, an early assignment
 before expiry, a short call that leaves you short the stock), and settle the next business
-day. On Alpaca, exercise and assignment happen at Alpaca: they arrive as account activities,
-which opentrader doesn't read yet, so the journal, results and alerts don't show them. The
-broker's positions and cash are always right; check them after an expiry.
+day. On Alpaca, exercise and assignment happen at Alpaca and arrive as account activities.
+opentrader reads them (every few minutes, the last 10 days) for the contracts it opened, and
+journals them like the paper simulator does, so the desk, journal, results and the `expiries`
+alert show them. Results close the contract at nothing and start the shares at the strike,
+since Alpaca reports no settlement price; the total is the same cash. The broker's positions
+and cash are always right.
+
+After an exercise or assignment moves shares, opentrader checks the stops on them. If the
+shares are all gone (a covered call assigned, say), it cancels their stops, which would
+otherwise sell shares you no longer hold and could leave you short. If stops would sell more
+than is left, or shares arrived with no stop, it says so in an `expiries` alert and leaves
+the stops to you.
 
 ### Spreads
 

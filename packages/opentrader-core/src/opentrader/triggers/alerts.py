@@ -57,6 +57,7 @@ _WATCHED = (
     "protective_stop",
     "usage_warning",
     "usage_cap_reached",
+    "settlement_stops",
     *EXPIRY_EVENTS,
 )
 
@@ -254,6 +255,17 @@ class Outbox:
             return self._fill(e)
         if e.kind in EXPIRY_EVENTS:
             return [_expiry_alert(e)]
+        if e.kind == "settlement_stops":  # stops on shares an exercise or assignment moved
+            title = f"Check the stops on {p.get('symbol', 'your shares')}"
+            return [
+                Alert(
+                    "expiries",
+                    f"settlement_stops:{e.id}",
+                    Notification(title, str(p.get("message") or title), "warning"),
+                    e.ticket_id,
+                    e.id,
+                )
+            ]
         if e.kind == "risk_check" and not p.get("passed", True):
             for check in p.get("checks") or ():
                 if check.get("name") == "daily_loss" and not check.get("passed", True):

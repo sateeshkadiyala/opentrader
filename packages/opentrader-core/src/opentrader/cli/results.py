@@ -130,6 +130,8 @@ def summarize(event: JournalEvent) -> str:
         return consult_words(p)
     if event.kind == "fill":
         return f"{p['quantity']} at {p['price']}"
+    if event.kind == "settlement_stops":
+        return str(p.get("message") or "")
     if event.kind in EXPIRY_EVENTS:  # "AAPL 190 call exercised: bought 100 AAPL at 190"
         return str(p.get("message") or f"{p.get('symbol', '?')} {p.get('settled', 'settled')}")
     if event.kind == "tool_run":

@@ -8,7 +8,10 @@ keys, and its orders are blocked until `opentrader live enable alpaca:live`.
 Options: contracts trade by OCC symbol as day orders, with no brackets. Chains and contract
 quotes come from the options data API; the free plan's feed is "indicative" (delayed and
 derived), the paid one "opra". Alpaca's own options approval level still applies on top of
-opentrader's checks, and Alpaca, not opentrader, handles exercise and assignment.
+opentrader's checks, and Alpaca, not opentrader, handles exercise and assignment. What it
+did comes back as account activities (OPEXC, OPASN and OPEXP, with an OPTRD for the shares),
+read by `settlements` into the filled orders a paper account books at expiry, so the journal
+and results close the contract and open or close the shares.
 
 Spreads (verticals and iron condors) go as one multi-leg order (`order_class` "mleg"): the
 legs with their ratios and whether each opens or closes a position, at a net limit price
@@ -35,11 +38,14 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import time
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
+from datetime import time as dtime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from urllib.parse import quote, urlencode
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -66,8 +72,10 @@ from opentrader.core import (
     crypto_pair,
     parse_occ,
 )
+from opentrader.core.options import multiplier
 
 log = logging.getLogger(__name__)
+NEW_YORK = ZoneInfo("America/New_York")
 
 PAPER_URL = "https://paper-api.alpaca.markets"
 LIVE_URL = "https://api.alpaca.markets"
@@ -78,6 +86,14 @@ TOKEN_URL = "https://api.alpaca.markets/oauth/token"  # for paper and live token
 SCOPES = "trading data"  # reading the account needs no scope; no account:write
 CRYPTO_DATA = "/v1beta3/crypto/us"
 ORDER_PAGE = 500  # the most orders Alpaca lists per request
+SETTLEMENT_DAYS = 10  # how far back `settlements` reads exercises, assignments and expiries
+SETTLEMENT_EVERY = 300.0  # seconds between reads of them: they change only after a close
+# An activity type, and the journal event, order source and verb paper uses for it
+SETTLEMENTS = {
+    "OPEXC": ("option_exercise", "exercise", "exercised"),
+    "OPASN": ("option_assignment", "assignment", "assigned"),
+    "OPEXP": ("option_expired", "expiry", "expired"),
+}
 
 TIMEFRAMES = {
     Timeframe.M1: "1Min",
@@ -122,6 +138,11 @@ class AlpacaNotFound(AlpacaError, LookupError):
 
 class AlpacaAuthError(AlpacaError, PermissionError):
     pass
+
+
+def _plain(value: Decimal) -> str:
+    """190 for 190.00, 2.5 for 2.50: a number as a person writes it."""
+    return format(value.normalize(), "f")
 
 
 def _dec(value: Any) -> Decimal | None:
@@ -200,6 +221,7 @@ class AlpacaAdapter:
         self.account_ref = f"alpaca:{account_label}"
         self.feed = feed
         self.adjustment = "raw"  # live prices as traded; backtests ask for split_adjusted()
+        self._settled: tuple[float, list[Order]] | None = None  # when read, and what
 
     def split_adjusted(self) -> AlpacaAdapter:
         """This connection with stock bars adjusted for splits, for backtests: raw history
@@ -394,6 +416,134 @@ class AlpacaAdapter:
                 broker_payload={"reason": str(exc)},
             )
         return self._order(row, intent)
+
+    def settlements(self) -> list[Order]:
+        """Exercises, assignments and expiries of the last SETTLEMENT_DAYS, as the filled
+        orders a paper account books for them (see `opentrader.builtin.paper`): the contract
+        closed at nothing, with an `option_event` saying what happened, and the shares
+        bought or sold at the strike. Both name the contract in `broker_payload["contract"]`,
+        for the gate to link them to the order that opened it. Read at most every
+        SETTLEMENT_EVERY seconds."""
+        now = time.monotonic()
+        if self._settled is not None and now - self._settled[0] < SETTLEMENT_EVERY:
+            return self._settled[1]
+        after = (datetime.now(UTC) - timedelta(days=SETTLEMENT_DAYS)).date().isoformat()
+        params = {
+            "activity_types": ",".join([*SETTLEMENTS, "OPTRD"]),
+            "after": after,
+            "direction": "desc",
+            "page_size": 100,
+        }
+        rows = self._request(self._trading, "GET", "/v2/account/activities", params=params)
+        trades = [r for r in rows or [] if r.get("activity_type") == "OPTRD"]
+        out: list[Order] = []
+        for row in rows or []:
+            if row.get("activity_type") not in SETTLEMENTS:
+                continue
+            try:
+                out += self._settlement(row, trades)
+            except (KeyError, ValueError, ArithmeticError) as exc:
+                log.warning("skipping Alpaca activity %s: %s", row.get("id"), exc)
+        self._settled = (now, out)
+        return out
+
+    def _settlement(self, row: Mapping[str, Any], trades: list[Mapping[str, Any]]) -> list[Order]:
+        kind, source, verb = SETTLEMENTS[row["activity_type"]]
+        contract = self._instrument({"symbol": row["symbol"], "asset_class": "us_option"})
+        option = contract.option
+        assert option is not None
+        qty = Decimal(str(row["qty"]))  # what left the account: negative for a long contract
+        n, long = abs(qty), qty < 0
+        shares_row = None
+        if kind != "option_expired":  # the shares that moved, by id, else by day and size
+            size = n * multiplier(contract)
+            shares_row = next((r for r in trades if r.get("id") == row.get("id")), None) or next(
+                (
+                    r
+                    for r in trades
+                    if r.get("symbol") == option.underlying
+                    and r.get("date") == row.get("date")
+                    and abs(Decimal(str(r.get("qty") or 0))) == size
+                ),
+                None,
+            )
+        day = date.fromisoformat(str(row["date"])[:10])
+        when = datetime.combine(day, dtime(16), NEW_YORK)  # Alpaca says the day only
+        activity = str(row["id"])
+        strike = _plain(option.strike)
+        name = f"{option.underlying} {strike} {option.right.value}"
+        name = f"{_plain(n)} {name}s" if n != 1 else name
+        orders: list[Order] = []
+        shares, cash, stock_id = Decimal(0), Decimal(0), None
+        if shares_row is not None:
+            shares = Decimal(str(shares_row["qty"]))
+            price = Decimal(str(shares_row.get("price") or option.strike))
+            cash = _dec(shares_row.get("net_amount")) or -shares * price
+            stock_id = f"alpaca-act-{activity}-shares"
+            stock = OrderIntent(
+                self.account_ref,
+                Instrument(option.underlying),
+                Side.BUY if shares > 0 else Side.SELL,
+                abs(shares),
+                rationale=f"{option.expiry.date()} expiry: {name} {verb}",
+                source=source,
+            )
+            orders.append(
+                Order(
+                    stock_id,
+                    stock,
+                    OrderStatus.FILLED,
+                    abs(shares),
+                    price,
+                    when,
+                    {"contract": contract.symbol},
+                    filled_at=when,
+                )
+            )
+            did = "bought" if shares > 0 else ("sold" if long else "delivered")
+            message = f"{name} {verb}: {did} {_plain(abs(shares))} {option.underlying} at {strike}"
+            settled = "shares"
+        elif kind == "option_expired":
+            message, settled = f"{name} expired worthless", "worthless"
+        else:
+            message, settled = f"{name} {verb}, settled in cash", "cash"
+            cash = _dec(row.get("net_amount")) or Decimal(0)
+        close = OrderIntent(
+            self.account_ref,
+            contract,
+            Side.SELL if long else Side.BUY,
+            n,
+            rationale=f"{option.expiry.date()} expiry: {message}",
+            source=source,
+        )
+        event = {
+            "kind": kind,
+            "symbol": contract.symbol,
+            "underlying": option.underlying,
+            "right": option.right.value,
+            "strike": str(option.strike),
+            "expiry": option.expiry.date().isoformat(),
+            "position": "long" if long else "short",
+            "quantity": str(n),
+            "shares": str(shares),
+            "settled": settled,
+            "cash": str(cash),
+            "stock_order_id": stock_id,
+            "message": message,
+        }
+        orders.append(
+            Order(
+                f"alpaca-act-{activity}",
+                close,
+                OrderStatus.FILLED,
+                n,
+                Decimal(0),
+                when,
+                {"contract": contract.symbol, "option_event": event},
+                filled_at=when,
+            )
+        )
+        return orders
 
     def order(self, order_id: str) -> Order | None:
         try:
