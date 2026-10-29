@@ -325,6 +325,13 @@ def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]
     )
 
 
+def _price_words(price: Decimal) -> str:
+    """A price as people read it: cents from a dollar up, more places below one."""
+    if abs(price) >= 1:
+        return f"{price:,.2f}"
+    return f"{price.quantize(Decimal('0.0001')).normalize():f}"
+
+
 def order_card(
     i: OrderIntent,
     ticket_id: str,
@@ -366,7 +373,7 @@ def order_card(
     if est_notional is not None:
         card["est"] = f"${est_notional:,.2f}"
     if est_price is not None:
-        card["price"] = f"{est_price}"
+        card["price"] = _price_words(est_price)
     if i.stop_loss is not None:
         card["stop"] = f"{i.stop_loss}"
         if est_price is not None:

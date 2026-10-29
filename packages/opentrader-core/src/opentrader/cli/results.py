@@ -91,6 +91,17 @@ def _from(intent: dict[str, Any]) -> str:
     return " from the order ticket"
 
 
+def _market_time(stamp: object) -> str:
+    """An ISO time as New York time, the zone the market and the rest of the UI use."""
+    try:
+        when = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return f"{stamp}"
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when.astimezone(MARKET_TZ).strftime("%b %d %H:%M New York time")
+
+
 def summarize(event: JournalEvent) -> str:
     p = event.payload
     if event.kind == "proposal":
@@ -217,7 +228,7 @@ def summarize(event: JournalEvent) -> str:
     if event.kind == "queued":
         return f"waiting in the inbox (from {p.get('origin', '?')})"
     if event.kind == "inbox_added":
-        return f"in the inbox until {str(p.get('expires_at', ''))[:16].replace('T', ' ')} UTC"
+        return f"in the inbox until {_market_time(p.get('expires_at'))}"
     if event.kind == "inbox_resolved":
         return f"{p['status']} by {p['by']}" + (f": {p['note']}" if p.get("note") else "")
     if event.kind in ("inbox_claimed", "halted", "resumed"):

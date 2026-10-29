@@ -791,7 +791,7 @@ def test_settings_turning_the_reviewer_off_needs_the_box_and_is_journaled(tmp_pa
     where = location(post(web, "/settings/risk/save", "reviewer_model=&reviewer_mode=advise"))
     assert where.startswith("/settings/risk?review=")
     page = get(web, where).body
-    assert "This loosens 2 limits." in page and "reviewer model" in page
+    assert "This loosens 2 limits." in page and "Reviewer model" in page
     token = where.split("review=")[1]
     assert "tick the box" in location(post(web, "/settings/risk/confirm", f"review={token}"))
     assert RiskLimits.load(web.risk_path).reviewer_model == "a:b"

@@ -212,7 +212,7 @@ def test_every_page_renders(tmp_path):
     ):
         assert get(web, path).status == 200, path
     assert "waiting in the inbox" in get(web, f"/journal?ticket={ticket}").body
-    assert "max order notional" in get(web, "/risk").body
+    assert "Max order size ($)" in get(web, "/risk").body
     missing = get(web, "/nope")
     assert missing.status == 404 and '<a href="/">Back to the Desk</a>' in missing.body
 
@@ -1791,7 +1791,7 @@ def test_loosening_a_risk_limit_shows_the_change_and_wants_the_box(tmp_path):
     token = where.split("review=")[1]
     page = get(web, where).body
     assert "This loosens 1 limit." in page and 'name="confirm" value="1" required' in page
-    assert '<td data-label="Limit">max position pct</td>' in page and "looser" in page
+    assert '<td data-label="Limit">Max position (%)</td>' in page and "looser" in page
     assert "tighter" in page  # the other change in the same save
     resp = post(web, "/settings/risk/confirm", f"review={token}")
     assert "tick the box" in location(resp) and web.risk_path.read_text() == RISK and not saved
@@ -2107,7 +2107,7 @@ def test_the_order_ticket_reviews_then_places_through_the_gate(monkeypatch, tmp_
     assert not [e for e in journal.events() if e.kind in ("proposal", "approval", "order")]
     page = get(web, f"/symbol?s=ABC&review={token}").body
     assert "Order ticket · ABC." in page and "Nothing is sent until you approve" in page
-    assert "<dt>Price</dt><dd>10.5</dd>" in page and "<dt>Cost</dt><dd>$42.00</dd>" in page
+    assert "<dt>Price</dt><dd>10.50</dd>" in page and "<dt>Cost</dt><dd>$42.00</dd>" in page
     assert "<dt>At risk</dt><dd>$6.00</dd>" in page and "0.01% of equity" in page
     assert "<dt>Reward</dt><dd>1.0R</dd>" in page and "Risk checks (17)" in page
     assert 'action="/trade/confirm"' in page and 'name="real_money"' not in page

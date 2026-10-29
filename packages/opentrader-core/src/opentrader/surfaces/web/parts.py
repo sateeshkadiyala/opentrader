@@ -460,8 +460,8 @@ _NOTIFY_CARD = (
 
 # a short word on what each risk limit does, for the form
 _RISK_HELP = {
-    "kill_switch": "true blocks every new order",
-    "allow_live": "false turns live trading off for every account",
+    "kill_switch": "on blocks every new order",
+    "allow_live": "off turns live trading off for every account",
     "asset_classes": "equity, option, crypto",
     "symbols": "allow list; empty allows any symbol",
     "blocked_symbols": "never trade these",
@@ -487,6 +487,43 @@ _RISK_HELP = {
 }
 
 
+# what each limit is called on the form; risk.toml's own key shows when you hover it
+_RISK_LABELS = {
+    "kill_switch": "Kill switch",
+    "allow_live": "Live trading",
+    "asset_classes": "Asset classes",
+    "symbols": "Only these symbols",
+    "blocked_symbols": "Blocked symbols",
+    "market_hours_only": "Market hours only",
+    "market_closed_dates": "Extra closed days",
+    "max_order_notional": "Max order size ($)",
+    "max_position_pct": "Max position (%)",
+    "max_open_positions": "Max open positions",
+    "max_orders_per_day": "Max orders a day",
+    "max_daily_loss_pct": "Max daily loss (%)",
+    "price_band_pct": "Limit price band (%)",
+    "check_quote_age": "Check quote age",
+    "max_quote_age_minutes": "Max quote age (minutes)",
+    "max_spread_pct": "Max spread (%)",
+    "market_gap_pct": "Overnight gap (%)",
+    "max_risk_per_trade_pct": "Max risk per trade (%)",
+    "require_stop_loss": "Require a stop-loss",
+    "max_options_pct": "Max options (%)",
+    "option_price_band_pct": "Option price band (%)",
+    "allow_covered_options": "Allow covered options",
+    "allow_same_day_expiry": "Allow same-day expiry",
+    "max_crypto_pct": "Max crypto (%)",
+    "crypto_stop_limit_pct": "Crypto stop-limit gap (%)",
+    "reviewer_model": "Reviewer model",
+    "reviewer_mode": "Reviewer mode",
+    "reviewer_timeout_seconds": "Reviewer wait (seconds)",
+}
+
+
+def _risk_label(name: str) -> str:
+    return _RISK_LABELS.get(name, name.replace("_", " ").capitalize())
+
+
 def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
     numbers: list[str] = []
     switches: list[str] = []
@@ -494,7 +531,7 @@ def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
     reviewer: list[str] = []
     for name in riskfile.editable():
         value = typed.get(name, riskfile.form_value(current, name))
-        words = escape(name.replace("_", " "))
+        words = f'<span title="{name} in risk.toml">{escape(_risk_label(name))}</span>'
         help_text = _RISK_HELP.get(name, "")
         default = getattr(current, name)
         if name == "reviewer_mode":
@@ -503,25 +540,25 @@ def _risk_form(current: RiskLimits, typed: dict[str, str]) -> str:
                 for v in ("advise", "block")
             )
             reviewer.append(
-                f'<label>mode <select name="{name}">{options}</select>'
+                f'<label>{words} <select name="{name}">{options}</select>'
                 f'<span class="muted">{escape(help_text)}</span></label>'
             )
         elif name == "reviewer_model":
             reviewer.append(
-                f'<label>model <input name="{name}" value="{escape(value)}" maxlength="120" '
+                f'<label>{words} <input name="{name}" value="{escape(value)}" maxlength="120" '
                 'placeholder="off, or such as anthropic:claude-haiku-4-5">'
                 f'<span class="muted">{escape(help_text)}</span></label>'
             )
         elif isinstance(default, bool):
             if name == "allow_live" and not current.allow_live:
                 switches.append(
-                    f'<label>{words} <span class="nowrap"><strong>false</strong></span>'
+                    f'<label>{words} <span class="nowrap"><strong>Off</strong></span>'
                     '<span class="muted">turned back on only in risk.toml</span></label>'
                 )
                 continue
             options = "".join(
-                f"<option{' selected' if value == v else ''}>{v}</option>"
-                for v in ("true", "false")
+                f'<option value="{v}"{" selected" if value == v else ""}>{shown}</option>'
+                for v, shown in (("true", "On"), ("false", "Off"))
             )
             switches.append(
                 f'<label>{words} <select name="{name}">{options}</select>'
@@ -561,7 +598,7 @@ def _risk_review(token: str, plan: riskfile.RiskPlan) -> str:
     """The confirm step for a change that loosens a limit: what changes, and a box to tick."""
     rows = [
         [
-            escape(c.name.replace("_", " ")),
+            escape(_risk_label(c.name)),
             escape(c.old or "none"),
             escape(c.new or "none"),
             '<span class="bad">looser</span>' if c.looser else '<span class="good">tighter</span>',
