@@ -496,7 +496,7 @@ def test_ticket_card_parts():
 
 def test_chat_shows_cards_and_folds_tools(tmp_path):
     from opentrader.surfaces.chat import ChatState, Entry
-    from opentrader.surfaces.web import _chat_log
+    from opentrader.surfaces.web.html import _chat_log
 
     card = {
         "ticket": "t-1",
@@ -987,7 +987,7 @@ def test_a_halt_shows_on_every_page(tmp_path):
 
 
 def test_chat_errors_are_red():
-    from opentrader.surfaces.web import _CSS
+    from opentrader.surfaces.web.assets import _CSS
 
     assert ".note.bad { color: var(--bad); }" in _CSS
     assert _CSS.index(".note.bad") > _CSS.index(".note {")
@@ -1160,7 +1160,7 @@ def test_a_stop_just_before_an_ask_declines_it_at_once(tmp_path):
 
 
 def test_the_page_refresh_keeps_a_form_being_filled_in():
-    from opentrader.surfaces.web import _SCRIPT
+    from opentrader.surfaces.web.assets import _SCRIPT
 
     check = _SCRIPT.split("async function refreshCenter()")[1].split("\n")[2]
     assert "edited(center)" in check and "return" in check
@@ -1453,7 +1453,7 @@ def test_results_mark_the_window_and_counts_read_right(tmp_path):
     assert '<a href="/report?days=30">30 days</a>' in body
     body = get(web, "/report?days=all").body
     assert '<strong class="chosen" aria-current="page">all time</strong>' in body
-    from opentrader.surfaces.web import _count
+    from opentrader.surfaces.web.common import _count
 
     assert _count(1, "closed trade") == "1 closed trade" and _count(0, "ticket") == "0 tickets"
     web, _, _ = app(tmp_path, snapshot=desk_snapshot)
@@ -1488,7 +1488,7 @@ def test_results_of_clicks_are_in_words(monkeypatch, tmp_path):
 
 def test_an_order_in_a_sentence():
     from opentrader.core import Order, OrderStatus, OrderType
-    from opentrader.surfaces.web import _order_sentence
+    from opentrader.surfaces.web.common import _order_sentence
 
     intent = OrderIntent("paper:main", Instrument("MSFT"), Side.BUY, D(5))
     assert _order_sentence(Order("o1", intent, OrderStatus.FILLED, D(5), D("462.54"))) == (
@@ -1507,7 +1507,7 @@ def test_an_order_in_a_sentence():
 
 def test_charts_are_drawn_for_a_phone_too(tmp_path):
     from opentrader.surfaces.charts import responsive_chart
-    from opentrader.surfaces.web import _CSS
+    from opentrader.surfaces.web.assets import _CSS
 
     days = [datetime(2026, 1, d + 1, tzinfo=UTC) for d in range(10)]
     svg = responsive_chart(days, [D(100 + d) for d in range(10)], [("stop", D(98))])
@@ -1518,7 +1518,7 @@ def test_charts_are_drawn_for_a_phone_too(tmp_path):
 
 def test_the_chat_is_a_sheet_on_a_phone(tmp_path):
     from opentrader.surfaces.chat import WebChat
-    from opentrader.surfaces.web import _CSS
+    from opentrader.surfaces.web.assets import _CSS
 
     web, _, _ = app(tmp_path)
     web.chat = WebChat(lambda c: None, str)
@@ -1542,7 +1542,7 @@ def _contrast(a, b):
 def test_faint_text_meets_wcag_aa_in_both_themes():
     import re
 
-    from opentrader.surfaces.web import _CSS
+    from opentrader.surfaces.web.assets import _CSS
 
     light, dark = re.findall(r':root(?:\[data-theme="dark"\])? \{([^}]*)\}', _CSS)[:2]
     for theme in (light, dark):
@@ -1555,7 +1555,7 @@ def test_faint_text_meets_wcag_aa_in_both_themes():
 
 def test_screen_readers_hear_the_chat_and_the_inbox(tmp_path):
     from opentrader.surfaces.chat import ChatState, Entry, WebChat
-    from opentrader.surfaces.web import _chat_log
+    from opentrader.surfaces.web.html import _chat_log
 
     web, journal, _ = app(tmp_path)
     queue_ticket(journal)

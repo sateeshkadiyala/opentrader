@@ -906,7 +906,7 @@ def test_the_web_chat_folds_consults_into_cards(monkeypatch, tmp_path, isolated_
 
 def test_a_failed_consult_card_and_saved_chats_keep_the_desk(tmp_path):
     from opentrader.surfaces.chat import ChatStore, WebChat
-    from opentrader.surfaces.web import _chat_log
+    from opentrader.surfaces.web.html import _chat_log
 
     chat = WebChat(lambda c: None, str, store=ChatStore(tmp_path / "chats"), desk="swing-desk")
     chat.on_event("consult", Consult("swing-desk", "risk", "fake:x", "Room?", "", (), 2, 0, "x"))

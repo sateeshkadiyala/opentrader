@@ -367,7 +367,8 @@ def test_options_command(monkeypatch, capsys):
 
 
 def test_the_web_desk_values_contracts():
-    from opentrader.surfaces.web import Snapshot, _positions
+    from opentrader.surfaces.web import Snapshot
+    from opentrader.surfaces.web.parts import _positions
 
     held = position(CALL, 2, "2.00")
     quote = Quote(held.instrument, D("2.95"), D("3.05"), D("3.00"), NOW)
