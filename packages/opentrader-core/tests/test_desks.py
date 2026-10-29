@@ -84,7 +84,7 @@ class Gateway:
 
 def session_desk(monkeypatch, tmp_path, risk, gateway, **kw):
     """`build_desk` on CSV prices and the paper simulator, with a scripted model."""
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", lambda: gateway)
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = kw.pop("journal", None) or Journal()
     options = {
@@ -599,7 +599,7 @@ def test_an_unattended_desk_only_queues(monkeypatch, capsys, tmp_path, isolated_
         ],
         risk=[turn("Yes, 4 is fine.")],
     )
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", lambda: gateway)
     monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("nobody is there"))
     (tmp_path / "ABC.csv").write_text(CSV)
     config = tmp_path / "automation.toml"
@@ -771,7 +771,7 @@ def test_desks_lists_the_desks_roles_and_models(capsys, isolated_home):
 @pytest.mark.usefixtures("old_quotes_ok")
 def test_chat_with_a_desk_says_who_is_on_it(monkeypatch, capsys, tmp_path, isolated_home):
     write_desk(isolated_home)
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: object())
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", lambda: object())
     monkeypatch.setattr("builtins.input", lambda prompt="": "exit")
     (tmp_path / "ABC.csv").write_text(CSV)
     argv = ["chat", "--model", "fake:lead", "--data", "csv", "--data-dir", str(tmp_path)]
@@ -796,7 +796,7 @@ def test_doctor_checks_each_roles_model_once(monkeypatch, capsys, tmp_path, isol
     write_desk(isolated_home)
     checked = []
     monkeypatch.setattr(
-        cli, "_doctor_model", lambda model, check, gateway=None: checked.append(model)
+        cli.checks, "_doctor_model", lambda model, check, gateway=None: checked.append(model)
     )
     (tmp_path / "SPY.csv").write_text(CSV)
     argv = ["doctor", "--data", "csv", "--data-dir", str(tmp_path), "--paper-state", ""]
@@ -848,7 +848,7 @@ def wait_for(predicate, timeout=5.0):
 
 
 def web_ui(monkeypatch, tmp_path, gateway):
-    monkeypatch.setattr(cli, "AisuiteGateway", lambda: gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", lambda: gateway)
     captured = []
     monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
     (tmp_path / "ABC.csv").write_text(CSV)

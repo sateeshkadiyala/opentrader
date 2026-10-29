@@ -265,7 +265,7 @@ def ui(monkeypatch, tmp_path, turns, paper=""):
         def complete(self, **kwargs):
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     captured = []
     monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
     (tmp_path / "ABC.csv").write_text(CSV)
@@ -929,7 +929,9 @@ def test_the_ui_opens_its_broker_once(monkeypatch, tmp_path):
     web, _ = ui(monkeypatch, tmp_path, [AssistantTurn("hi")], str(tmp_path / "paper.json"))
     opened = []
     real = cli.open_connectors
-    monkeypatch.setattr(cli, "open_connectors", lambda *a, **kw: opened.append(a) or real(*a, **kw))
+    monkeypatch.setattr(
+        cli.ui, "open_connectors", lambda *a, **kw: opened.append(a) or real(*a, **kw)
+    )
     for _ in range(3):
         assert "Equity · paper:main" in get(web, "/").body
     assert len(opened) == 1

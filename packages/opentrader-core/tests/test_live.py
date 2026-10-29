@@ -167,7 +167,7 @@ def test_a_tap_never_places_a_live_ticket_and_the_web_needs_the_box(monkeypatch,
     queued = OrderGate(LiveBroker(), Prices(), journal, queue=inbox.add, clock=lambda: NOW)
     ticket_id = queued.propose(buy()).ticket_id
     gate = OrderGate(LiveBroker(), Prices(), journal, clock=lambda: NOW)
-    monkeypatch.setattr(cli, "_inbox_gate", lambda args, journal, item: gate)
+    monkeypatch.setattr(cli.automation, "_inbox_gate", lambda args, journal, item: gate)
     place = cli.tap_placer(SimpleNamespace(), journal, inbox)
     item = inbox.get(ticket_id, NOW)
     text = place(item, "telegram:me")
@@ -184,9 +184,9 @@ def test_inbox_approve_yes_never_places_a_live_ticket(monkeypatch, capsys):
     queued = OrderGate(LiveBroker(), Prices(), journal, queue=inbox.add, clock=lambda: NOW)
     ticket_id = queued.propose(buy()).ticket_id
     gate = OrderGate(LiveBroker(), Prices(), journal, clock=lambda: NOW)
-    monkeypatch.setattr(cli, "_inbox_gate", lambda args, journal, item: gate)
-    monkeypatch.setattr(cli, "_need_journal", lambda path: journal)
-    monkeypatch.setattr(cli, "Inbox", lambda j: inbox)
+    monkeypatch.setattr(cli.automation, "_inbox_gate", lambda args, journal, item: gate)
+    monkeypatch.setattr(cli.automation, "_need_journal", lambda path: journal)
+    monkeypatch.setattr(cli.automation, "Inbox", lambda j: inbox)
     args = SimpleNamespace(ticket=ticket_id, yes=True)
     assert cli.approve_inbox(args, "x") == 1
     assert "never approved by --yes" in capsys.readouterr().out
@@ -199,7 +199,7 @@ def test_inbox_approve_yes_never_places_a_live_ticket(monkeypatch, capsys):
 
 def test_live_enable_list_and_disable(tmp_path, monkeypatch, capsys):
     path = str(tmp_path / "journal.db")
-    monkeypatch.setattr(cli, "_open", lambda connectors, ref, explicit, **kw: LiveBroker())
+    monkeypatch.setattr(cli.risk, "_open", lambda connectors, ref, explicit, **kw: LiveBroker())
     answers = iter(["nope", "N1"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     assert cli.main(["live", "--journal", path]) == 0
@@ -219,7 +219,7 @@ def test_live_enable_list_and_disable(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("cap", ["nan", "inf", "Infinity", "snan"])
 def test_live_enable_refuses_a_cap_that_is_not_a_number(tmp_path, monkeypatch, capsys, cap):
-    monkeypatch.setattr(cli, "_open", lambda connectors, ref, explicit, **kw: LiveBroker())
+    monkeypatch.setattr(cli.risk, "_open", lambda connectors, ref, explicit, **kw: LiveBroker())
     path = str(tmp_path / "journal.db")
     assert cli.main(["live", "--journal", path, "enable", REF, "--max-order", cap]) == 2
     assert "must be numbers" in capsys.readouterr().err
@@ -229,7 +229,7 @@ def test_live_enable_refuses_a_cap_that_is_not_a_number(tmp_path, monkeypatch, c
 
 def test_live_enable_refuses_a_paper_account(tmp_path, monkeypatch, capsys):
     paper = PaperBroker(Prices(), account_ref=REF)
-    monkeypatch.setattr(cli, "_open", lambda connectors, ref, explicit, **kw: paper)
+    monkeypatch.setattr(cli.risk, "_open", lambda connectors, ref, explicit, **kw: paper)
     assert cli.main(["live", "--journal", str(tmp_path / "j.db"), "enable", REF]) == 2
     assert "opened a paper account" in capsys.readouterr().err
 
@@ -430,7 +430,7 @@ def test_paper_only_refuses_live_enable_and_ignores_an_account_turned_on_before(
     tool = {t.__name__: t for t in trade_tools(gate, REF)}["get_risk_limits"]
     assert "not turned on" in tool()["live_account"]
     # the command refuses before opening the broker or asking anything
-    monkeypatch.setattr(cli, "_open", lambda *a, **kw: pytest.fail("opened the broker"))
+    monkeypatch.setattr(cli.risk, "_open", lambda *a, **kw: pytest.fail("opened the broker"))
     monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked"))
     assert cli.main(["live", "--journal", path, "enable", REF]) == 2
     assert "paper-only" in capsys.readouterr().err

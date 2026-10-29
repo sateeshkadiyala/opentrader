@@ -359,7 +359,7 @@ def test_chain_tools():
 
 def test_options_command(monkeypatch, capsys):
     _, data = paper()
-    monkeypatch.setattr(cli, "open_data", lambda *a: data)
+    monkeypatch.setattr(cli.results, "open_data", lambda *a: data)
     assert cli.main(["options", "aapl"]) == 0
     out = capsys.readouterr().out
     assert "AAPL at 190, options expiring 2026-11-20" in out and CALL in out and PUT in out

@@ -54,7 +54,7 @@ def setup(tmp_path, monkeypatch):
             raise RuntimeError("email needs Password (OPENTRADER_EMAIL_PASSWORD)")
         return fake
 
-    monkeypatch.setattr(cli, "open_destination", open_destination)
+    monkeypatch.setattr(cli.alerts, "open_destination", open_destination)
     journal = str(tmp_path / "journal.db")
     return config, journal, fakes
 
@@ -281,8 +281,8 @@ def test_run_sends_alerts_to_each_destination(monkeypatch, capsys, tmp_path):
     )
     chat, slack = FakeNotifier(), FakeNotifier()
     fakes = {"telegram:main": chat, "slack:desk": slack}
-    monkeypatch.setattr(cli, "open_destination", lambda n, feeds=(): fakes[n.ref])
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.alerts, "open_destination", lambda n, feeds=(): fakes[n.ref])
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     monkeypatch.setenv(cli.UI_PORT_ENV, "8711")
     (tmp_path / "ABC.csv").write_text(CSV)
     journal = str(tmp_path / "journal.db")
@@ -323,8 +323,8 @@ def test_the_fill_check_tries_the_broker_again_after_a_failed_open(monkeypatch):
         return (None, None) if len(opened) == 1 else ("data", "broker")
 
     now = [1000.0]
-    monkeypatch.setattr(cli, "open_connectors", open_connectors)
-    monkeypatch.setattr(cli, "OrderGate", Gate)
+    monkeypatch.setattr(cli.automation, "open_connectors", open_connectors)
+    monkeypatch.setattr(cli.automation, "OrderGate", Gate)
     monkeypatch.setattr(cli.clock, "monotonic", lambda: now[0])
     args = argparse.Namespace(data=None, data_dir=None, paper_state=None, broker="alpaca:paper")
     sync = cli.order_sync(args, Journal(), config)

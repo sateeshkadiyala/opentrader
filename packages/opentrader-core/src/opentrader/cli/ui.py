@@ -1,0 +1,786 @@
+"""`ui`: the web UI, on this computer or your own server, and its login."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import sys
+import textwrap
+import threading
+import time as clock
+from datetime import UTC, date
+from pathlib import Path
+from typing import Any
+
+from ..backtest import (
+    BacktestError,
+    BacktestStore,
+    parse_params,
+    run_backtest,
+)
+from ..connectors import (
+    KeychainUnavailableError,
+    require_keychain,
+)
+from ..connectors.credentials import store_name
+from ..connectors.mcp import (
+    KEYRING_SERVICE,
+    KeychainOAuthStore,
+    shared_bridge,
+)
+from ..core.models import OrderIntent, OrderStatus, Side
+from ..core.options import resolve_instrument
+from ..core.paths import MODES_APPLY, home
+from ..core.ports import BrokerPort, MarketDataPort
+from ..desks import load_desks
+from ..governance import (
+    OrderGate,
+    RiskLimits,
+    Ticket,
+)
+from ..governance.calendar import MARKET_TZ
+from ..governance.usage import (
+    usage_path,
+)
+from ..journal import Journal
+from ..playbooks import load_library
+from ..triggers import (
+    AutomationConfig,
+    Inbox,
+)
+from .accounts import key_status, live_enabled
+from .alerts import send_tests
+from .automation import tap_placer
+from .checks import Checkup, UiServer, _plural, doctor
+from .common import (
+    DEFAULT_MODEL,
+    UI_PORT_ENV,
+    UI_URL_ENV,
+    SetupError,
+    _confirm,
+    _path,
+    connector_registry,
+    format_ticket,
+    halt_path,
+    mcp_path,
+    open_connectors,
+)
+from .desk import Desk, build_desk
+from .results import backtest_limits, open_data, summarize
+
+
+class UiConnectors:
+    """The web UI's market data and broker, opened once and kept: pages ask on every load.
+    A broker that failed to open is tried again at most every RETRY seconds. `use` holds
+    them for one page at a time, since an adapter needn't take calls from two threads.
+    `problem` says why something couldn't be opened; it is printed once, not on every try."""
+
+    RETRY = 30.0
+
+    def __init__(self, args: argparse.Namespace, quiet: bool = False) -> None:
+        self.args = args
+        self.quiet = quiet  # a second set for the same settings: the first one warns
+        self.use = threading.Lock()
+        self._open_lock = threading.Lock()
+        self._pair: tuple[MarketDataPort | None, BrokerPort | None] | None = None
+        self._tried = 0.0
+        self.problem: str | None = None
+        self._said: set[str] = set()
+
+    def get(self) -> tuple[MarketDataPort | None, BrokerPort | None]:
+        with self._open_lock:
+            stale = self._pair is None or (
+                self._pair[1] is None and clock.monotonic() - self._tried > self.RETRY
+            )
+            if stale:
+                a = self.args
+                problems: list[str] = []
+                self._pair = open_connectors(
+                    a.data, a.data_dir, _path(a.paper_state), a.broker, problems
+                )
+                self._tried = clock.monotonic()
+                self.problem = "; ".join(problems) or None
+                for text in problems:
+                    if text not in self._said and not self.quiet:
+                        print(f"warning: {text}", file=sys.stderr)
+                    self._said.add(text)
+            assert self._pair is not None
+            return self._pair
+
+    def reset(self) -> None:
+        """Open them again on the next page: an account was connected or disconnected."""
+        with self._open_lock:
+            self._pair = None
+
+    def mode(self) -> str | None:
+        """paper or live, from the opened broker; None when it couldn't be opened. Only the
+        first call opens anything: the sidebar asks on every page, the desk retries."""
+        pair = self._pair or self.get()
+        return getattr(pair[1], "mode", None) if pair[1] is not None else None
+
+
+def ui_snapshot(
+    args: argparse.Namespace, connectors: UiConnectors | None = None, journal: Journal | None = None
+) -> Any:
+    """The account, positions, quotes and open orders, read fresh for each page: `opentrader
+    run` may be trading in another process. With `journal`, the paper broker's own changes
+    (resting orders filled, options exercised or expired) are journaled first, so the desk
+    shows them without a chat or the signal loop running."""
+    from ..builtin.paper import PaperBroker
+    from ..surfaces.web import Snapshot
+
+    connectors = connectors or UiConnectors(args)
+    data, broker = connectors.get()
+    if broker is None:
+        why = connectors.problem or f"{args.broker} could not be opened"
+        return Snapshot(error=f"{why}. Restart `opentrader ui` once it's fixed.")
+    with connectors.use:
+        if journal is not None and data is not None and isinstance(broker, PaperBroker):
+            try:
+                OrderGate(broker, data, journal).sync()
+            except Exception:
+                pass  # the page still shows the account; the next sync journals it
+        return _read_snapshot(data, broker)
+
+
+def _read_snapshot(data: MarketDataPort | None, broker: BrokerPort) -> Any:
+    from ..surfaces.web import Snapshot
+
+    try:
+        account, positions = broker.account(), broker.positions()
+        orders = [
+            o for o in broker.orders() if o.status.value in ("pending", "open", "partially_filled")
+        ]
+    except Exception as exc:
+        return Snapshot(error=f"{type(exc).__name__}: {exc}")
+    quotes = {}
+    for position in positions:
+        try:
+            if data is not None:
+                quotes[position.instrument.symbol] = data.quote(position.instrument)
+        except Exception:
+            pass  # the page shows the position without today's price
+    return Snapshot(account, positions, quotes, orders)
+
+
+def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) -> Any:
+    """The web UI's pages and chat, without the server. `remote`: remote mode's sign-in
+    (a RemoteAuth), or None for the loopback key link."""
+    from ..surfaces.chat import ChatStore, WebChat
+    from ..surfaces.runner import SignalRunner
+    from ..surfaces.trading import UiTrader
+    from ..surfaces.web import BacktestRequest, SymbolData, WebApp, read_symbol
+
+    journal = Journal(journal_path, check_same_thread=False)
+    inbox = Inbox(journal)
+    risk = _path(args.risk)
+    # Opened once, not per page. Charts get their own, so a slow price history doesn't hold
+    # up the desk.
+    desk_connectors, charts = UiConnectors(args), UiConnectors(args, quiet=True)
+
+    def limits() -> dict[str, str]:
+        return RiskLimits.load(Path(risk) if risk else None).describe()
+
+    def start_chat(chat: WebChat) -> Desk:
+        # its own connection: the chat runs in its own thread while pages read the journal
+        return build_desk(
+            model=chat.model or args.model,
+            playbook_name=chat.playbook,
+            desk_name=chat.desk_name,
+            data_ref=args.data,
+            data_dir=args.data_dir,
+            paper_state=_path(args.paper_state),
+            risk_config=risk,
+            journal=Journal(journal_path, check_same_thread=False),
+            keeps_journal=True,
+            broker_ref=args.broker,
+            token_budget=args.token_budget,
+            source="web",
+            on_event=chat.on_event,
+            ask=chat.ask_ticket,
+            approver=chat.ask_tool,
+            on_auto_approve=chat.on_auto_approve,
+            reviewer_model=args.reviewer,
+        )
+
+    def trade_gate() -> OrderGate:
+        """A gate for the user's own clicks: the click is the approval, rules don't apply."""
+        desk = build_desk(
+            model=None,
+            playbook_name=None,
+            data_ref=args.data,
+            data_dir=args.data_dir,
+            paper_state=_path(args.paper_state),
+            risk_config=risk,
+            journal=journal,
+            keeps_journal=True,
+            broker_ref=args.broker,
+            token_budget=0,
+            source="web",
+            ask=lambda ticket: True,
+            reviewer_model=args.reviewer,
+        )
+        if desk.gate is None:
+            raise SetupError(f"{args.broker} or its market data could not be opened")
+        desk.gate.standing = None
+        desk.gate.approved_by = "web:local"
+        return desk.gate
+
+    # The order ticket, Add/Change stop and option closes: previewed and placed through a
+    # gate like Close's; option chains come from the charts' feed.
+    trader = UiTrader(
+        trade_gate,
+        data=lambda: charts.get()[0],
+        data_lock=charts.use,
+        limits=lambda: RiskLimits.load(Path(risk) if risk else None),
+    )
+
+    def cancel(order_id: str) -> str:
+        try:
+            order = trade_gate().cancel(order_id)
+        except Exception as exc:
+            return f"Not cancelled: {type(exc).__name__}: {exc}"
+        return f"Order {order.order_id} is {order.status.value}."
+
+    def close(symbol: str, live_ok: bool = False) -> str:
+        try:
+            gate = trade_gate()
+            if gate.broker.mode == "live" and not live_ok:
+                return "Not closed: this is a live account; tick Real money to close it."
+            position = next(
+                (p for p in gate.broker.positions() if p.instrument.symbol == symbol), None
+            )
+            if position is None or not position.quantity:
+                return f"You don't hold {symbol}."
+            # the position's own exits (its stop and target) would sell the same shares again;
+            # orders to buy more are a separate decision and stay
+            exit_side = Side.SELL if position.quantity > 0 else Side.BUY
+            exits = [
+                order.order_id
+                for order in gate.broker.orders()
+                if order.status.value in ("pending", "open", "partially_filled")
+                and order.intent.instrument.symbol == symbol
+                and order.intent.side == exit_side
+            ]
+            cancelled: list[str] = []
+            refused: list[str] = []
+
+            def approve(ticket: Ticket) -> bool:
+                # only once the close passed every check, so a blocked close keeps its stop
+                for order_id in exits:
+                    old = gate.cancel(order_id)
+                    if old.status is not OrderStatus.CANCELED:
+                        refused.append(f"its exit order {order_id} is {old.status.value} now")
+                        return False
+                    cancelled.append(old.order_id)
+                return True
+
+            gate.approver = approve
+            intent = OrderIntent(
+                position.account_ref,
+                position.instrument,
+                exit_side,
+                abs(position.quantity),
+                rationale="closed from the web UI",
+                source="user",
+            )
+            result = gate.propose(intent, replacing=exits)
+        except Exception as exc:
+            bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
+            return f"Not closed: {type(exc).__name__}: {exc}.{bare}"
+        note = (
+            f" Cancelled its {len(cancelled)} exit order{'s' * (len(cancelled) != 1)} first."
+            if cancelled
+            else ""
+        )
+        if result.outcome == "submitted" and result.order is not None:
+            order = result.order
+            return f"Closing {symbol}: order {order.order_id} is {order.status.value}.{note}"
+        bare = " Its exit orders were cancelled, so it has no stop now." if cancelled else ""
+        return f"Not closed: {refused[0] if refused else result.message}.{bare}"
+
+    def symbol_data(symbol: str, span: str = "6M") -> SymbolData:
+        data, _ = charts.get()
+        if data is None:
+            return SymbolData(error=f"No market data: {charts.problem or 'no data connector'}.")
+        with charts.use:
+            return read_symbol(data, symbol, span)
+
+    # the symbol page's price poll: a quote each time, the previous close once an hour and
+    # again when the quote is from a new day (the open: yesterday's close is the previous one)
+    closes: dict[str, tuple[float, date, Any]] = {}
+
+    def live_quote(symbol: str) -> SymbolData:
+        data, _ = charts.get()
+        if data is None:
+            return SymbolData(error="no market data")
+        instrument = resolve_instrument(symbol)
+        with charts.use:
+            try:
+                quote = data.quote(instrument)
+            except Exception:
+                return SymbolData(error="no quote")
+            ts = quote.ts if quote.ts.tzinfo else quote.ts.replace(tzinfo=UTC)
+            day = ts.astimezone(MARKET_TZ).date()
+            seen = closes.get(symbol)
+            if seen is None or seen[1] != day or clock.monotonic() - seen[0] > 3600:
+                prev = read_symbol(data, symbol, "1M").prev_close
+                closes[symbol] = seen = (clock.monotonic(), day, prev)
+        return SymbolData(quote, (), prev_close=seen[2])
+
+    store = ChatStore(home() / "chats")
+    models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
+    models += [summary.model for summary in store.list() if summary.model]
+    lib = load_library(home())
+    teams = load_desks(home())
+
+    def chat_model(model: str | None, playbook: str | None, desk: str | None = None) -> str:
+        """The model a chat's next reply goes to, as `build_desk` picks it."""
+        team = teams.desks.get(desk) if desk else None
+        book = lib.playbooks.get(playbook or (team.playbook if team else None) or "")
+        return (
+            model
+            or args.model
+            or (team.model if team is not None else None)
+            or (book.model if book is not None else None)
+            or os.environ.get("OPENTRADER_MODEL")
+            or DEFAULT_MODEL
+        )
+
+    runner = None
+    if not args.no_signals:
+        # `opentrader run` with the same settings, as a child process
+        command = [sys.executable, "-m", "opentrader", "run", "--journal", journal_path]
+        for flag, value in (
+            ("--broker", args.broker),
+            ("--data", args.data),
+            ("--data-dir", args.data_dir),
+            ("--paper-state", args.paper_state),
+            ("--risk", args.risk),
+            ("--config", args.config),
+            ("--model", args.model),
+            ("--reviewer", args.reviewer),
+        ):
+            if value is not None:
+                command += [flag, str(value)]
+        command += ["--every", str(args.every)]
+        runner = SignalRunner(command)
+    backtests = BacktestStore(home() / "backtests")
+
+    def backtest(req: BacktestRequest) -> str:
+        try:
+            result = run_backtest(
+                open_data(args.data, args.data_dir, args.broker),
+                req.strategy,
+                req.symbols,
+                start=req.start,
+                end=req.end,
+                limits=backtest_limits(risk, req.playbook),
+                equity=req.equity,
+                params=parse_params([req.settings]) if req.settings.strip() else {},
+                playbook=req.playbook,
+                signals=req.signals,
+            )
+        except SetupError as exc:
+            raise BacktestError(str(exc)) from None
+        return backtests.save(result)
+
+    automation_file = Path(args.config).expanduser()
+
+    def run_doctor(skip_model: bool, model: str | None) -> list[tuple[str, str]]:
+        check = Checkup(echo=None)
+        doctor(
+            model or args.model,
+            args.data,
+            args.data_dir,
+            args.broker,
+            risk,
+            journal_path,
+            skip_model=skip_model,
+            paper_state=_path(args.paper_state),
+            check=check,
+            reviewer_model=args.reviewer,
+            automation=str(automation_file),
+            server=UiServer.from_args(args),
+        )
+        return check.lines
+
+    def notify_test(ref: str | None) -> list[tuple[str, str | None]]:
+        """The Notifications page's Send test: the file as it is now, opened afresh."""
+        config = AutomationConfig.load(automation_file)
+        # its own connection: pages run on their own threads
+        return send_tests(config, Journal(journal_path), ref)
+
+    def keys() -> list[tuple[str, str, str]]:
+        refs = [args.broker, args.data]
+        try:
+            config = AutomationConfig.load(automation_file)
+            refs += [source.ref for source in config.sources]
+            refs += [n.ref for n in config.notifiers]
+        except (ValueError, OSError):
+            pass  # the Automation settings page says what's wrong with the file
+        return key_status([r for r in refs if r])
+
+    web_chat = WebChat(
+        start_chat,
+        lambda ticket: textwrap.dedent(format_ticket(ticket)),
+        store=store,
+        model=args.model,
+        playbook=args.playbook,
+        desk=args.desk,
+        resolve_model=chat_model,
+    )
+
+    def risk_saved(limits: RiskLimits) -> None:
+        """A change to risk.toml applies to the open chat's next order too. Everything else
+        (Approve, Close, the signal loop) reads the file for each order."""
+        desk = web_chat.desk
+        if desk is not None and desk.gate is not None:
+            book = desk.playbook
+            desk.gate.set_limits(limits.tightened(book.risk) if book is not None else limits)
+
+    # the MCP page: the chats' own bridge (connected in the background), sign-in as
+    # `opentrader mcp login` does it, opening the browser on this machine
+    import webbrowser
+
+    from ..surfaces.mcp_ui import McpPanel
+
+    mcp_file = mcp_path()
+    mcp_panel = McpPanel(
+        mcp_file,
+        bridge=lambda: shared_bridge(mcp_file, home() / "logs", start=False),
+        store=KeychainOAuthStore(),
+        open_browser=webbrowser.open,
+        log_dir=home() / "logs",
+        keychain=require_keychain,
+    )
+
+    from ..surfaces.connectors_ui import ConnectorsPanel
+
+    def connected(ref: str) -> None:
+        desk_connectors.reset()
+        charts.reset()
+
+    connectors_panel = ConnectorsPanel(
+        lambda: [args.broker, args.data],
+        connector_registry,
+        live_enabled=lambda ref: live_enabled(ref, journal_path),
+        on_connected=connected,
+    )
+
+    return WebApp(
+        journal,
+        snapshot=lambda: ui_snapshot(args, desk_connectors, journal),
+        broker_mode=desk_connectors.mode,
+        place=tap_placer(args, journal, inbox),
+        halt_path=halt_path(),
+        limits=limits,
+        describe=summarize,
+        chat=web_chat,
+        symbol_data=symbol_data,
+        live_quote=live_quote,
+        cancel=cancel,
+        close=close,
+        models=list(dict.fromkeys(models)),
+        playbooks=sorted(lib.playbooks),
+        desks=sorted(teams.desks),
+        runner=runner,
+        backtest=backtest,
+        backtests=backtests,
+        automation_path=str(automation_file),
+        risk_path=Path(risk) if risk else None,
+        usage_path=usage_path(),
+        on_risk_saved=risk_saved,
+        doctor=run_doctor,
+        notify_test=notify_test,
+        keys=keys,
+        trading=trader,
+        mcp=mcp_panel,
+        connectors=connectors_panel,
+        remote=remote,
+    )
+
+
+def ui_remote(args: argparse.Namespace) -> tuple[Any, Any, list[str]]:
+    """Remote mode's sign-in and TLS for `opentrader ui`, from its flags: (RemoteAuth or
+    None on 127.0.0.1, an SSLContext or None, and every reason it may not start)."""
+    import ssl
+
+    from ..surfaces.remote import RemoteAuth
+    from ..surfaces.web import tls_context
+
+    plan, problems = UiServer.from_args(args).plan()
+    if plan is None or not plan.remote:
+        return None, None, problems
+    why = _two_factor_problem()
+    if why:
+        return None, None, [why]
+    tls = None
+    if plan.tls_cert:
+        try:
+            tls = tls_context(plan.tls_cert, plan.tls_key)
+        except (OSError, ssl.SSLError) as exc:
+            return None, None, [f"--tls-cert/--tls-key can't be used: {exc}"]
+    return RemoteAuth(plan, home(), store=require_keychain), tls, []
+
+
+def _two_factor_problem() -> str | None:
+    """Why the UI login's two-factor secret can't be read (None: it can)."""
+    from ..surfaces.remote import login_status
+
+    try:
+        require_keychain()
+    except KeychainUnavailableError as exc:
+        return f"{exc}; the UI's two-factor secret is kept there"
+    status = login_status(home(), require_keychain)
+    if not status.secret_found:
+        why = status.extra[0] if status.extra else "it isn't there"
+        kept = status.login.kept_in if status.login else "the secret store"
+        return f"the UI's two-factor secret can't be read from {kept}: {why}"
+    return None
+
+
+def ui_gateway(args: argparse.Namespace) -> tuple[Any, list[str]]:
+    """`opentrader ui --gateway-socket PATH`: one customer's UI behind the hosted gateway
+    (opentrader-hosted), which starts it with a secret in OPENTRADER_INSTANCE_SECRET. Returns
+    an InstanceAuth, or None and every reason it may not start."""
+    from ..surfaces.remote import (
+        INSTANCE_SECRET_ENV,
+        MIN_INSTANCE_SECRET,
+        InstanceAuth,
+        login_problem,
+        server_plan,
+    )
+
+    # read once and unset, so the signal loop and MCP servers it starts never have it
+    secret = os.environ.pop(INSTANCE_SECRET_ENV, "")
+    if len(secret) < MIN_INSTANCE_SECRET:
+        return None, [f"--gateway-socket is for the hosted gateway; it sets {INSTANCE_SECRET_ENV}"]
+    plan, problems = server_plan(
+        "127.0.0.1",
+        0,
+        behind_proxy=True,
+        public_url=args.public_url,
+        allowed_hosts=args.allowed_host or (),
+        login_ready=lambda: login_problem(home()),
+    )
+    if plan is None:
+        return None, problems
+    why = _two_factor_problem()
+    if why:
+        return None, [why]
+    return InstanceAuth(plan, home(), secret=secret, store=require_keychain), []
+
+
+def ui_login(action: str) -> int:
+    """`opentrader ui login setup|reset|show`: the one user who signs in to the UI on your
+    own server. Nothing here prints a password, a hash or the two-factor secret, except
+    the secret once, at setup, for the authenticator app."""
+    from ..surfaces import remote as r
+
+    folder = home()
+    path = folder / r.LOGIN_FILE
+    if action == "show":
+        status = r.login_status(folder, _store_or_none)
+        if status.login is None:
+            print(f"No UI login: {status.problem}.")
+            print("Set one up with `opentrader ui login setup`.")
+            return 1 if status.problem and "doesn't exist" not in status.problem else 0
+        login = status.login
+        found = {True: "found", False: "NOT found", None: "not checked"}[status.secret_found]
+        print(f"UI login: {login.username}, set up {login.created}")
+        print(f"  {path} ({status.mode})" if MODES_APPLY else f"  {path}")
+        print(f"  password: scrypt (n={login.password.get('n')}), never stored in the clear")
+        every = f"TOTP, {r.DIGITS} digits every {r.STEP}s"
+        print(f"  two-factor: {every}; secret in {login.kept_in} ({found})")
+        for line in status.extra:
+            print(f"  {line}")
+        print(f"  signed in now: {_plural(status.sessions, 'session', 'sessions')}")
+        return 0
+    if action == "reset":
+        try:
+            old = r.load_login(path)
+        except r.LoginError:
+            old = None  # a broken file is removed as well
+        if old is None and not path.exists():
+            print("No UI login to reset.")
+            return 0
+        who = old.username if old is not None else "an unreadable login"
+        if not _confirm(f"Delete the UI login ({who}) and sign out every session? [y/N] "):
+            print("Nothing changed.")
+            return 1
+        path.unlink(missing_ok=True)
+        (folder / r.SESSIONS_FILE).unlink(missing_ok=True)
+        try:
+            require_keychain().delete_password(KEYRING_SERVICE, r.TOTP_KEY)
+        except Exception:
+            pass  # nothing saved there, or no store: the login file is what counts
+        print("Deleted. Every session is signed out; the UI on your server takes no sign-in")
+        print("until you run `opentrader ui login setup` again (and add the new code to your")
+        print("authenticator app: the old one stops working).")
+        return 0
+    return _ui_login_setup(folder)
+
+
+def _store_or_none() -> Any:
+    return require_keychain()
+
+
+def _ui_login_setup(folder: Path) -> int:
+    import shutil
+    import subprocess
+
+    from ..surfaces import remote as r
+
+    path = folder / r.LOGIN_FILE
+    try:
+        existing = r.load_login(path)
+    except r.LoginError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if existing is not None:
+        print(
+            f"error: a UI login is set up already ({existing.username}); run `opentrader ui "
+            "login reset` first to replace it",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        store = require_keychain()
+    except KeychainUnavailableError as exc:
+        print(f"error: {exc}; the two-factor secret is kept there", file=sys.stderr)
+        return 1
+    print("One user signs in to the UI on your own server: a username, a password and a")
+    print("code from an authenticator app. The password is stored only as a scrypt hash.")
+    try:
+        username = input("Username: ").strip()
+        if not r.USERNAME.match(username):
+            print("error: a username is letters, digits and . _ @ -", file=sys.stderr)
+            return 2
+        password = getpass.getpass(f"Password (hidden, at least {r.MIN_PASSWORD} characters): ")
+        why = r.password_problem(username, password)
+        if why:
+            print(f"error: {why}", file=sys.stderr)
+            return 2
+        if getpass.getpass("Password again: ") != password:
+            print("error: the two passwords differ; nothing was saved", file=sys.stderr)
+            return 2
+        secret = r.new_totp_secret()
+        uri = r.otpauth_uri(secret, username)
+        print("\nAdd this account to your authenticator app (1Password, Aegis, Google")
+        print("Authenticator...): scan the code, or open the link, or type the key.")
+        if shutil.which("qrencode"):  # a QR code in the terminal, when qrencode is there
+            subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=uri.encode(), check=False)
+        print(f"  {uri}")
+        print("  key: " + " ".join(secret[i : i + 4] for i in range(0, len(secret), 4)))
+        print("Keep this terminal's scrollback private: anyone with the key can make codes.")
+        step = None
+        for _ in range(3):
+            code = input("Code from the app, to check it: ").strip().replace(" ", "")
+            step, _reused = r.match_step(r.secret_bytes(secret), code, clock.time(), 0)
+            if step is not None:
+                break
+            print("That code doesn't match. Is the phone's clock right? Try the next one.")
+        if step is None:
+            print("error: no code matched; nothing was saved", file=sys.stderr)
+            return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\ncancelled; nothing was saved")
+        return 1
+    try:
+        store.set_password(KEYRING_SERVICE, r.TOTP_KEY, secret)
+    except Exception as exc:
+        print(f"error: the two-factor secret couldn't be saved: {exc}", file=sys.stderr)
+        return 1
+    login = r.new_login(username, password, step, store_name(store))
+    r.save_login(path, login)
+    (folder / r.SESSIONS_FILE).unlink(missing_ok=True)  # no session outlives a new login
+    print(f"Saved: {path} (0600) holds the password's hash; the two-factor secret is in")
+    print(f"{login.kept_in}. That code is used up: sign in with the next one.")
+    print("Start it with `opentrader ui --host 0.0.0.0 --tls-cert ... --tls-key ...`, or")
+    print("`--behind-proxy --public-url https://...` behind Caddy (see docs/self-hosting.md).")
+    return 0
+
+
+def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
+    from ..surfaces.web import WebServer, login_key
+
+    if not journal_path or journal_path == ":memory:":
+        print(
+            "error: the UI reads the journal; set --journal or OPENTRADER_JOURNAL", file=sys.stderr
+        )
+        return 2
+    if args.gateway_socket:
+        tls = None
+        remote, problems = ui_gateway(args)
+    else:
+        remote, tls, problems = ui_remote(args)
+    if problems:
+        for text in problems:
+            print(f"error: {text}", file=sys.stderr)
+        print("the UI did not start; nothing listens", file=sys.stderr)
+        return 2
+    app = build_ui(args, journal_path, remote)
+    if remote is None:
+        # the same key every run, so the link and open tabs survive a restart
+        app.key, note = login_key(home() / "ui.key", new=args.new_key)
+        if note:
+            print(note)
+    host = remote.plan.host if remote is not None else "127.0.0.1"
+    try:
+        if args.gateway_socket:
+            server = WebServer(app, unix=args.gateway_socket)
+        elif remote is None:
+            server = WebServer(app, args.port)  # 127.0.0.1, as ever
+        else:
+            server = WebServer(app, args.port, host=host, tls=tls)
+    except OSError as exc:
+        where = args.gateway_socket or f"{host}:{args.port}"
+        print(f"error: can't listen on {where}: {exc}", file=sys.stderr)
+        return 2
+    server.start()
+    if app.runner is not None:
+        # so the loop's ticket alerts can link to this UI's inbox (never with the key)
+        env = {UI_PORT_ENV: str(server.port)}
+        if remote is not None:
+            env[UI_URL_ENV] = remote.plan.url(server.port)
+        app.runner.env = {**(app.runner.env or {}), **env}
+        app.runner.start()
+        print("signal loop started: signals become inbox tickets (see Activity in the UI)")
+    print(f"opentrader UI at {server.login_url}")
+    if args.gateway_socket:
+        print(f"behind the hosted gateway, on {args.gateway_socket} · Ctrl-C stops")
+    elif remote is not None:
+        how = "TLS here" if tls is not None else f"TLS at the proxy, from {remote.plan.public_url}"
+        print(
+            f"on your own server: listening on {host}:{server.port} ({how}); sign in with "
+            "your username, password and a code. Live approvals want a fresh code · Ctrl-C "
+            "stops"
+        )
+    else:
+        print(
+            "the link carries the UI's key (the same each run; `opentrader ui --new-key` makes "
+            "a new one and locks open tabs); only this machine can open it · Ctrl-C stops"
+        )
+    if not args.no_browser and remote is None:
+        import webbrowser
+
+        webbrowser.open(server.login_url)
+
+    def stopped(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt  # so the signal loop stops with the UI
+
+    import signal
+
+    signal.signal(signal.SIGTERM, stopped)
+    try:
+        while True:
+            clock.sleep(3600)
+    except KeyboardInterrupt:
+        print("\nstopped")
+        return 0
+    finally:
+        if app.runner is not None:
+            app.runner.stop()
+        server.stop()

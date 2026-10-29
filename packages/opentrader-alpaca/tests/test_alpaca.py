@@ -231,7 +231,7 @@ def test_chat_trades_on_alpaca_paper_end_to_end(monkeypatch, capsys, tmp_path):
         def complete(self, **kwargs):
             return turns.pop(0)
 
-    monkeypatch.setattr(cli, "AisuiteGateway", Gateway)
+    monkeypatch.setattr(cli.desk, "AisuiteGateway", Gateway)
     inputs = iter(["buy 3 apple", "y", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     journal = tmp_path / "journal.db"
