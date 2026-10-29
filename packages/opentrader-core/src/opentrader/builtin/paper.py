@@ -52,6 +52,7 @@ are fetched before the lock is taken, so a slow quote doesn't hold up the other 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
 import threading
@@ -163,11 +164,16 @@ class PaperBroker:
         with self._locked(inst for inst, _, _ in order.intent.leg_orders()):
             return self._submit(order)
 
+    def find(self, client_id: str) -> Order | None:
+        with self._locked(work=True):
+            return self._orders.get(_order_id_for(client_id))
+
     def _submit(self, order: ApprovedOrder) -> Order:
         intent = order.intent
-        new = Order(
-            f"paper-{uuid.uuid4().hex[:12]}", intent, OrderStatus.OPEN, submitted_at=self._clock()
-        )
+        order_id = _order_id_for(order.client_id)
+        if order_id in self._orders:  # as a real broker does: one order per client id
+            raise ValueError(f"an order with client id {order.client_id} was already sent")
+        new = Order(order_id, intent, OrderStatus.OPEN, submitted_at=self._clock())
         reason = self._reject_reason(intent)
         if reason:
             new = dataclasses.replace(
@@ -1048,3 +1054,8 @@ class PaperConnector:
             starting_cash=Decimal(credentials.get("starting_cash") or DEFAULT_STARTING_CASH),
             state_path=Path(path).expanduser() if path else None,
         )
+
+
+def _order_id_for(client_id: str) -> str:
+    """The paper order id of the order sent with `client_id`, so `find` needs no index."""
+    return f"paper-{hashlib.sha256(client_id.encode()).hexdigest()[:12]}"

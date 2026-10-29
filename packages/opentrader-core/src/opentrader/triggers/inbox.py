@@ -98,6 +98,8 @@ class Inbox:
             last = _last_claim_or_resolve(events)
             if last is None or last.kind == "inbox_released":
                 return True
+            if _sending(events, last):  # the process may have died with the order out
+                return False
             return last.kind == "inbox_claimed" and now - last.ts > CLAIM_TTL
 
         return self.journal.record_if("inbox_claimed", {"by": by}, ticket_id=ticket_id, allow=free)
@@ -111,6 +113,12 @@ class Inbox:
             return False
         last = _last_claim_or_resolve(events)
         return last is not None and last.id == claim
+
+    def sending(self, ticket_id: str) -> None:
+        """Mark a claimed ticket as going out to the broker now. From here on its claim never
+        lapses (unless released): a process that dies mid-send may have placed the order, so
+        the ticket can't be placed again, only expire."""
+        self.journal.record("inbox_sending", {}, ticket_id=ticket_id)
 
     def release(self, ticket_id: str) -> None:
         """Give a claimed ticket back: it wasn't placed (blocked, say) and is still pending."""
@@ -175,6 +183,10 @@ class Inbox:
 def _last_claim_or_resolve(events: list[JournalEvent]) -> JournalEvent | None:
     kinds = ("inbox_claimed", "inbox_released", "inbox_resolved")
     return next((e for e in reversed(events) if e.kind in kinds), None)
+
+
+def _sending(events: list[JournalEvent], claim: JournalEvent) -> bool:
+    return any(e.kind == "inbox_sending" and e.id > claim.id for e in events)
 
 
 def _dec(value: str | None) -> Decimal | None:

@@ -107,7 +107,18 @@ class FakeAlpaca:
         if path == "/v2/positions":
             return self._json(200, self._positions())
         if path == "/v2/orders" and method == "POST":
-            return self._submit(json.loads(request.content))
+            body = json.loads(request.content)
+            sent = body.get("client_order_id")
+            if any(o["client_order_id"] == sent for o in self.orders.values()):
+                return self._json(422, {"message": "client_order_id must be unique"})
+            return self._submit(body)
+        if path == "/v2/orders:by_client_order_id":
+            self._work()
+            wanted = request.url.params.get("client_order_id")
+            found = [o for o in self.orders.values() if o["client_order_id"] == wanted]
+            if not found:
+                return self._json(404, {"code": 40410000, "message": "order not found"})
+            return self._json(200, found[0])
         if path == "/v2/orders" and method == "GET":
             self._work()
             status = request.url.params.get("status", "open")

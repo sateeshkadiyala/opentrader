@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import UTC, date, datetime, timedelta
@@ -449,6 +448,9 @@ class IbkrAdapter:
                 out.append(order)
         return out
 
+    def find(self, client_id: str) -> Order | None:
+        return next((o for o in self.orders() if o.order_id == client_id), None)
+
     def submit(self, order: ApprovedOrder) -> Order:
         if not isinstance(order, ApprovedOrder):
             raise TypeError("IbkrAdapter.submit needs an ApprovedOrder from the governance layer")
@@ -460,7 +462,7 @@ class IbkrAdapter:
         contract = contract_for(intent.instrument)
         if intent.instrument.option is not None and intent.bracketed:
             raise ValueError("opentrader attaches no stop-loss or take-profit to options")
-        ref = f"ot-{uuid.uuid4().hex[:20]}"
+        ref = order.client_id  # IBKR keeps it as the orderRef, opentrader's order id
 
         def place() -> Any:
             return self._place(contract, intent, ref)

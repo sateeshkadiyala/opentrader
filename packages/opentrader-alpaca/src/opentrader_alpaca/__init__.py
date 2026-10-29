@@ -35,7 +35,6 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
-import uuid
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -309,7 +308,7 @@ class AlpacaAdapter:
             raise ValueError(f"Alpaca takes no stop-loss or take-profit on {asset.value}")
         if asset is AssetClass.CRYPTO and intent.order_type is OrderType.STOP:
             raise ValueError("Alpaca takes crypto stops as stop-limit orders only")
-        client_id = f"ot-{uuid.uuid4().hex[:20]}"
+        client_id = order.client_id
         if intent.legs:
             return self._submit_spread(intent, client_id)
         body: dict[str, Any] = {
@@ -395,6 +394,18 @@ class AlpacaAdapter:
                 broker_payload={"reason": str(exc)},
             )
         return self._order(row, intent)
+
+    def find(self, client_id: str) -> Order | None:
+        try:
+            row = self._request(
+                self._trading,
+                "GET",
+                "/v2/orders:by_client_order_id",
+                params={"client_order_id": client_id},
+            )
+        except AlpacaNotFound:
+            return None
+        return self._order(row)
 
     def cancel(self, order_id: str) -> Order:
         try:

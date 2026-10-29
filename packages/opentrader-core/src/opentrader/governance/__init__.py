@@ -2,7 +2,15 @@
 `ApprovedOrder`."""
 
 from .calendar import MarketCalendar, MarketSession
-from .gate import OrderGate, ProposalResult, Ticket, TicketApprover, stops_waiting, sync_note
+from .gate import (
+    OrderGate,
+    ProposalResult,
+    SubmitUnknown,
+    Ticket,
+    TicketApprover,
+    stops_waiting,
+    sync_note,
+)
 from .live import LiveAccount, LiveAccounts, is_live_ref, paper_only
 from .reviewer import Review, Reviewer
 from .risk import (
@@ -31,6 +39,7 @@ __all__ = [
     "MarketCalendar",
     "MarketSession",
     "OrderGate",
+    "SubmitUnknown",
     "ProposalResult",
     "Review",
     "Reviewer",

@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from ..core.approval import Approval, ApprovedOrder, issue
+from ..core.approval import Approval, ApprovedOrder, issue, new_client_id
 from ..core.models import (
     Bar,
     Instrument,
@@ -39,7 +39,7 @@ from ..core.models import (
     Timeframe,
     TimeInForce,
 )
-from ..core.ports import BrokerPort, MarketDataPort
+from ..core.ports import BrokerPort, FindsOrders, MarketDataPort
 
 
 def contract_approval(intent: OrderIntent) -> ApprovedOrder:
@@ -133,6 +133,17 @@ class BrokerContract:
         open_ids = {o.order_id for o in broker.orders(OrderStatus.OPEN)}
         assert order.order_id in open_ids
         assert order.order_id not in {o.order_id for o in broker.orders(OrderStatus.FILLED)}
+
+    def test_finds_an_order_by_its_client_id(self, broker):
+        """For a broker with `find` (see `FindsOrders`): an order whose answer was lost can
+        be found again, and a client id it never got finds nothing."""
+        if not isinstance(broker, FindsOrders):
+            pytest.skip("this broker can't look orders up by client id")
+        sent = contract_approval(self.intent(broker))
+        order = self.settle(broker, broker.submit(sent))
+        found = broker.find(sent.client_id)
+        assert found is not None and found.order_id == order.order_id
+        assert broker.find(new_client_id()) is None
 
     def test_cancel_closes_an_open_order(self, broker):
         order = self.resting_order(broker)

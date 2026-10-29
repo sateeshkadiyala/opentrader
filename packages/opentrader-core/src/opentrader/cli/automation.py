@@ -24,6 +24,7 @@ from ..governance import (
     OrderGate,
     ProposalResult,
     RiskLimits,
+    SubmitUnknown,
     Ticket,
     stops_waiting,
 )
@@ -230,6 +231,7 @@ def place_ticket(
     claim = inbox.claim(item.ticket_id, by)
     if claim is None:
         return None
+    sending = []
 
     def guarded(ticket: Ticket) -> bool:
         if not approve(ticket):
@@ -237,6 +239,8 @@ def place_ticket(
         if not inbox.holds(item.ticket_id, claim):
             lost.append("the ticket expired or was handled elsewhere while waiting")
             return False
+        inbox.sending(item.ticket_id)
+        sending.append(True)
         return True
 
     gate.approver = guarded
@@ -244,8 +248,14 @@ def place_ticket(
     try:
         # the verdict the ticket showed, used again while it's fresh: the user saw that one
         result = gate.propose(item.intent, reviewed=item.review)
+    except Exception as exc:
+        # once sending, only a failure the broker confirmed (no order there) frees the ticket
+        if not isinstance(exc, SubmitUnknown):
+            inbox.release(item.ticket_id)
+        raise
     except BaseException:
-        inbox.release(item.ticket_id)
+        if not sending:  # interrupted mid-send: the order may be out
+            inbox.release(item.ticket_id)
         raise
     if result.outcome == "submitted":
         inbox.resolve(item.ticket_id, "approved", by, f"placed as {result.ticket_id}")

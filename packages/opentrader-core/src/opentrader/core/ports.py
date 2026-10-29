@@ -65,6 +65,18 @@ class BrokerPort(Protocol):
 
 
 @runtime_checkable
+class FindsOrders(Protocol):
+    """A broker that can look an order up by the client id it was sent with
+    (`ApprovedOrder.client_id`): how the gate learns whether an order whose answer was lost
+    (a dropped connection, a process that stopped mid-send) reached the broker."""
+
+    def find(self, client_id: str) -> Order | None:
+        """The order sent with `client_id`, or None when the broker has none. Raises when
+        the broker can't be asked."""
+        ...
+
+
+@runtime_checkable
 class SignalSource(Protocol):
     """A chat connector's feed. `opentrader run` polls it on every pass."""
 

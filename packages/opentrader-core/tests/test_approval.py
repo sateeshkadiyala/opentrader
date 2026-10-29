@@ -12,7 +12,7 @@ APPROVAL = Approval("user:local", datetime.now(UTC), ("max_notional",))
 
 def test_cannot_build_approved_order_without_issuer():
     with pytest.raises(ApprovalError):
-        ApprovedOrder(INTENT, APPROVAL, _issuer=object())
+        ApprovedOrder(INTENT, APPROVAL, "ot-1", _issuer=object())
 
 
 def test_issue_builds_an_immutable_approved_order():
