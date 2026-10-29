@@ -141,7 +141,9 @@ table.cal td .pnl { display: block; font-weight: 600; font-size: 10.5px; white-s
 table.cal td.good { background: var(--good-soft); color: var(--good); }
 table.cal td.bad { background: var(--bad-soft); color: var(--bad); }
 table.cal td.today .n { color: var(--accent); font-weight: 700; }
-.quote { display: flex; align-items: baseline; gap: 12px; margin: -6px 0 12px; }
+.quote { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px;
+  margin: -6px 0 12px; }
+.quote > * { white-space: nowrap; }
 .quote .stamp { font-size: 12px; }
 .ranges { margin: 0 0 8px; font-size: 13.5px; }
 .chart .cross { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
@@ -389,20 +391,25 @@ label.live input { margin-right: 6px; }
     border-radius: 8px; background: none; color: var(--fg); text-align: left; }
   .sheet-list .chats .here button { background: var(--hover); font-weight: 600; }
   .chat-head .settings .menu { right: 0; } }
-/* a phone: each table row becomes a card, every column on its own line beside its name, so
-   nothing (Close, Cancel, P&L) sits off-screen to the right */
+/* a phone: each table row becomes a card, so nothing (Close, Cancel, P&L) sits off-screen to
+   the right: the first column heads it, the rest sit two to a line with their names above,
+   and the last (actions, or a long detail) takes a line of its own */
 @media (max-width: 640px) {
   .table.stack { overflow: visible; background: none; border: 0; box-shadow: none; }
   .table.stack table, .table.stack tbody, .table.stack tr { display: block; width: 100%; }
   .table.stack thead { display: none; }
   .table.stack tr { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
-    box-shadow: var(--shadow); margin: 0 0 10px; padding: 6px 0; }
+    box-shadow: var(--shadow); margin: 0 0 10px; padding: 10px 14px; display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 14px; }
   .table.stack td, .table.stack td.num, .table.stack td.act { display: flex; width: auto;
-    justify-content: space-between; align-items: baseline; gap: 14px; text-align: right;
-    border: 0; padding: 4px 14px; white-space: normal; overflow-wrap: anywhere; }
+    flex-direction: column; align-items: flex-start; gap: 1px; text-align: left;
+    border: 0; padding: 0; white-space: normal; overflow-wrap: anywhere; min-width: 0; }
   .table.stack td::before { content: attr(data-label); flex: none; color: var(--muted);
-    font-size: 12.5px; text-align: left; }
-  .table.stack td[data-label=""] { justify-content: flex-end; }
+    font-size: 11.5px; }
+  .table.stack td:first-child, .table.stack td:last-child { grid-column: 1 / -1; }
+  .table.stack td:first-child { font-weight: 600; }
+  .table.stack td:first-child::before { content: none; }
+  .table.stack td[data-label=""] { flex-direction: row; justify-content: flex-end; gap: 6px; }
   .table.stack td[data-label=""]::before { content: none; }
   .table.stack td:empty { display: none; }
   .chart.wide { display: none; } .chart.narrow { display: block; }

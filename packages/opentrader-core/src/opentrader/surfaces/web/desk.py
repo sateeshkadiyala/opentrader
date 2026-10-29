@@ -471,7 +471,9 @@ class DeskPages(AppBase):
         else:
             parts.append(
                 _positions(
-                    Snapshot(snap.account, [position], snap.quotes, orders), trading is not None
+                    Snapshot(snap.account, [position], snap.quotes, orders),
+                    trading is not None,
+                    add_stop=False,  # the Add stop and Add target links below
                 )
             )
             if query.get("confirm") == "close" and self.close is not None:
