@@ -77,6 +77,17 @@ class FindsOrders(Protocol):
 
 
 @runtime_checkable
+class LooksUpOrders(Protocol):
+    """A broker whose `orders()` lists only recent orders (Alpaca: one page). Sync asks it
+    for each order still open in the journal that the listing left out, so an order that
+    filled or closed while nobody was syncing still reaches the journal."""
+
+    def order(self, order_id: str) -> Order | None:
+        """The order with the broker's own id `order_id`, or None when it has none."""
+        ...
+
+
+@runtime_checkable
 class SignalSource(Protocol):
     """A chat connector's feed. `opentrader run` polls it on every pass."""
 

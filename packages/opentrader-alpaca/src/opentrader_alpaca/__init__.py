@@ -395,6 +395,15 @@ class AlpacaAdapter:
             )
         return self._order(row, intent)
 
+    def order(self, order_id: str) -> Order | None:
+        try:
+            row = self._request(self._trading, "GET", f"/v2/orders/{order_id}")
+        except AlpacaError as exc:
+            if exc.status in (404, 422):  # 422: not an id Alpaca knows the shape of
+                return None
+            raise
+        return self._order(row)
+
     def find(self, client_id: str) -> Order | None:
         try:
             row = self._request(

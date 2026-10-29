@@ -704,3 +704,10 @@ def test_orders_go_out_with_the_gates_client_id_and_are_found_by_it():
     # Alpaca takes each client id once, so a lost answer retried can't place it twice
     assert "client_order_id must be unique" in a.submit(sent).broker_payload["reason"]
     assert len(a.orders()) == 1
+
+
+def test_an_order_is_looked_up_by_its_alpaca_id():
+    a, _ = adapter()
+    order = a.submit(contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1))))
+    assert a.order(order.order_id).order_id == order.order_id
+    assert a.order("00000000-0000-0000-0000-000000000000") is None
