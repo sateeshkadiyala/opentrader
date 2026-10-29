@@ -25,12 +25,12 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import date, datetime, tzinfo
+from datetime import UTC, date, datetime, tzinfo
 from decimal import Decimal
 from typing import Any
 
 from ..core.options import SETTLEMENT_SOURCES
-from .sqlite import Journal
+from .sqlite import Journal, JournalEvent
 
 ZERO = Decimal(0)
 
@@ -174,13 +174,26 @@ class _Lot:
     spread: bool = False  # opened as a leg of a spread
 
 
+def fill_time(fill: JournalEvent) -> datetime:
+    """When a fill happened: the broker's time where it gave one (`Order.filled_at`), else
+    when a sync journaled it, which can be hours later."""
+    when = fill.payload.get("filled_at")
+    try:
+        parsed = datetime.fromisoformat(when) if when else fill.ts
+    except (TypeError, ValueError):
+        return fill.ts
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)  # a broker's bare time
+
+
 def _leg_fills(
     journal: Journal, orders: dict[str, dict[str, Any]], account_ref: str | None
 ) -> Iterator[tuple[Any, dict[str, Any], dict[str, Any], bool, Decimal, Decimal, Decimal | None]]:
     """Each fill as (event, order, instrument, buying, quantity, price, stop-loss), in order.
     A spread's fill is one per leg, each its own contract at its own price, so the legs
-    open and close lots like any other contract."""
-    for fill in journal.events(kind="fill", account_ref=account_ref):
+    open and close lots like any other contract. In the order they happened, by the broker's
+    time where it gave one: one sync can journal a sell before the buy it closes."""
+    fills = journal.events(kind="fill", account_ref=account_ref)
+    for fill in sorted(fills, key=fill_time):  # stable: the journal's order on a tie
         order = orders.get(fill.order_id or "")
         if order is None or fill.payload.get("price") is None:
             continue
@@ -244,7 +257,7 @@ def trade_results(
         key = (fill.account_ref or intent["account_ref"], instrument["symbol"])
         option = instrument.get("option")
         mult = int(option.get("multiplier", 100)) if option else 1
-        if book_since is not None and fill.ts < book_since:
+        if book_since is not None and fill_time(fill) < book_since:
             held[key] += qty if buying else -qty
             continue
         book = lots[key]
@@ -268,7 +281,7 @@ def trade_results(
                     entry_price=lot.price,
                     exit_price=price,
                     opened_at=lot.opened_at,
-                    closed_at=fill.ts,
+                    closed_at=fill_time(fill),
                     playbook=lot.playbook,
                     exit=source if source in SETTLEMENT_SOURCES else exit_kind,
                     risk=risk,
@@ -293,7 +306,7 @@ def trade_results(
                 _Lot(
                     qty,
                     price,
-                    fill.ts,
+                    fill_time(fill),
                     playbooks.get(fill.ticket_id),
                     stop if buying else None,
                     mult,

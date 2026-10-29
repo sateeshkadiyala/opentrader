@@ -31,7 +31,7 @@ from ..core.options import SETTLEMENT_SOURCES
 from ..core.serialize import intent_from_json
 from ..core.spreads import analyze, describe_intent
 from ..governance.calendar import MARKET_TZ
-from .results import ZERO, Summary, Trade, summarize, trade_results
+from .results import ZERO, Summary, Trade, fill_time, summarize, trade_results
 from .sqlite import Journal, JournalEvent
 
 NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_")
@@ -295,9 +295,10 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
     closed: dict[str, Decimal] = defaultdict(Decimal)  # per order: what closed a position
     out: list[str] = []
     seen: set[str] = set()
-    for fill in journal.events(kind="fill", account_ref=c.account_ref):
+    fills = journal.events(kind="fill", account_ref=c.account_ref)
+    for fill in sorted(fills, key=fill_time):  # as they happened (see `results._leg_fills`)
         order = orders.get(fill.order_id or "")
-        if fill.ts > end:
+        if fill_time(fill) > end:
             break
         if order is None or fill.payload.get("price") is None:
             continue
@@ -313,10 +314,10 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
                 before = held[sym]
                 held[sym] += n if leg["side"] == "buy" else -n
                 opened_any |= abs(held[sym]) > abs(before)
-            if fill.ts < c.started_at or not opened_any or oid in seen:
+            if fill_time(fill) < c.started_at or not opened_any or oid in seen:
                 continue
             seen.add(oid)
-            when = fill.ts.astimezone(MARKET_TZ)
+            when = fill_time(fill).astimezone(MARKET_TZ)
             day = f"{when:%b} {when.day}"
             spread = intent_from_json(intent)
             name = describe_intent(spread)
@@ -352,14 +353,14 @@ def _breaks(journal: Journal, c: Challenge, end: datetime) -> list[str]:
             opened = max(-held[symbol], ZERO) - max(-before, ZERO)
         oid = fill.order_id or ""
         closed[oid] += filled - opened
-        if fill.ts < c.started_at or opened <= 0 or oid in seen:
+        if fill_time(fill) < c.started_at or opened <= 0 or oid in seen:
             continue
         if intent.get("source") in SETTLEMENT_SOURCES or not (buying or option):
             continue  # a stock sale past what's held isn't scored
         seen.add(oid)
         qty = Decimal(str(intent["quantity"])) - closed[oid]  # what the order set out to risk
         price = Decimal(fill.payload["price"])
-        when = fill.ts.astimezone(MARKET_TZ)
+        when = fill_time(fill).astimezone(MARKET_TZ)
         day = f"{when:%b} {when.day}"
         did = "bought" if buying else "sold"
         if c.playbook and playbooks.get(fill.ticket_id) != c.playbook:

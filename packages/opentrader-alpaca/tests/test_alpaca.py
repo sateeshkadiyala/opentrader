@@ -711,3 +711,9 @@ def test_an_order_is_looked_up_by_its_alpaca_id():
     order = a.submit(contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1))))
     assert a.order(order.order_id).order_id == order.order_id
     assert a.order("00000000-0000-0000-0000-000000000000") is None
+
+
+def test_a_fill_carries_alpacas_fill_time():
+    a, fake = adapter()
+    order = a.submit(contract_approval(OrderIntent("alpaca:paper", AAPL, Side.BUY, D(1))))
+    assert order.status is OrderStatus.FILLED and order.filled_at == fake.now

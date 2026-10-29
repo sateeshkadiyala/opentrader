@@ -644,6 +644,7 @@ class AlpacaAdapter:
             _dec(row.get("filled_avg_price")),
             _when(row.get("submitted_at")),
             payload,
+            filled_at=_when(row.get("filled_at")),
         )
 
     def _spread_order(
@@ -690,6 +691,7 @@ class AlpacaAdapter:
             _when(row.get("submitted_at")),
             payload,
             leg_prices=tuple(known) if len(known) == len(prices) else (),
+            filled_at=_when(row.get("filled_at")),
         )
 
     def _intent_from(self, row: Mapping[str, Any], alpaca_type: str) -> OrderIntent:

@@ -386,3 +386,18 @@ def test_an_order_placed_but_not_read_back_is_pending_not_an_error():
     assert len(fake.posted) == 1
     [listed] = a.orders()
     assert listed.order_id == order.order_id and listed.status is OrderStatus.OPEN
+
+
+def test_the_fill_time_is_the_latest_execution_else_the_close():
+    from opentrader_schwab import _fill_time
+
+    row = {
+        "closeTime": "2026-10-15T15:00:00+0000",
+        "orderActivityCollection": [
+            {"executionLegs": [{"time": "2026-10-15T13:31:00+0000"}]},
+            {"executionLegs": [{"time": "2026-10-15T13:45:00+0000"}]},
+        ],
+    }
+    assert _fill_time(row) == datetime(2026, 10, 15, 13, 45, tzinfo=UTC)
+    del row["orderActivityCollection"]
+    assert _fill_time(row) == datetime(2026, 10, 15, 15, 0, tzinfo=UTC)

@@ -912,6 +912,8 @@ class OrderGate:
                         "price": order.avg_fill_price,
                         "legs": spread_fills(order),  # what each leg filled at, for results
                     }
+                    if order.filled_at is not None:
+                        fill["filled_at"] = order.filled_at
                     out.append(("fill", fill))
                 return out
             if order.filled_quantity > before:
@@ -919,6 +921,8 @@ class OrderGate:
                 fill = {"quantity": quantity, "price": _part_price(order, before, before_avg)}
                 if order.status is not OrderStatus.FILLED:
                     fill["partial"] = True
+                if order.filled_at is not None:
+                    fill["filled_at"] = order.filled_at
                 book = order.broker_payload.get("book_price")
                 if book is not None:  # an exercise: what results book it at (builtin.paper)
                     fill["book_price"] = str(book)
