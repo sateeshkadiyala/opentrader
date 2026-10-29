@@ -133,6 +133,9 @@ def test_the_desk_shows_the_account(tmp_path):
     body = get(web, "/").body
     assert "$58,400.00" in body and "NVDA" in body and "+$400.00" in body
     assert "Halt all trading" in body and "tickets waiting" not in body
+    # P&L and its percent share a column, so the table fits beside the chat
+    assert '+$400.00</span><br><small class="good">+5.00%</small>' in body
+    assert "P&amp;L %" not in body
     web, _, _ = app(tmp_path)
     assert "No account: no broker" in get(web, "/").body
 
@@ -210,7 +213,8 @@ def test_every_page_renders(tmp_path):
         assert get(web, path).status == 200, path
     assert "waiting in the inbox" in get(web, f"/journal?ticket={ticket}").body
     assert "max order notional" in get(web, "/risk").body
-    assert get(web, "/nope").status == 404
+    missing = get(web, "/nope")
+    assert missing.status == 404 and '<a href="/">Back to the Desk</a>' in missing.body
 
 
 def test_the_server_over_a_socket(tmp_path):

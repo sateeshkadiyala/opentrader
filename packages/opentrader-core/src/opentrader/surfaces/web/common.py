@@ -46,6 +46,7 @@ THEMES = ("auto", "light", "dark")
 
 
 MAX_FORM = 8 * 1024
+_NO_PAGE = '<p>No such page. <a href="/">Back to the Desk</a></p>'
 
 
 # a ticker (BRK.B, or BRK-B as Yahoo writes it), or a crypto pair such as BTC/USD

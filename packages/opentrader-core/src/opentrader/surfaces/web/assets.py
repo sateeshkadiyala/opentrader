@@ -241,7 +241,8 @@ a.btn:hover { border-color: var(--accent); color: var(--accent); }
 .started { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
 .started form { margin: 0 0 0 auto; }
 ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
-.step p { margin: 0 0 6px; } .step.done { opacity: .75; }
+.step p { margin: 0 0 6px; } .step p:last-child { margin-bottom: 0; }
+.step.done { opacity: .75; } ol.steps .card { margin: 0; }
 
 .pack h2 { margin-top: 0; } .sha { overflow-wrap: anywhere; }
 
@@ -265,6 +266,9 @@ form.inline { display: inline; }
 label { display: flex; flex-direction: column; font-size: 12.5px; color: var(--muted); gap: 3px; }
 input, select, textarea { font: inherit; padding: 6px 10px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+/* one height for boxes and dropdowns side by side, so their labels line up */
+.grid input:not([type=checkbox]):not([type=radio]), .grid select,
+.filters input:not([type=checkbox]), .filters select { box-sizing: border-box; height: 34px; }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--focus);
   outline-offset: 1px; border-color: var(--accent); }
 a:focus-visible, button:focus-visible, summary:focus-visible {

@@ -461,7 +461,7 @@ open with 5 bps slippage. History, not a forecast.</p>
   <label>Starting equity <input name="equity" inputmode="decimal" value="100000"></label>
   <label>Playbook <select name="playbook">{playbooks}</select></label>
   <label>Settings <input name="settings" placeholder="fast=10 slow=30" maxlength="300"></label>
-  <label>Signal source <input name="source" placeholder="for signals: telegram, a group"
+  <label>Signal source <input name="source" placeholder="telegram or a group"
     maxlength="100"></label>
   <button class="primary">Run backtest</button>
 </form>
