@@ -767,9 +767,10 @@ def _symbol_link(symbol: str) -> str:
     return f'<a class="sym" href="/symbol?s={quote(underlying_of(inst))}">{s}</a>'
 
 
-def _positions(snap: Snapshot, trade: bool = False) -> str:
-    """The positions table. With `trade`, a long without a stop gets Add stop, and an option
-    contract a Close (its stock's page has the option ticket)."""
+def _positions(snap: Snapshot, trade: bool = False, add_stop: bool = True) -> str:
+    """The positions table. With `trade`, a long without a stop gets Add stop (unless
+    `add_stop` is off: a symbol's page has its own), and an option contract a Close (its
+    stock's page has the option ticket)."""
     rows = []
     for p in snap.positions:
         symbol = p.instrument.symbol
@@ -787,7 +788,8 @@ def _positions(snap: Snapshot, trade: bool = False) -> str:
         stop = f"{stops[0].intent.stop_price}" if stops else '<span class="bad">none</span>'
         option = p.instrument.option
         page = f"/symbol?s={quote(underlying_of(p.instrument))}"
-        if not stops and trade and p.quantity > 0 and p.instrument.asset_class in _EXITS_ON:
+        exits = p.instrument.asset_class in _EXITS_ON
+        if not stops and trade and add_stop and p.quantity > 0 and exits:
             add = f'<a class="btn" href="{page}&amp;exit=stop#exit">Add stop</a>'
             stop = f"<span>{stop} {add}</span>"
         if option is not None:  # an option closes at a limit, on its stock's page

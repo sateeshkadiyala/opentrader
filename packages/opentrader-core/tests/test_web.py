@@ -2311,6 +2311,8 @@ def test_add_and_change_a_stop_on_the_paper_broker(monkeypatch, tmp_path):
     post(web, "/trade/confirm", f"review={review_token(ticket(web, quantity='4'))}")
     desk = get(web, "/").body
     assert "1 without a stop" in desk and 'href="/symbol?s=ABC&amp;exit=stop#exit">Add stop' in desk
+    # the symbol's page offers it once, under the position, not in its table too
+    assert get(web, "/symbol?s=ABC").body.count(">Add stop</a>") == 1
     page = get(web, "/symbol?s=ABC&exit=stop").body
     assert "Add a stop</strong>. A sell stop for 4 shares" in page
     form = "kind=exit&page=ABC&what=stop&order=&price=9"
