@@ -20,6 +20,7 @@ from ..connectors_ui import CALLBACK
 from ..remote import Session
 from .assets import _LOCKED, _SCRIPT
 from .common import (
+    _NO_PAGE,
     _ORDER_DONE,
     COOKIE,
     MAX_FORM,
@@ -360,7 +361,7 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages):
             return Response(200, json.dumps({"n": n, "tickets": tickets}), (), "application/json")
         page = self._pages().get(path)
         if page is None:
-            return Response(404, _page("Not found", "<p>No such page.</p>"))
+            return Response(404, _page("Not found", _NO_PAGE))
         title, html = page(query)
         flash = query.get("msg")
         if flash:

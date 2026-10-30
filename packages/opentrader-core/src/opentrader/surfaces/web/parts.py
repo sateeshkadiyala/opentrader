@@ -737,21 +737,22 @@ def _positions(snap: Snapshot, trade: bool = False) -> str:
     for p in snap.positions:
         symbol = p.instrument.symbol
         last = _last(p, snap.quotes.get(symbol))
-        value = pnl = pct = ""
+        value = pnl = ""
         if last is not None:
             mult = multiplier(p.instrument)
             gain = (last - p.avg_price) * p.quantity * mult
             cost = abs(p.quantity) * p.avg_price * mult
             tone = "good" if gain >= 0 else "bad"
             value = _money(abs(last * p.quantity * mult))
-            pnl = f'<span class="{tone}">{_signed(gain)}</span>'
-            pct = f'<span class="{tone}">{gain / cost:+.2%}</span>' if cost else ""
+            pct = f'<br><small class="{tone}">{gain / cost:+.2%}</small>' if cost else ""
+            pnl = f'<span><span class="{tone}">{_signed(gain)}</span>{pct}</span>'
         stops = _stops(snap, symbol, p.quantity > 0)
         stop = f"{stops[0].intent.stop_price}" if stops else '<span class="bad">none</span>'
         option = p.instrument.option
         page = f"/symbol?s={quote(underlying_of(p.instrument))}"
         if not stops and trade and p.quantity > 0 and p.instrument.asset_class in _EXITS_ON:
-            stop += f' <a class="btn" href="{page}&amp;exit=stop#exit">Add stop</a>'
+            add = f'<a class="btn" href="{page}&amp;exit=stop#exit">Add stop</a>'
+            stop = f"<span>{stop} {add}</span>"
         if option is not None:  # an option closes at a limit, on its stock's page
             close = (
                 f'<a href="{page}&amp;opt={quote(symbol)}&amp;act=close#optticket">Close</a>'
@@ -768,13 +769,12 @@ def _positions(snap: Snapshot, trade: bool = False) -> str:
                 f"{last:,.2f}" if last is not None else "",
                 value,
                 pnl,
-                pct,
                 stop,
                 close,
             ]
         )
-    head = ["Symbol", "Shares", "Average", "Last", "Value", "P&L", "P&L %", "Stop", ""]
-    return _table(head, rows, num=(1, 2, 3, 4, 5, 6, 7)).replace(
+    head = ["Symbol", "Shares", "Average", "Last", "Value", "P&L", "Stop", ""]
+    return _table(head, rows, num=(1, 2, 3, 4, 5, 6)).replace(
         '<td data-label=""><a href="/symbol?s=', '<td class="act" data-label=""><a href="/symbol?s='
     )
 

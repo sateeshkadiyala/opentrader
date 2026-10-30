@@ -36,7 +36,7 @@ from ...tools.registry import Tier
 from ...triggers.config import ALERT_KINDS, AutomationConfig
 from ..connectors_ui import CALLBACK
 from .base import AppBase
-from .common import Response, _back, _clipped, _count, _when
+from .common import _NO_PAGE, Response, _back, _clipped, _count, _when
 from .html import _page, _theme_switch
 from .parts import (
     _NOTIFY_CARD,
@@ -143,7 +143,7 @@ class SettingsPages(AppBase):
 
     def _oauth_callback(self, query: dict[str, str]) -> Response:
         if self.connectors is None:
-            return Response(404, _page("Not found", "<p>No such page.</p>"))
+            return Response(404, _page("Not found", _NO_PAGE))
         ok, said = self.connectors.finish(query)
         tone = "good" if ok else "bad"
         body = (

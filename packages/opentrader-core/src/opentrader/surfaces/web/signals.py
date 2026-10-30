@@ -294,7 +294,8 @@ class SignalPages(AppBase):
 <h2>Hand the agent a trade idea</h2>
 <form method="post" action="/signals/new" class="grid">
   <label>Symbol <input name="symbol" required maxlength="21"
-    placeholder="AAPL, BTC/USD or AAPL261120C00190000"></label>
+    placeholder="AAPL or BTC/USD"
+    title="A stock, a coin pair such as BTC/USD, or an option such as AAPL261120C00190000"></label>
   <label>Side <select name="side"><option>buy</option><option>sell</option></select></label>
   <label>Entry <input name="entry" inputmode="decimal"></label>
   <label>Stop <input name="stop" inputmode="decimal"></label>
