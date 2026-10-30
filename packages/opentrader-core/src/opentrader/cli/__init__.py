@@ -303,7 +303,3 @@ def main(argv: list[str] | None = None) -> int:
             return decline_inbox(journal_path, args.ticket)
         return show_inbox(journal_path, args.all)
     return 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
