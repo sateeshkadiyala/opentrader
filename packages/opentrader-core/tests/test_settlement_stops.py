@@ -170,3 +170,24 @@ def test_a_stop_that_still_fits_says_nothing():
     broker.reported = assigned("option_exercise", "100")
     gate.sync()
     assert warnings(journal) == [] and broker.canceled == []
+
+
+def test_the_stop_of_a_bracket_buy_still_waiting_is_left_alone():
+    gate, broker, journal = setup()
+    buy = OrderIntent(
+        REF,
+        Instrument("AAPL"),
+        Side.BUY,
+        D(100),
+        OrderType.LIMIT,
+        limit_price=D(150),
+        stop_loss=D(140),
+        take_profit=D(170),
+    )
+    broker.book["o-buy"] = Order("o-buy", buy, OrderStatus.OPEN)  # a resting dip buy
+    # Alpaca lists its stop leg as held (open) until the buy fills
+    broker.book["o-stop"] = dataclasses.replace(stop(100), parent_id="o-buy")
+    broker.reported = assigned()  # the covered shares are called away
+    gate.sync()
+    assert broker.canceled == []
+    assert all("o-stop" not in w.get("canceled", []) for w in warnings(journal))

@@ -319,3 +319,30 @@ def test_parse_alert_prices_and_targets(alerts):
     two = parse_alert(body(secret, time="t", price="101", stop="95"), store, NOW)
     three = parse_alert(body(secret, time="t", price="100", stop="96"), store, NOW)
     assert len({one.signal_id, two.signal_id, three.signal_id}) == 3
+
+
+def test_a_trickling_client_cannot_hold_up_the_busy_reply(monkeypatch):
+    from opentrader.triggers import tradingview
+
+    now = [0.0]
+    monkeypatch.setattr(tradingview.time, "monotonic", lambda: now[0])
+
+    class Trickle:
+        """Sends one byte every 0.4 seconds, forever: each read is inside a 0.5s timeout."""
+
+        def __init__(self):
+            self.reads = 0
+            self.timeouts = []
+
+        def settimeout(self, seconds):
+            self.timeouts.append(seconds)
+
+        def recv(self, size):
+            self.reads += 1
+            now[0] += 0.4
+            return b"x"
+
+    client = Trickle()
+    tradingview._drain(client, wait=1.0)
+    assert client.reads == 3
+    assert all(0 < t <= 1.0 for t in client.timeouts)

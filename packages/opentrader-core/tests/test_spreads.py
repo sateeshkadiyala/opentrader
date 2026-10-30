@@ -611,3 +611,47 @@ def test_paper_keeps_a_resting_spread_in_its_file(tmp_path):
     (order,) = again.orders()
     assert order.status is OrderStatus.FILLED and order.intent == debit("1.50")
     assert held(again) == {C190: D(1), C200: D(-1)}
+
+
+class Resting:
+    """A broker that rests every order until the test changes it in `book`."""
+
+    mode = "paper"
+
+    def __init__(self):
+        self.book: dict[str, Order] = {}
+
+    def account(self):
+        return Account("paper:main", "USD", D(100_000), D(100_000), D(100_000))
+
+    def positions(self):
+        return []
+
+    def orders(self, status=None):
+        return list(self.book.values())
+
+    def submit(self, order):
+        placed = Order(f"o-{len(self.book) + 1}", order.intent, OrderStatus.OPEN)
+        self.book[placed.order_id] = placed
+        return placed
+
+
+def test_a_spread_that_expires_part_filled_books_what_filled():
+    broker, journal = Resting(), Journal(clock=lambda: NOW)
+    gate = make_gate(broker, Chain(), journal)
+    order = broker.submit(issue(debit(qty=5), Approval("test", NOW, ()), "c-1"))
+    gate._record_order(order, "t-1")
+    # 2 of the 5 spreads fill, then the day order expires with the rest unfilled
+    broker.book[order.order_id] = dataclasses.replace(
+        order,
+        status=OrderStatus.EXPIRED,
+        filled_quantity=D(2),
+        avg_fill_price=D("1.60"),
+        leg_prices=(D("2.50"), D("0.90")),
+    )
+    gate.sync()
+    [fill] = [e.payload for e in journal.events(kind="fill")]
+    assert fill["quantity"] == "2" and fill["partial"] is True
+    assert [leg["quantity"] for leg in fill["legs"]] == ["2", "2"]
+    gate.sync()
+    assert len(journal.events(kind="fill")) == 1

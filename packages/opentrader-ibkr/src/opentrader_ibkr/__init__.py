@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -192,6 +192,23 @@ def _dec(value: Any) -> Decimal | None:
 def _price(value: Any) -> Decimal | None:
     d = _dec(value)
     return d if d is not None and d > 0 else None  # ib_async uses nan or -1 for "unset"
+
+
+def _count(value: Any) -> Decimal | None:
+    """A quantity, or None for ib_async's "unset" (nan, or the largest float)."""
+    d = _dec(value)
+    return d if d is not None and 0 < d < Decimal("1e300") else None
+
+
+def _filled(executions: Sequence[Any]) -> tuple[Decimal, Decimal | None]:
+    """Shares filled and their average price, added up from an order's executions."""
+    shares, cost = Decimal(0), Decimal(0)
+    for fill in executions:
+        size, price = _count(fill.execution.shares), _price(fill.execution.price)
+        if size is not None and price is not None:
+            shares += size
+            cost += size * price
+    return shares, (cost / shares if shares else None)
 
 
 # -- the event loop thread ----------------------------------------------------------------
@@ -777,7 +794,15 @@ class IbkrAdapter:
     ) -> Order:
         o, st = trade.order, trade.orderStatus
         status = STATUSES.get(st.status, OrderStatus.OPEN)
+        executions = getattr(trade, "fills", None) or []
         filled = _dec(st.filled) or Decimal(0)
+        average = _price(st.avgFillPrice)
+        if not filled:
+            # an order that completed while we were away comes back (ib_async's
+            # completedOrder) with only its status: the quantity is on the order itself,
+            # and the prices on its executions
+            filled = _count(o.filledQuantity) or _filled(executions)[0]
+            average = _filled(executions)[1]
         if status is OrderStatus.OPEN and filled > 0:
             status = OrderStatus.PARTIALLY_FILLED
         payload: dict[str, Any] = {"ibkr_status": st.status, "perm_id": o.permId}
@@ -794,13 +819,12 @@ class IbkrAdapter:
             parent = by_ib_id.get((o.clientId, o.parentId))
             parent_id = _order_id(parent) if parent is not None else None
         submitted = trade.log[0].time if trade.log else None
-        executions = getattr(trade, "fills", None) or []
         return Order(
             _order_id(trade),
             intent,
             status,
             filled,
-            _price(st.avgFillPrice) if filled else None,
+            average if filled else None,
             submitted,
             payload,
             parent_id=parent_id,

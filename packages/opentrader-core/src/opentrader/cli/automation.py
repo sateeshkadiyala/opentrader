@@ -24,7 +24,6 @@ from ..governance import (
     OrderGate,
     ProposalResult,
     RiskLimits,
-    SubmitUnknown,
     Ticket,
     stops_waiting,
 )
@@ -245,18 +244,19 @@ def place_ticket(
 
     gate.approver = guarded
     gate.approved_by = by
+    gate.inbox_ticket = item.ticket_id
     try:
         # the verdict the ticket showed, used again while it's fresh: the user saw that one
         result = gate.propose(item.intent, reviewed=item.review)
-    except Exception as exc:
-        # once sending, only a failure the broker confirmed (no order there) frees the ticket
-        if not isinstance(exc, SubmitUnknown):
-            inbox.release(item.ticket_id)
-        raise
     except BaseException:
-        if not sending:  # interrupted mid-send: the order may be out
+        # once sending, only a failure the broker confirmed (no order there) frees the ticket:
+        # anything else (a lost answer, a journal error after it went out, an interrupt) may
+        # have left the order live
+        if not sending or gate.refused:
             inbox.release(item.ticket_id)
         raise
+    finally:
+        gate.inbox_ticket = None
     if result.outcome == "submitted":
         inbox.resolve(item.ticket_id, "approved", by, f"placed as {result.ticket_id}")
     elif not lost:

@@ -355,3 +355,39 @@ def test_orders_from_other_clients_are_listed_and_cancelable():
     (order,) = a.orders()
     assert order.status is OrderStatus.OPEN and order.intent.limit_price == D(150)
     assert a.cancel(order.order_id).status is OrderStatus.CANCELED
+
+
+def test_an_order_that_filled_while_we_were_away_keeps_its_fill():
+    # what ib_async's completedOrder builds on reconnect: the status alone, filled=0
+    from datetime import UTC, datetime
+
+    from ib_async import Execution, Fill, Trade
+    from ib_async import OrderStatus as IbStatus
+
+    adapter = IbkrAdapter.__new__(IbkrAdapter)
+    adapter.account_ref = "ibkr:paper"
+    o = IbOrder(
+        action="BUY",
+        totalQuantity=10,
+        orderType="MKT",
+        orderRef="ot-abc",
+        account="DU1",
+        permId=7,
+        filledQuantity=10,
+    )
+    status = IbStatus(orderId=0, status="Filled")
+    trade = Trade(Stock("AAPL", "SMART", "USD"), o, status, [], [])
+    order = adapter._order(trade, {})
+    assert order.status is OrderStatus.FILLED
+    assert order.filled_quantity == Decimal(10)
+
+    when = datetime(2026, 10, 29, 15, tzinfo=UTC)
+    fills = [
+        Fill(Stock("AAPL"), Execution(shares=4, price=100.0), None, when),
+        Fill(Stock("AAPL"), Execution(shares=6, price=101.0), None, when),
+    ]
+    o.filledQuantity = 1.7976931348623157e308  # ib_async's "unset"
+    trade = Trade(Stock("AAPL", "SMART", "USD"), o, status, fills, [])
+    order = adapter._order(trade, {})
+    assert order.filled_quantity == Decimal(10)
+    assert order.avg_fill_price == Decimal("100.6")

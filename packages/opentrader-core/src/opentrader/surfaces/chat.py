@@ -326,10 +326,16 @@ def ticket_card(ticket: Ticket, equity: Decimal | None = None) -> dict[str, str]
 
 
 def _price_words(price: Decimal) -> str:
-    """A price as people read it: cents from a dollar up, more places below one."""
+    """A price as people read it: cents from a dollar up, below one at least four places
+    and always three significant figures, so 0.00001234 is not shown as 0."""
+    if not price.is_finite():
+        return str(price)
     if abs(price) >= 1:
         return f"{price:,.2f}"
-    return f"{price.quantize(Decimal('0.0001')).normalize():f}"
+    if not price:
+        return "0"
+    places = max(4, -price.adjusted() + 2)
+    return f"{price.quantize(Decimal(1).scaleb(-places)).normalize():f}"
 
 
 def order_card(
