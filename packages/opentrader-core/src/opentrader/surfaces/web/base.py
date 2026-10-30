@@ -39,6 +39,7 @@ from .common import (
     Draft,
     Snapshot,
     SymbolData,
+    _event_name,
     _link_ticket,
     _order_sentence,
     _when,
@@ -180,8 +181,8 @@ class AppBase:
             ["When", "What", "Ticket", "Detail"],
             [
                 [
-                    _when(e.ts),
-                    escape(e.kind),
+                    f'<span class="nowrap">{_when(e.ts)}</span>',
+                    escape(_event_name(e.kind)),
                     _link_ticket(e.ticket_id) if e.ticket_id else "",
                     escape(self.describe(e)),
                 ]

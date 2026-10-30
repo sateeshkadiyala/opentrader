@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import math
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
@@ -39,6 +40,26 @@ def sparkline(values: Sequence[Decimal | float], width: int = 220, height: int =
 
 def _amount(value: float, unit: str) -> str:
     return f"-{unit}{-value:,.2f}" if value < 0 else f"{unit}{value:,.2f}"
+
+
+def _ticks(lo: float, hi: float, about: int, unit: str) -> list[tuple[float, str]]:
+    """About `about` round prices between lo and hi (240, 260, 280 rather than 243.38),
+    each with its label, to as many places as the step needs."""
+    raw = (hi - lo) / (max(about, 1) + 1)
+    if raw <= 0:
+        return []
+    power = math.floor(math.log10(raw))
+    mult = next(m for m in (1, 2, 2.5, 5, 10) if m * 10**power >= raw)
+    step = mult * 10**power
+    places = 0 if step >= 1 and float(step).is_integer() else max(2, -power + (mult == 2.5))
+    first = math.ceil(lo / step)
+    ticks = []
+    for k in range(first, math.floor(hi / step) + 1):
+        price = k * step
+        if lo < price < hi:
+            sign = "-" if price < 0 else ""
+            ticks.append((price, f"{sign}{unit}{abs(price):,.{places}f}"))
+    return ticks
 
 
 def price_chart(
@@ -89,12 +110,11 @@ def price_chart(
         f'<svg class="chart {tone}{extra}" viewBox="0 0 {width} {height}" width="100%" role="img" '
         f'aria-label="{escape(name)}"{hover}>'
     ]
-    for k in range(grid):
-        price = lo + (hi - lo) * (k + 0.5) / grid
+    for price, words in _ticks(lo, hi, grid, unit):
         (y,) = _scale([price], lo, hi, top, bottom)
         parts.append(
             f'<line class="grid" x1="{left}" x2="{right}" y1="{y:.1f}" y2="{y:.1f}"/>'
-            f'<text class="axis" x="{right + 6}" y="{y + 4:.1f}">{_amount(price, unit)}</text>'
+            f'<text class="axis" x="{right + 6}" y="{y + 4:.1f}">{words}</text>'
         )
     parts.append(f'<polygon class="area" points="{area}"/>')
     parts.append(f'<polyline class="line" points="{line}"/>')

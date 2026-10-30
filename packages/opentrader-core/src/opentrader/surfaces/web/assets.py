@@ -163,7 +163,7 @@ td.act { text-align: right; white-space: nowrap; width: 1%; }
 td.act a { display: inline-block; font-size: 12.5px; padding: 2px 10px; border-radius: 8px;
   border: 1px solid var(--line); color: var(--fg); text-decoration: none; background: var(--card); }
 td.act a:hover { border-color: var(--bad); color: var(--bad); }
-td a { white-space: nowrap; }
+td a, .nowrap { white-space: nowrap; }
 .tk .sym, .what .sym { text-decoration: none; }
 .confirm form { margin-right: 10px; }
 td .sym { font-weight: 600; text-decoration: none; color: var(--fg); }

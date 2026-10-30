@@ -326,7 +326,8 @@ class _JournalFilter:
 
     def form(self) -> str:
         options = '<option value="">every kind</option>' + "".join(
-            f'<option value="{escape(k)}"{" selected" * (k == self.kind)}>{escape(k)}</option>'
+            f'<option value="{escape(k)}"{" selected" * (k == self.kind)}>'
+            f"{escape(_event_name(k))}</option>"
             for k in self.kinds
         )
         checked = " checked" if self.everything else ""
@@ -359,6 +360,24 @@ class Response:
 def _link_ticket(ticket_id: str | None) -> str:
     t = escape(ticket_id or "")
     return f'<a href="/journal?ticket={quote(ticket_id or "")}">{t}</a>'
+
+
+_EVENT_NAMES = {
+    "approval": "approved",
+    "inbox_added": "added to inbox",
+    "inbox_resolved": "inbox answer",
+    "inbox_sending": "sending",
+    "order_checked": "order looked up",
+    "order_error": "order failed",
+    "protective_stop": "stop plan",
+    "settlement_stops": "stops checked",
+    "equity_snapshot": "equity",
+}
+
+
+def _event_name(kind: str) -> str:
+    """A journal event's kind as a reader says it: inbox_added is "added to inbox"."""
+    return _EVENT_NAMES.get(kind, kind.replace("_", " "))
 
 
 def _when(ts: datetime) -> str:

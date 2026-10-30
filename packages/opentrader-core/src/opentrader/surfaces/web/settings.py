@@ -50,6 +50,7 @@ from .parts import (
     _notify_card,
     _remember,
     _risk_form,
+    _risk_label,
     _risk_review,
     _settings_tabs,
     _table,
@@ -961,7 +962,7 @@ stays on record in the journal.</p>"""
                     _settings_tabs("/settings/risk")
                     + f'<p class="bad">Can\'t read the risk settings: {escape(str(exc))}</p>'
                 )
-            rows = [[escape(k.replace("_", " ")), escape(v)] for k, v in limits.items()]
+            rows = [[escape(_risk_label(k)), escape(v)] for k, v in limits.items()]
             note = (
                 "<p>Change these in risk.toml; the hard caps in `opentrader risk` still apply.</p>"
             )
@@ -1006,6 +1007,6 @@ stays on record in the journal.</p>"""
             '<p class="muted">Live trading is turned on and off in the terminal only: '
             "<code>opentrader live enable &lt;ref&gt;</code> shows the account and asks you to "
             "type its number; <code>opentrader live disable &lt;ref&gt;</code> turns it off. "
-            "<code>allow_live = false</code> above turns it off for every account.</p>"
+            "Setting Live trading to Off above turns it off for every account.</p>"
         )
         return "Risk limits", "\n".join(parts)
