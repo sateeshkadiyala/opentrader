@@ -250,6 +250,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("OPENTRADER_BEHIND_PROXY", "").lower() in ("1", "true", "yes"),
     )
     doctor_cmd.add_argument("--public-url", default=os.environ.get("OPENTRADER_PUBLIC_URL") or None)
+    smoke_cmd = sub.add_parser(
+        "smoke",
+        help="a real round trip on a paper account: test orders placed and canceled, a model turn",
+    )
+    smoke_cmd.add_argument(
+        "--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER
+    )
+    smoke_cmd.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
+    smoke_cmd.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
+    smoke_cmd.add_argument("--symbol", default="SPY", help="symbol the test orders are for")
+    smoke_cmd.add_argument(
+        "--model", help=f"model to test (default: env OPENTRADER_MODEL, else {DEFAULT_MODEL})"
+    )
+    smoke_cmd.add_argument("--risk", default=risk_default)
+    smoke_cmd.add_argument(
+        "--paper-state",
+        default=os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json")),
+    )
+    smoke_cmd.add_argument("--skip-model", action="store_true", help="skip the model turn")
     sub.add_parser("halt", help="block every new order (kill switch)")
     sub.add_parser("resume", help="lift the kill switch")
     risk_cmd = sub.add_parser("risk", help="show the risk limits in force")

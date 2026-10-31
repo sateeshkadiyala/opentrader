@@ -35,6 +35,15 @@ file, the keychain, the journal, the broker account, a quote (and how old it is)
 model, including whether it calls tools. It exits 1 if anything fails. Add `--skip-model` to
 save the model call, or the same `--model`, `--broker` and `--data` you give `chat`.
 
+Then `opentrader smoke --broker alpaca:paper` tries a real round trip on a paper account.
+It places a one-share limit buy and a bracket buy for SPY, a little under the market so they
+rest, through the same risk checks as any order. It finds each one at the broker and in the
+journal, then cancels it. Last, it asks the model for SPY's price and checks that it looked
+the quote up with a tool. It refuses a live account, leaves nothing open, and keeps its
+journal in memory so the test orders stay out of your results. `--symbol` changes the stock
+and `--skip-model` skips the model turn. If an order fills before it is canceled, it is one
+paper share, and the output says so.
+
 ## A local model
 
 To run a local model with [Ollama](https://ollama.com) instead, with no API key, pick one that
