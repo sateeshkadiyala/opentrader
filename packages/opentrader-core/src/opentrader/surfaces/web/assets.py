@@ -405,7 +405,8 @@ label.live input { margin-right: 6px; }
 .pfacts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
 .plist { margin: 6px 0 14px; padding-left: 18px; }
 .plist li { margin: 5px 0; }
-.plist .live { color: var(--bad); font-weight: 600; display: list-item; font-size: inherit; margin: 5px 0; }
+.plist .live { color: var(--bad); font-weight: 600; display: list-item; font-size: inherit;
+  margin: 5px 0; }
 .plist .code { color: var(--warn); }
 .guard { border-left: 3px solid var(--good); padding: 8px 12px; background: var(--good-soft);
   border-radius: 0 8px 8px 0; font-size: 13.5px; margin: 6px 0 14px; }
