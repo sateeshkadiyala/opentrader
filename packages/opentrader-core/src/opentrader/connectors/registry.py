@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from importlib.metadata import EntryPoint, entry_points
 from typing import Any
 
-from ..core.ports import PORT_PROTOCOLS
+from ..core.ports import PORT_PROTOCOLS, Port
 from .descriptor import Connector, ConnectorDescriptor, Mode
 
 log = logging.getLogger(__name__)
@@ -114,7 +114,28 @@ class ConnectorRegistry:
             raise ConnectorError(f"connector {desc.id!r} does not support {mode} mode")
         adapter = connector.open(credentials, mode, **context)
         check_ports(adapter, desc)
+        check_mode(adapter, desc, mode)
         return adapter
+
+
+def check_mode(adapter: Any, descriptor: ConnectorDescriptor, mode: Mode) -> None:
+    """A broker must report the mode it was opened in. The risk gate keys live trading off
+    `broker.mode`, so an adapter opened for paper that says otherwise (or one opened for live
+    that says paper) is refused here, before anything can trade through it."""
+    if Port.BROKER not in descriptor.ports:
+        return
+    reported = getattr(adapter, "mode", None)
+    if reported != mode:
+        close = getattr(adapter, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # refusing matters more than a clean close
+                log.debug("closing a refused %s adapter failed", descriptor.id, exc_info=True)
+        raise ConnectorError(
+            f"connector {descriptor.id!r} was opened for {mode} but its broker reports "
+            f"{reported!r}; refusing to trade through it"
+        )
 
 
 def check_ports(adapter: Any, descriptor: ConnectorDescriptor) -> None:
