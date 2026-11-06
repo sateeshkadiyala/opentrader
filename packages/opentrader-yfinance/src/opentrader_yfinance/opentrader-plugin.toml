@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "yfinance"
+title = "Yahoo Finance"
+publisher = "opentrader"
+summary = "Delayed quotes and bars for stocks, options and crypto, with no key. Personal use only."
+categories = ["market-data"]
+docs = "https://github.com/ranaroussi/yfinance"
+
+[[connectors]]
+id = "yfinance"
+implements = ["market_data@1"]

@@ -51,7 +51,7 @@ from ..core.ports import (
 from ..core.spreads import spread_fills
 from ..journal import Journal, JournalEvent
 from .calendar import MARKET_TZ
-from .live import LiveAccounts
+from .live import LiveAccounts, is_live_ref
 from .reviewer import (
     REVIEW_TTL,
     Review,
@@ -933,9 +933,17 @@ class OrderGate:
         ctx = self._context(intent)
         return max_buy_shares(ctx, self._engine(ctx).limits)
 
+    def mode_for(self, account_ref: str) -> Literal["paper", "live"]:
+        """Whether orders on this account are real money. Live if the broker says so *or* the
+        account ref names a live account: an adapter's own word that it is paper is never
+        enough to skip `live enable`, the live caps and the asking."""
+        if self.broker.mode != "paper" or is_live_ref(account_ref):
+            return "live"
+        return "paper"
+
     def limits_for(self, account_ref: str) -> RiskLimits:
         """The limits an order on this account is checked against."""
-        if self.broker.mode != "paper":
+        if self.mode_for(account_ref) != "paper":
             live = LiveAccounts(self.journal).get(account_ref)
             if live is not None:
                 return live.limits(self.risk.limits)
@@ -970,7 +978,7 @@ class OrderGate:
                 leg_quotes.append(None)
         account = self.broker.account()
         day_start = self._market_day_start(now)
-        mode = self.broker.mode
+        mode = self.mode_for(intent.account_ref)
         live = LiveAccounts(self.journal).get(intent.account_ref) if mode != "paper" else None
         return RiskContext(
             intent=intent,

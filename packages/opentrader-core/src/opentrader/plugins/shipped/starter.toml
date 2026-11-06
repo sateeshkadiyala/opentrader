@@ -1,0 +1,8 @@
+# Shipped with opentrader. The host reads this; nothing here runs.
+manifest_version = 1
+id = "starter"
+title = "Starter playbooks"
+publisher = "opentrader"
+summary = "The swing playbook, its swing desk, and skills for sizing and planning trades."
+categories = ["playbooks"]
+library = "playbooks/library"

@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "slack"
+title = "Slack"
+publisher = "opentrader"
+summary = "Alerts and the morning brief posted to one Slack channel."
+categories = ["notifications"]
+docs = "https://api.slack.com/messaging/webhooks"
+
+[[connectors]]
+id = "slack"
+implements = ["notifier@1"]

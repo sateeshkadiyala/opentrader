@@ -1,0 +1,11 @@
+# Shipped with opentrader. The host reads this; nothing here runs.
+manifest_version = 1
+id = "csv"
+title = "CSV files"
+publisher = "opentrader"
+summary = "Daily bars from your own CSV files, for backtests and offline work."
+categories = ["market-data"]
+
+[[connectors]]
+id = "csv"
+implements = ["market_data@1"]

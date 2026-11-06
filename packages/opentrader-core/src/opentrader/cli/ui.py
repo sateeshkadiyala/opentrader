@@ -246,7 +246,8 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     def close(symbol: str, live_ok: bool = False) -> str:
         try:
             gate = trade_gate()
-            if gate.broker.mode == "live" and not live_ok:
+            ref = gate.broker.account().account_ref
+            if gate.mode_for(ref) != "paper" and not live_ok:
                 return "Not closed: this is a live account; tick Real money to close it."
             position = next(
                 (p for p in gate.broker.positions() if p.instrument.symbol == symbol), None

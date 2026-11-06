@@ -1,7 +1,7 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
-`rules`, `playbooks`, `skills`, `desks`, `doctor`, `halt`, `resume`, `risk`, `report` and `journal`
-commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs`, `inbox`, `brief` and
-`notify` for work done while nobody is watching.
+`rules`, `playbooks`, `skills`, `desks`, `plugins`, `doctor`, `halt`, `resume`, `risk`, `report`
+and `journal` commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs`, `inbox`,
+`brief` and `notify` for work done while nobody is watching.
 
 Each group of commands has its own module here, `parser` builds the arguments, and `main`
 below runs the one asked for."""
@@ -76,6 +76,7 @@ from .common import (
 from .desk import build_desk, chat
 from .library import list_desks, list_playbooks, list_skills, pack_command
 from .parser import build_parser, defaults
+from .plugins import plugins_command
 from .results import (
     challenge_command,
     list_strategies,
@@ -220,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         return pack_command(args)
     if args.command == "desks":
         return list_desks()
+    if args.command == "plugins":
+        return plugins_command(args)
     if args.command == "doctor":
         return doctor(
             args.model,

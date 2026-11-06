@@ -327,7 +327,7 @@ def trade_tools(
             "max_open_positions": limits.max_open_positions,
             "max_orders_per_day": limits.max_orders_per_day,
         }
-        if gate.broker.mode != "paper":
+        if gate.mode_for(account_ref) != "paper":
             on = LiveAccounts(gate.journal).get(account_ref) is not None
             out["live_account"] = (
                 "real money; every order asks the user"

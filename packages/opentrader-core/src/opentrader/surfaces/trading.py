@@ -209,7 +209,7 @@ class UiTrader:
             return f"Not placed: {_why(exc)}."
         if account.account_ref != intent.account_ref:
             return f"Not placed: the broker is signed in to {account.account_ref} now."
-        if gate.broker.mode != "paper" and not live_ok:
+        if gate.mode_for(intent.account_ref) != "paper" and not live_ok:
             return "Not placed: this is a live account; tick Real money to place it."
         refused: list[str] = []
         cancelled: list[Order] = []

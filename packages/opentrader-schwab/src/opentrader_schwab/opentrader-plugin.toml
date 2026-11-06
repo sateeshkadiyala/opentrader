@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "schwab"
+title = "Charles Schwab"
+publisher = "opentrader"
+summary = "US stocks and ETFs in a live Schwab account. Live only: Schwab's API has no paper trading."
+categories = ["brokers", "market-data"]
+docs = "https://developer.schwab.com/"
+
+[[connectors]]
+id = "schwab"
+implements = ["broker@1", "market_data@1"]

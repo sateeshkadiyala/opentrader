@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "ibkr"
+title = "Interactive Brokers"
+publisher = "opentrader"
+summary = "US stocks and options on an IBKR paper or live account, through TWS or IB Gateway."
+categories = ["brokers", "market-data"]
+docs = "https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-doc/"
+
+[[connectors]]
+id = "ibkr"
+implements = ["broker@1", "market_data@1"]

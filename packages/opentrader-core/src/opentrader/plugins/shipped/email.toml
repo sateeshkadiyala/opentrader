@@ -1,0 +1,11 @@
+# Shipped with opentrader. The host reads this; nothing here runs.
+manifest_version = 1
+id = "email"
+title = "Email"
+publisher = "opentrader"
+summary = "Alerts and the morning brief by email, over an encrypted connection."
+categories = ["notifications"]
+
+[[connectors]]
+id = "email"
+implements = ["notifier@1"]
