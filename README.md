@@ -68,8 +68,13 @@ Your paper account starts with $100,000 on the built-in simulator. Connect an
 
 ```shell
 git clone https://github.com/sateeshkadiyala/opentrader && cd opentrader
-uv sync && uv run pytest
+uv sync --all-packages && uv run python scripts/check.py
 ```
+
+`scripts/check.py` runs the same lint, format, type and test checks as CI; add `--fix` to fix
+lint and formatting first, or `--all` to also test on Python 3.11 and 3.13 and build the
+wheels. CI only runs part of this on a pull request, so run it before you push. macOS and
+Windows run weekly and before each release; label a pull request `all-os` to run them on it.
 
 Releases are described in [RELEASING.md](RELEASING.md). opentrader is not a financial
 adviser, and nothing it says is investment advice.
