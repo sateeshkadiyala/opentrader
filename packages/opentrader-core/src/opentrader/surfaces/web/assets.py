@@ -367,6 +367,49 @@ label.live input { margin-right: 6px; }
   background: none; padding: 6px 0; outline: none; }
 .compose .hint { color: var(--faint); font-size: 11.5px; margin: 5px 4px 0; }
 .compose .said { color: var(--bad); font-size: 12.5px; margin: 0 4px 6px; }
+/* the Marketplace: a search, category chips, then cards in sections; a plugin's page */
+.mkt-search { display: flex; gap: 8px; margin: 2px 0 14px; flex-wrap: wrap; }
+.mkt-search input { flex: 1; min-width: 180px; max-width: 520px; }
+.chips { display: flex; gap: 6px; margin: 0 0 6px; overflow-x: auto; padding-bottom: 4px; }
+.chip { border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; font-size: 13px;
+  color: var(--fg); background: var(--card); text-decoration: none; white-space: nowrap; }
+.chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.mkt-sec { margin: 22px 0 10px; font-size: 16px; }
+.mgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.pcard { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px; display: flex; flex-direction: column; gap: 8px; text-decoration: none;
+  color: var(--fg); min-width: 0; }
+.pcard:hover, .pcard:focus-visible { border-color: var(--accent); }
+.phead { display: flex; gap: 10px; align-items: center; min-width: 0; }
+.picon { width: 36px; height: 36px; border-radius: 9px; display: grid; place-items: center;
+  font-weight: 700; color: #fff; flex: none; font-size: 15px; }
+.picon.big { width: 52px; height: 52px; border-radius: 13px; font-size: 21px; }
+.pname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ppub { font-size: 12px; color: var(--muted); }
+.ppub .ok { color: var(--accent); }
+.pinside { font-size: 12px; color: var(--muted); }
+.ppitch { font-size: 13.5px; line-height: 1.45; flex: 1; }
+.pchips { display: flex; gap: 5px; flex-wrap: wrap; }
+.pchips span { font-size: 11.5px; border-radius: 6px; padding: 1px 7px; background: var(--hover);
+  color: var(--muted); }
+.pchips .bad { background: var(--bad-soft); color: var(--bad); }
+.pchips .good { background: var(--good-soft); color: var(--good); }
+.pchips .warn { background: var(--warn-soft); color: var(--warn); }
+.pstate { font-size: 12.5px; color: var(--muted); }
+.pstate.good { color: var(--good); font-weight: 600; }
+.pstate.warn { color: var(--warn); font-weight: 600; }
+.pdetail { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 22px; }
+.pdetail-head { display: flex; gap: 14px; align-items: center; margin-bottom: 10px; }
+.pdetail aside { align-self: start; }
+.pfacts dt { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+.pfacts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.plist { margin: 6px 0 14px; padding-left: 18px; }
+.plist li { margin: 5px 0; }
+.plist .live { color: var(--bad); font-weight: 600; display: list-item; font-size: inherit; margin: 5px 0; }
+.plist .code { color: var(--warn); }
+.guard { border-left: 3px solid var(--good); padding: 8px 12px; background: var(--good-soft);
+  border-radius: 0 8px 8px 0; font-size: 13.5px; margin: 6px 0 14px; }
+@media (max-width: 1250px) { .pdetail { grid-template-columns: 1fr; } }
 @media (max-width: 1250px) { .app { grid-template-columns: 200px minmax(0, 1fr) 360px; } }
 /* a narrow screen: the sidebar becomes a bar on top, and the chat a full-screen sheet that
    the Chat tab opens (#chat) and Close shuts, with the saved chats in a list at its top */

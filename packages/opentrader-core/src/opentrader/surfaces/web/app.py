@@ -51,13 +51,14 @@ from .html import (
     _side,
     _sign_in_form,
 )
+from .market import MarketPages
 from .parts import _order_text, _quote_inner, _quote_price
 from .results import ResultPages
 from .settings import SettingsPages
 from .signals import SignalPages
 
 
-class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages):
+class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
     """The pages and actions, as a plain function from request to response, so tests need
     no sockets. `snapshot` and `place` reach the broker; the CLI supplies both, and
     `broker_mode` says which account that is (paper or live; None when there's no broker).
@@ -309,6 +310,8 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages):
             "/activity": self._activity,
             "/backtest": self._backtest,
             "/chats": self._chats,
+            "/marketplace": self._marketplace,
+            "/marketplace/plugin": self._plugin_page,
             "/settings": self._settings,
             "/settings/doctor": self._doctor_page,
             "/settings/rules": self._rules_page,

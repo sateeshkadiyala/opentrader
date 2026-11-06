@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from html import escape
@@ -34,7 +35,7 @@ from ...playbooks.packs import (
 )
 from ...tools.registry import Tier
 from ...triggers.config import ALERT_KINDS, AutomationConfig
-from ..connectors_ui import CALLBACK
+from ..connectors_ui import CALLBACK, AccountView
 from .base import AppBase
 from .common import _NO_PAGE, Response, _back, _clipped, _count, _when
 from .html import _page, _theme_switch
@@ -154,7 +155,12 @@ class SettingsPages(AppBase):
         return Response(200 if ok else 400, _page("Connectors", body))
 
     def _connectors_page(self, query: dict[str, str]) -> tuple[str, str]:
-        parts = [_settings_tabs("/settings/connectors")]
+        parts = [
+            _settings_tabs("/settings/connectors"),
+            '<p class="muted">Every broker, data feed, signal source and notification channel, '
+            'with what each can do, is in the <a href="/marketplace">Marketplace</a>. Signing in '
+            "to this desk's accounts stays here.</p>",
+        ]
         if self.connectors is None:
             parts.append(_empty("The Connectors page is off in this UI."))
             return "Connectors", "\n".join(parts)
@@ -173,27 +179,7 @@ class SettingsPages(AppBase):
             views = []
         if not views:
             parts.append(_empty("No account here signs in with a broker; see Doctor for keys."))
-        for v in views:
-            ref = escape(v.ref)
-            buttons = ""
-            if v.problem:
-                buttons += f'<p class="muted">{escape(v.problem)}</p>'
-            elif not v.signed_in:
-                buttons += (
-                    '<form method="post" action="/settings/connectors/connect" class="inline">'
-                    f'<input type="hidden" name="ref" value="{ref}">'
-                    f'<button class="primary">Connect with {escape(v.title)}</button></form> '
-                )
-            if v.signed_in:
-                buttons += (
-                    '<form method="post" action="/settings/connectors/disconnect" '
-                    f'class="inline"><input type="hidden" name="ref" value="{ref}">'
-                    '<button class="danger">Disconnect</button></form>'
-                )
-            parts.append(
-                f'<div class="card"><strong>{ref}</strong><div class="muted">{escape(v.how)}'
-                f"</div>{buttons}</div>"
-            )
+        parts.extend(_account_cards(views))
         parts.append(
             '<p class="muted">Connect with Alpaca signs you in at Alpaca: no API keys to copy, '
             "and the agent never sees the sign-in. A live account signs in here only once "
@@ -1010,3 +996,30 @@ stays on record in the journal.</p>"""
             "Setting Live trading to Off above turns it off for every account.</p>"
         )
         return "Risk limits", "\n".join(parts)
+
+
+def _account_cards(views: Sequence[AccountView]) -> list[str]:
+    """A card per account with Connect or Disconnect, as on the Connectors page."""
+    out = []
+    for v in views:
+        ref = escape(v.ref)
+        buttons = ""
+        if v.problem:
+            buttons += f'<p class="muted">{escape(v.problem)}</p>'
+        elif not v.signed_in:
+            buttons += (
+                '<form method="post" action="/settings/connectors/connect" class="inline">'
+                f'<input type="hidden" name="ref" value="{ref}">'
+                f'<button class="primary">Connect with {escape(v.title)}</button></form> '
+            )
+        if v.signed_in:
+            buttons += (
+                '<form method="post" action="/settings/connectors/disconnect" '
+                f'class="inline"><input type="hidden" name="ref" value="{ref}">'
+                '<button class="danger">Disconnect</button></form>'
+            )
+        out.append(
+            f'<div class="card"><strong>{ref}</strong><div class="muted">{escape(v.how)}'
+            f"</div>{buttons}</div>"
+        )
+    return out

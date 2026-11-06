@@ -17,9 +17,10 @@ part came from, checks every manifest against what was really found (port contra
 opentrader version it needs), and says what each plugin can do. Finding a manifest never
 imports a plugin's code.
 
-**Official** is decided here, never by a manifest: a plugin shipped with opentrader, or a
-package whose distribution name is the one opentrader publishes under that plugin id
-(`OFFICIAL`). A package that only says `publisher = "opentrader"` is shown as unverified.
+**Official** is decided here, never by a manifest: a plugin is Official when the catalog that
+ships with opentrader (`catalog.json`) lists its id, from the same distribution (or shipped
+inside opentrader), with the same manifest hash. A package that only says
+`publisher = "opentrader"` is shown as unverified.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from ..connectors.registry import ConnectorRegistry
 from ..core.ports import PORT_VERSIONS, Port, port_contract
 from ..playbooks.loader import ENTRY_POINT_GROUP as PLAYBOOKS_GROUP
 from ..playbooks.loader import Library
+from .catalog import Catalog, CatalogEntry, load_catalog, manifest_hash
 from .kinds import KINDS, Part, Permission, permissions
 from .manifest import (
     CONTRACT,
@@ -55,19 +57,8 @@ log = logging.getLogger(__name__)
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent  # the `opentrader` package
 SHIPPED_DIR = Path(__file__).resolve().parent / "shipped"
 YOURS = "yours"
+REGENERATE = "python -m opentrader.plugins.build_catalog"
 PUBLISHER = "opentrader"
-
-# Plugin id -> the distribution opentrader publishes it as. Only these, installed under these
-# names, are Official; the catalog (marketplace/) will carry this with each release's hashes.
-OFFICIAL: Mapping[str, str] = {
-    "alpaca": "opentrader-alpaca",
-    "ibkr": "opentrader-ibkr",
-    "schwab": "opentrader-schwab",
-    "yfinance": "opentrader-yfinance",
-    "telegram": "opentrader-telegram",
-    "discord": "opentrader-discord",
-    "slack": "opentrader-slack",
-}
 
 Origin = Literal["shipped", "package", "pack", "yours"]
 
@@ -132,6 +123,12 @@ class PluginHost:
     plugins: list[Plugin]
     version: str
     errors: list[str] = field(default_factory=list)
+    catalog: Catalog = field(default_factory=Catalog)
+
+    def available(self) -> list[CatalogEntry]:
+        """Official plugins in the catalog that aren't installed here."""
+        have = {p.id for p in self.plugins if p.official}
+        return [e for e in self.catalog.entries if e.id not in have]
 
     def get(self, plugin_id: str) -> Plugin:
         for plugin in self.plugins:
@@ -203,10 +200,14 @@ def load_host(
     packages: Sequence[PackageSource] | None = None,
     version: str | None = None,
     shipped_dir: Path = SHIPPED_DIR,
+    catalog: Catalog | None = None,
 ) -> PluginHost:
     """Build the host over what the loaders found. `desks` is a DeskLibrary, `packs` the
-    record `pack install` keeps, `mcp_servers` the McpServerConfig entries of mcp.toml."""
-    host = PluginHost([], version or opentrader_version())
+    record `pack install` keeps, `mcp_servers` the McpServerConfig entries of mcp.toml, and
+    `catalog` the Official list (the shipped one unless given)."""
+    host = PluginHost(
+        [], version or opentrader_version(), catalog=load_catalog() if catalog is None else catalog
+    )
     _add_shipped(host, shipped_dir)
     _add_packages(host, find_packages() if packages is None else packages, connectors)
     for name, entry in sorted((packs or {}).items()):
@@ -255,12 +256,21 @@ def _add_shipped(host: PluginHost, folder: Path) -> None:
         except ManifestError as exc:
             host.errors.append(str(exc))
             continue
+        entry = host.catalog.get(manifest.id)
+        official = (
+            manifest.publisher == PUBLISHER
+            and entry is not None
+            and entry.distribution is None
+            and entry.manifest_sha256 == manifest_hash(path)
+        )
+        if entry is not None and not official:
+            host.errors.append(f"{path} differs from the catalog; run {REGENERATE}")
         _add(
             host,
             Plugin(
                 replace(manifest, version=manifest.version or host.version),
                 "shipped",
-                official=manifest.publisher == PUBLISHER,
+                official=official,
                 root=PACKAGE_ROOT,
             ),
         )
@@ -282,16 +292,28 @@ def _add_packages(
         if manifest is None:
             manifest = _synthesize(source, connectors)
         manifest = replace(manifest, version=manifest.version or source.version)
+        entry = host.catalog.get(manifest.id)
+        same_package = entry is not None and entry.distribution == source.distribution
         official = (
             manifest.publisher.lower() == PUBLISHER
-            and OFFICIAL.get(manifest.id) == source.distribution
+            and same_package
             and not synthesized
+            and path is not None
+            and entry is not None
+            and entry.manifest_sha256 == manifest_hash(path)
         )
         if manifest.publisher.lower() == PUBLISHER and not official:
-            problems.append(
-                "says it is published by opentrader, but it is not the Official "
-                f"{manifest.id} plugin (that is the {OFFICIAL.get(manifest.id, 'no')} package)"
-            )
+            if same_package and not synthesized:
+                problems.append(
+                    "its manifest differs from the one opentrader published for "
+                    f"{manifest.id}, so it isn't counted as Official"
+                )
+            else:
+                problems.append(
+                    "says it is published by opentrader, but it is not the Official "
+                    f"{manifest.id} plugin"
+                    + (f" (that is the {entry.distribution} package)" if entry else "")
+                )
         _add(
             host,
             Plugin(
