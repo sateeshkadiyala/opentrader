@@ -1,0 +1,15 @@
+manifest_version = 1
+id = "telegram"
+title = "Telegram"
+publisher = "opentrader"
+summary = "Trade calls from groups and channels into your inbox, and alerts with Approve taps on your phone."
+categories = ["signals", "notifications"]
+docs = "https://core.telegram.org/bots/tutorial"
+
+[[connectors]]
+id = "telegram"
+implements = ["notifier@1", "signals@1"]
+
+[[connectors]]
+id = "telegram-user"
+implements = ["signals@1"]

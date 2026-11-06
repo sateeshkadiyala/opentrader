@@ -210,6 +210,13 @@ def build_parser() -> argparse.ArgumentParser:
     pack_remove = pack_sub.add_parser("remove", help="take out what a pack installed")
     pack_remove.add_argument("name")
     sub.add_parser("desks", help="list desks: a lead trader and the specialists it can ask")
+    plugins_cmd = sub.add_parser(
+        "plugins", help="what's installed, which plugin brought it, and what it can do"
+    )
+    plugins_sub = plugins_cmd.add_subparsers(dest="plugins_command")
+    plugins_sub.add_parser("list", help="every plugin (the default)")
+    plugins_info = plugins_sub.add_parser("info", help="one plugin in full")
+    plugins_info.add_argument("plugin", help="its id, from opentrader plugins")
 
     doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
     doctor_cmd.add_argument(

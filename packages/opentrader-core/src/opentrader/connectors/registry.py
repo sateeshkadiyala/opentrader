@@ -58,6 +58,9 @@ class ConnectorRegistry:
     def __init__(self) -> None:
         self._connectors: dict[str, Connector] = {}
         self.discovery_errors: list[DiscoveryError] = []
+        # connector id -> the Python distribution its entry point came from; connectors
+        # registered directly (the ones that ship with opentrader) have none
+        self.sources: dict[str, str] = {}
 
     def register(self, connector: Connector, *, replace: bool = False) -> None:
         if not isinstance(connector, Connector):
@@ -76,6 +79,9 @@ class ConnectorRegistry:
                 connector = obj() if isinstance(obj, type) else obj
                 self.register(connector)
                 found.append(connector.descriptor.id)
+                dist = getattr(ep, "dist", None)
+                if dist is not None:
+                    self.sources[connector.descriptor.id] = dist.name
             except Exception as exc:  # one broken plugin must not break the rest
                 log.warning("failed to load connector %s: %s", ep.name, exc)
                 self.discovery_errors.append(

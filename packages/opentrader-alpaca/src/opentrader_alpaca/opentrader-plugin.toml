@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "alpaca"
+title = "Alpaca"
+publisher = "opentrader"
+summary = "US stocks, options and crypto on a free paper account or a live one, with quotes and bars."
+categories = ["brokers", "market-data"]
+docs = "https://docs.alpaca.markets/"
+
+[[connectors]]
+id = "alpaca"
+implements = ["broker@1", "market_data@1"]

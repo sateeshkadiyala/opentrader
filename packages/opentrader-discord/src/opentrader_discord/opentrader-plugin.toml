@@ -1,0 +1,11 @@
+manifest_version = 1
+id = "discord"
+title = "Discord"
+publisher = "opentrader"
+summary = "Trade calls from channels your bot reads, and alerts to a channel or a DM."
+categories = ["signals", "notifications"]
+docs = "https://discord.com/developers/applications"
+
+[[connectors]]
+id = "discord"
+implements = ["notifier@1", "signals@1"]

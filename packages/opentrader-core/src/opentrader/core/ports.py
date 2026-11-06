@@ -179,3 +179,14 @@ PORT_PROTOCOLS: dict[Port, type] = {
     Port.NOTIFIER: Notifier,
 }
 """Protocols the registry checks adapters against. Research and charting ports land later."""
+
+
+PORT_VERSIONS: dict[Port, int] = {port: 1 for port in Port}
+"""The contract version of each port. A plugin says which it was built against
+(`implements = ["broker@1"]`); a port's version goes up only when its protocol changes in a
+way an existing adapter would get wrong, so plugins keep working across opentrader releases."""
+
+
+def port_contract(port: Port) -> str:
+    """How a manifest names this port's current contract: `broker@1`."""
+    return f"{port.value}@{PORT_VERSIONS[port]}"

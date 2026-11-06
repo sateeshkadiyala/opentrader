@@ -1,0 +1,11 @@
+# Shipped with opentrader. The host reads this; nothing here runs.
+manifest_version = 1
+id = "paper"
+title = "Paper trading"
+publisher = "opentrader"
+summary = "A simulated account that fills against real quotes. No money moves."
+categories = ["brokers"]
+
+[[connectors]]
+id = "paper"
+implements = ["broker@1"]
