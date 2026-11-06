@@ -154,5 +154,5 @@ def test_only_the_gate_turns_an_approval_into_an_order():
     """`core.approval.issue` makes the `ApprovedOrder` a broker accepts. Only the gate may
     call it (and the contract kit, which builds orders for adapter tests)."""
     root = Path(opentrader.__file__).parent
-    callers = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if _calls_issue(p))
+    callers = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.py") if _calls_issue(p))
     assert callers == ["governance/gate.py", "testing/contracts.py"]
