@@ -1,5 +1,6 @@
-"""The web UI's Marketplace: the plugin host, and the accounts this desk uses (which mark
-their plugins as in use). Read-only: nothing here installs, enables or removes anything."""
+"""The web UI's Marketplace: the plugin host, the accounts this desk uses (which mark their
+plugins as in use), and putting a plugin on this desk or taking it off. Nothing here installs
+or removes a package."""
 
 from __future__ import annotations
 
@@ -13,3 +14,5 @@ from ..plugins import PluginHost
 class MarketPanel:
     host: Callable[[], PluginHost]  # built fresh for each page, as the loaders are
     refs: Callable[[], Sequence[str]] = lambda: ()  # this desk's broker and data refs
+    # (plugin id, on) -> (worked, what happened); None: the page can't change the desk
+    switch: Callable[[str, bool], tuple[bool, str]] | None = None

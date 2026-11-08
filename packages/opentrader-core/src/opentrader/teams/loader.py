@@ -255,9 +255,12 @@ class TeamLibrary:
             raise TeamError(f"unknown team {name!r} (installed: {known})") from None
 
 
-def load_teams(home: Path | None = None, *, eps: Iterable[EntryPoint] | None = None) -> TeamLibrary:
+def load_teams(
+    home: Path | None = None, *, eps: Iterable[EntryPoint] | None = None, builtin: bool = True
+) -> TeamLibrary:
     library = TeamLibrary()
-    library.add_folder(BUILTIN_TEAMS, "builtin")
+    if builtin:
+        library.add_folder(BUILTIN_TEAMS, "builtin")
     for ep in entry_points(group=ENTRY_POINT_GROUP) if eps is None else eps:
         try:
             for folder in FOLDERS:

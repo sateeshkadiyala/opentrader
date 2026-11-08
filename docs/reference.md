@@ -24,6 +24,7 @@
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
 | `opentrader teams` | Lists installed teams with their roles, models and tools |
 | `opentrader plugins [info ID]` | Lists every plugin (what ships with opentrader, connector packages, packs, your own files), what each brings and what it can do |
+| `opentrader plugins enable ID` / `disable ID` | Puts a plugin on this desk or takes it off (see below) |
 | `opentrader pack` | Share playbooks, skills and teams: `export`, `show`, `install`, `list`, `remove` |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader challenge` | Paper challenges: `start NAME`, `status`, `stop NAME`, `list` |
@@ -47,6 +48,25 @@ results for the last 30 days
   P&L +$0.00 · average win +$100.00 · average loss -$100.00 · profit factor 1.00
   average +2.00R over 1 trade with a stop-loss
 ```
+
+### Plugins on this desk
+
+`~/.opentrader/desk.toml` lists the plugins on this desk. Without the file every installed
+plugin is on. The first `opentrader plugins disable ID` (or Take off this desk in the
+Marketplace) writes it with everything that is installed, minus that plugin:
+
+```toml
+plugins = ["alpaca", "csv", "email", "paper", "starter", "yfinance"]
+```
+
+Once the file exists, only the plugins it lists load. A connector package you install later
+stays off, and its code never runs, until you add it with `opentrader plugins enable ID` or
+Add to this desk. A plugin that is off isn't imported at all: its connectors don't open (the
+error names the command that turns it on) and its playbooks, skills and teams aren't offered.
+Your own files (Yours) are always on. A desk file that can't be read stops commands that load
+plugins with an error, rather than turning everything on. Changes apply to sessions started
+after them; restart `opentrader ui` or `opentrader run` to pick them up. In hosted mode the
+Marketplace shows the command instead of the button, so only the operator changes the desk.
 
 ## Which model? Agent evals
 

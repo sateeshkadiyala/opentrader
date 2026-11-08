@@ -13,6 +13,7 @@ from .descriptor import AuthField, Connector, ConnectorDescriptor, Mode, Validat
 from .registry import (
     ENTRY_POINT_GROUP,
     ConnectorError,
+    ConnectorOffError,
     ConnectorRef,
     ConnectorRegistry,
     PortMismatchError,
@@ -31,6 +32,7 @@ __all__ = [
     "KeychainUnavailableError",
     "MissingCredentialsError",
     "Mode",
+    "ConnectorOffError",
     "PortMismatchError",
     "UnknownConnectorError",
     "ValidationResult",

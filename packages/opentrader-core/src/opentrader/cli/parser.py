@@ -223,6 +223,10 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_sub.add_parser("list", help="every plugin (the default)")
     plugins_info = plugins_sub.add_parser("info", help="one plugin in full")
     plugins_info.add_argument("plugin", help="its id, from opentrader plugins")
+    plugins_on = plugins_sub.add_parser("enable", help="put a plugin on this desk")
+    plugins_on.add_argument("plugin")
+    plugins_off = plugins_sub.add_parser("disable", help="take a plugin off this desk")
+    plugins_off.add_argument("plugin")
 
     doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
     doctor_cmd.add_argument(

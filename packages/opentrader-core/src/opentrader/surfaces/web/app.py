@@ -438,6 +438,8 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
                 self.halt_path.unlink()
                 self.journal.record("resumed", {"by": "web:local"})
             return _back("/", "Trading resumed.")
+        if path == "/marketplace/desk":
+            return _back(*self._post_desk(form))
         if path == "/start/hide":
             self.journal.record("onboarding_hidden", {})
             return _back("/", "Hidden. Get started is still under Settings.")

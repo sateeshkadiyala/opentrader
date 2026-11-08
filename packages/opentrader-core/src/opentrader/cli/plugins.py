@@ -1,4 +1,5 @@
-"""`opentrader plugins`: what is installed, which plugin brought it, and what it can do."""
+"""`opentrader plugins`: what is installed, which plugin brought it, what it can do, and
+which are on this desk (`enable` and `disable`)."""
 
 from __future__ import annotations
 
@@ -9,6 +10,8 @@ from ..connectors.mcp import McpConfigError, load_mcp_config
 from ..core.paths import home
 from ..playbooks.packs import PackError, installed_packs
 from ..plugins import KINDS, Plugin, PluginHost, load_host
+from ..plugins.desk import desk_path, read_desk, switch, write_desk
+from ..plugins.host import YOURS
 from .common import connector_registry, library, mcp_path, team_library
 
 _FROM = {
@@ -39,6 +42,7 @@ def plugin_host() -> PluginHost:
         home=where,
         packs=packs,
         mcp_servers=servers,
+        on=read_desk(where).has,
     )
     for err in host.errors:
         print(f"warning: {err}", file=sys.stderr)
@@ -47,20 +51,58 @@ def plugin_host() -> PluginHost:
 
 def plugins_command(args: argparse.Namespace) -> int:
     host = plugin_host()
-    if getattr(args, "plugins_command", None) == "info":
+    what = getattr(args, "plugins_command", None)
+    if what == "info":
         return plugin_info(host, args.plugin)
+    if what in ("enable", "disable"):
+        return set_on_desk(host, args.plugin, what == "enable")
     return list_plugins(host)
+
+
+def set_on_desk(host: PluginHost, plugin_id: str, on: bool) -> int:
+    ok, words = switch_plugin(host, plugin_id, on)
+    print(words, file=sys.stdout if ok else sys.stderr)
+    if ok:
+        print(f"saved in {desk_path(home())}")
+    return 0 if ok else 1
+
+
+def switch_plugin(host: PluginHost, plugin_id: str, on: bool) -> tuple[bool, str]:
+    """Put a plugin on this desk, or take it off, in desk.toml: whether it worked, and what
+    happened in a sentence or two. It applies to sessions started after."""
+    if plugin_id == YOURS:
+        return False, "Yours (your own files) is always on the desk."
+    try:
+        plugin = host.get(plugin_id)
+    except KeyError as exc:
+        return False, str(exc.args[0])
+    title = plugin.manifest.title
+    if plugin.on == on:
+        return True, f"{title} is already {'on' if on else 'off'} this desk."
+    where = home()
+    desk = switch(read_desk(where), plugin.id, on, [p.id for p in host.plugins])
+    write_desk(where, desk, [])
+    if not on:
+        return True, f"{title} is off this desk: its parts don't load in sessions started now."
+    words = f"{title} is on this desk for sessions started now."
+    if plugin.runs_code:
+        words += " Its code runs from now on, with full access to this computer."
+    return True, words
 
 
 def list_plugins(host: PluginHost) -> int:
     for plugin in host.plugins:
         print(f"{plugin.manifest.title}  ({_label(plugin)})")
+        if not plugin.on:
+            print(f"  off this desk: opentrader plugins enable {plugin.id}")
         if plugin.manifest.summary:
             print(f"  {plugin.manifest.summary}")
         print(f"  brings: {_brings(plugin)}")
         for problem in plugin.problems:
             print(f"  problem: {problem}")
-    print("more on one: opentrader plugins info <id>")
+    print(
+        "more on one: opentrader plugins info <id>; turn one on or off: plugins enable|disable <id>"
+    )
     return 0
 
 
@@ -75,6 +117,11 @@ def plugin_info(host: PluginHost, plugin_id: str) -> int:
     if m.summary:
         print(f"  {m.summary}")
     print(f"  from: {_FROM[plugin.origin].format(dist=plugin.distribution, home=home())}")
+    print(
+        "  on this desk"
+        if plugin.on
+        else f"  off this desk (turn it on: opentrader plugins enable {plugin.id})"
+    )
     if plugin.synthesized:
         print("  manifest: none; described from what the package declares")
     if plugin.origin == "package":
