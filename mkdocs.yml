@@ -1,0 +1,62 @@
+# The docs site, built from docs/ (the same pages GitHub shows).
+# Preview: uv run --group docs mkdocs serve    Publish: see RELEASING.md
+site_name: opentrader
+site_description: An agent harness for retail traders, paper first.
+site_url: https://sateeshkadiyala.github.io/opentrader/
+repo_url: https://github.com/sateeshkadiyala/opentrader
+repo_name: sateeshkadiyala/opentrader
+edit_uri: edit/main/docs/
+docs_dir: docs
+strict: true
+validation:
+  anchors: warn  # a heading link that moved fails the build, as test_docs does on GitHub
+exclude_docs: |
+  hooks/
+
+nav:
+  - Home: README.md
+  - Getting started: getting-started.md
+  - Brokers and live trading: brokers.md
+  - Risk limits and approvals: risk.md
+  - Options and crypto: options-and-crypto.md
+  - Playbooks, skills and desks: playbooks-and-desks.md
+  - Signals, alerts and notifications: signals.md
+  - The web UI: web-ui.md
+  - Challenges and backtests: results.md
+  - MCP servers: mcp.md
+  - Running it on a server: self-hosting.md
+  - Other commands and choosing a model: reference.md
+  - Writing a connector: writing-a-connector.md
+
+theme:
+  name: material
+  features:
+    - navigation.instant
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      toggle:
+        icon: material/weather-night
+        name: Dark theme
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      toggle:
+        icon: material/weather-sunny
+        name: Light theme
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+hooks:
+  - docs/hooks/repo_links.py

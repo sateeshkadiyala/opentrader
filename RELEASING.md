@@ -23,3 +23,20 @@ published for operators; `opentrader-evals` is not published.
 2. Merge that to main, then tag it: `git tag v0.1.1 && git push origin v0.1.1`.
 3. The release workflow checks the tag matches the code, runs the tests, builds and
    publishes.
+
+## The docs site
+
+The pages in `docs/` are also a website, built with MkDocs (`mkdocs.yml`). Preview it with
+`uv run --group docs mkdocs serve`, then open http://127.0.0.1:8000. The build is strict,
+so a broken link or heading fails it.
+
+To publish it, from an up-to-date main:
+
+1. `uv run --group docs mkdocs gh-deploy` builds the site and pushes it to the `gh-pages`
+   branch.
+2. The first time only: on GitHub, under Settings → Pages, set Source to "Deploy from a
+   branch", with branch `gh-pages` and folder `/ (root)`. The site then appears at
+   https://sateeshkadiyala.github.io/opentrader/.
+
+Run step 1 again whenever the docs change. GitHub copies the branch onto the site with its
+own Actions job, so a publish waits while Actions can't run on the account.

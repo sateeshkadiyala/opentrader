@@ -38,6 +38,7 @@ members = ["packages/*"]
 
 [dependency-groups]
 dev = ["mypy>=1.13", "pytest>=8", "ruff>=0.6"]
+docs = ["mkdocs-material>=9.5"]  # the docs site: uv run --group docs mkdocs serve
 
 [tool.ruff]
 line-length = 100
