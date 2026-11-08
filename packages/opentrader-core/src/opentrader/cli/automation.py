@@ -18,7 +18,6 @@ from typing import Any
 from ..core.models import Side
 from ..core.options import describe_contract
 from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
-from ..desks import Consult
 from ..governance import (
     MarketCalendar,
     OrderGate,
@@ -31,6 +30,7 @@ from ..journal import Journal
 from ..runtime.engine import (
     ToolRun,
 )
+from ..teams import Consult
 from ..triggers import (
     Agent,
     Approvals,
@@ -79,7 +79,7 @@ def _describe(item: InboxItem, now: datetime) -> str:
     if i.legs:
         line += f"\n      {describe_legs(i)}" + (f"; {risk_words(i)}" if risk_words(i) else "")
     where = f"from {item.origin}" + (f", {item.playbook} playbook" if item.playbook else "")
-    where += f", {item.desk} desk" if item.desk else ""
+    where += f", {item.team} team" if item.team else ""
     if item.status == "pending":
         left = int((item.expires_at - now).total_seconds() // 60)
         when = f"expires in {left // 60}h {left % 60:02d}m" if left >= 60 else f"expires in {left}m"
@@ -161,7 +161,7 @@ def _inbox_gate(args: argparse.Namespace, journal: Journal, item: InboxItem) -> 
             f"{args.broker} opened {account}"
         )
     gate.standing = None  # this is the user's own decision, not a rule's
-    gate.desk = item.desk  # the placed order's results count for the desk that proposed it
+    gate.team = item.team  # the placed order's results count for the team that proposed it
     return gate
 
 
@@ -479,8 +479,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     inbox = Inbox(journal, ttl=config.inbox_ttl)
 
     def make_agent(playbook: str | None, model: str | None, origin: str, budget: int) -> Agent:
-        # [signals] desk: a desk handles each signal; its lead's tickets still only queue
-        team = config.signal_desk if origin.startswith("signal:") else None
+        # [signals] team: a team handles each signal; its lead's tickets still only queue
+        team = config.signal_team if origin.startswith("signal:") else None
         desk = build_desk(
             model=args.model or model,
             playbook_name=playbook,
@@ -496,13 +496,13 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
             source=origin,
             on_event=progress,
             reviewer_model=args.reviewer,
-            desk_name=team,
+            team_name=team,
         )
         if desk.gate is None:
             raise SetupError("no broker or market data; orders can't be proposed")
         stamp = _stamp()
-        with_desk = f" with the {team} desk" if team else ""
-        print(f"{stamp}  {origin}: asking {desk.model}{with_desk}", flush=True)
+        with_team = f" with the {team} team" if team else ""
+        print(f"{stamp}  {origin}: asking {desk.model}{with_team}", flush=True)
         return Agent(desk.engine, desk.session)
 
     feeds = open_feeds(config)

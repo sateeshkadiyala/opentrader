@@ -33,7 +33,6 @@ from ..core.models import OrderIntent, OrderStatus, Side
 from ..core.options import resolve_instrument
 from ..core.paths import MODES_APPLY, home
 from ..core.ports import BrokerPort, MarketDataPort
-from ..desks import load_desks
 from ..governance import (
     OrderGate,
     RiskLimits,
@@ -45,6 +44,7 @@ from ..governance.usage import (
 )
 from ..journal import Journal
 from ..playbooks import load_library
+from ..teams import load_teams
 from ..triggers import (
     AutomationConfig,
     Inbox,
@@ -187,7 +187,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         return build_desk(
             model=chat.model or args.model,
             playbook_name=chat.playbook,
-            desk_name=chat.desk_name,
+            team_name=chat.team_name,
             data_ref=args.data,
             data_dir=args.data_dir,
             paper_state=_path(args.paper_state),
@@ -334,16 +334,16 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
     models += [summary.model for summary in store.list() if summary.model]
     lib = load_library(home())
-    teams = load_desks(home())
+    teams = load_teams(home())
 
-    def chat_model(model: str | None, playbook: str | None, desk: str | None = None) -> str:
+    def chat_model(model: str | None, playbook: str | None, team: str | None = None) -> str:
         """The model a chat's next reply goes to, as `build_desk` picks it."""
-        team = teams.desks.get(desk) if desk else None
-        book = lib.playbooks.get(playbook or (team.playbook if team else None) or "")
+        config = teams.teams.get(team) if team else None
+        book = lib.playbooks.get(playbook or (config.playbook if config else None) or "")
         return (
             model
             or args.model
-            or (team.model if team is not None else None)
+            or (config.model if config is not None else None)
             or (book.model if book is not None else None)
             or os.environ.get("OPENTRADER_MODEL")
             or DEFAULT_MODEL
@@ -429,7 +429,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         store=store,
         model=args.model,
         playbook=args.playbook,
-        desk=args.desk,
+        team=args.team,
         resolve_model=chat_model,
     )
 
@@ -490,7 +490,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         close=close,
         models=list(dict.fromkeys(models)),
         playbooks=sorted(lib.playbooks),
-        desks=sorted(teams.desks),
+        teams=sorted(teams.teams),
         runner=runner,
         backtest=backtest,
         backtests=backtests,

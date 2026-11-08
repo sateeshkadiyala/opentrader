@@ -216,9 +216,9 @@ class ResultPages(AppBase):
                     ],
                 )
             )
-        desks = results.by_desk()
-        if any(name is not None for name in desks):
-            parts.append("<h2>By desk</h2>")
+        teams = results.by_team()
+        if any(name is not None for name in teams):
+            parts.append("<h2>By team</h2>")
             parts.append(
                 _table(
                     ["Desk", "Trades", "Win rate", "P&L"],
@@ -229,7 +229,7 @@ class ResultPages(AppBase):
                             f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
                             _signed(g.pnl),
                         ]
-                        for name, g in sorted(desks.items(), key=lambda kv: kv[0] or "")
+                        for name, g in sorted(teams.items(), key=lambda kv: kv[0] or "")
                     ],
                 )
             )

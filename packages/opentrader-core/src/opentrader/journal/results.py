@@ -1,9 +1,9 @@
-"""Trading results from the journal: closed trades, win rate and P&L, by playbook and desk.
+"""Trading results from the journal: closed trades, win rate and P&L, by playbook and team.
 
 Every fill the order gate saw is in the journal with its order, so results need no broker
 call. Buys open lots and sells close them first in, first out, per account and symbol. A sell
 with no lot to close (shares bought before opentrader, say) is counted but not scored. A
-trade belongs to the playbook (and desk) of the ticket that bought it, and when that buy carried a
+trade belongs to the playbook (and team) of the ticket that bought it, and when that buy carried a
 stop-loss its result is also given in R: the P&L divided by what the stop put at risk.
 `review_summary` says what the reviewer flagged and how the flagged trades went.
 
@@ -53,7 +53,7 @@ class Trade:
     short: bool = False  # sold first (a written option), bought back later
     fees: Decimal = ZERO  # commissions paid on both fills (backtests; the journal has none)
     ticket_id: str | None = None  # the ticket that opened it
-    desk: str | None = None  # the desk whose lead proposed the opening ticket
+    team: str | None = None  # the team whose lead proposed the opening ticket
 
     @property
     def pnl(self) -> Decimal:
@@ -75,7 +75,7 @@ class OpenLot:
     price: Decimal
     opened_at: datetime
     playbook: str | None
-    desk: str | None = None
+    team: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,11 +138,11 @@ class Results:
             groups[t.playbook].append(t)
         return {name: summarize(ts) for name, ts in groups.items()}
 
-    def by_desk(self) -> dict[str | None, Summary]:
-        """Per desk, as `by_playbook` is per playbook; None: trades opened without a desk."""
+    def by_team(self) -> dict[str | None, Summary]:
+        """Per team, as `by_playbook` is per playbook; None: trades opened without a team."""
         groups: dict[str | None, list[Trade]] = defaultdict(list)
         for t in self.trades:
-            groups[t.desk].append(t)
+            groups[t.team].append(t)
         return {name: summarize(ts) for name, ts in groups.items()}
 
     def by_symbol(self) -> dict[str, Summary]:
@@ -170,7 +170,7 @@ class _Lot:
     multiplier: int = 1
     short: bool = False
     ticket_id: str | None = None
-    desk: str | None = None
+    team: str | None = None
     spread: bool = False  # opened as a leg of a spread
 
 
@@ -243,7 +243,8 @@ def trade_results(
         orders[event.order_id or ""] = event.payload["order"]
     proposals = journal.events(kind="proposal", account_ref=account_ref)
     playbooks = {e.ticket_id: e.payload.get("playbook") for e in proposals}
-    desks = {e.ticket_id: e.payload.get("desk") for e in proposals}
+    # "desk" is what journals written before teams were renamed call it
+    teams = {e.ticket_id: e.payload.get("team") or e.payload.get("desk") for e in proposals}
 
     lots: dict[tuple[str, str], deque[_Lot]] = defaultdict(deque)
     held: dict[tuple[str, str], Decimal] = defaultdict(Decimal)  # before book_since, signed
@@ -288,7 +289,7 @@ def trade_results(
                     multiplier=mult,
                     short=lot.short,
                     ticket_id=lot.ticket_id,
-                    desk=lot.desk,
+                    team=lot.team,
                 )
             )
             lot.quantity -= used
@@ -312,7 +313,7 @@ def trade_results(
                     mult,
                     short=not buying,
                     ticket_id=fill.ticket_id,
-                    desk=desks.get(fill.ticket_id),
+                    team=teams.get(fill.ticket_id),
                     spread=spread,
                 )
             )
@@ -333,7 +334,7 @@ def trade_results(
             lot.price,
             lot.opened_at,
             lot.playbook,
-            lot.desk,
+            lot.team,
         )
         for (acct, sym), book in lots.items()
         for lot in book

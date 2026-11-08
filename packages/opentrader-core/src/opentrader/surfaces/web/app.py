@@ -388,7 +388,7 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
                 self.models,
                 self.playbooks,
                 _chat_items(chats, self.chat, here, sheet=True) + _more_chats(older, len(chats)),
-                self.desks,
+                self.teams,
             )
         live = path in ("/", "/inbox", "/activity", "/settings/mcp")
         loop = self.runner.state() if self.runner is not None else None
@@ -498,8 +498,8 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
                 playbook = form.get("playbook") or None
                 if playbook is not None and playbook not in self.playbooks:
                     return _back(back, "That playbook isn't installed.")
-                desk = form.get("desk") or None
-                if desk is not None and desk not in self.desks:
-                    return _back(back, "That desk isn't installed.")
-                return _back(back, chat.configure(form.get("model"), playbook, desk))
+                team = form.get("team") or None
+                if team is not None and team not in self.teams:
+                    return _back(back, "That team isn't installed.")
+                return _back(back, chat.configure(form.get("model"), playbook, team))
         return Response(404, _page("Not found", "<p>No such action.</p>"))

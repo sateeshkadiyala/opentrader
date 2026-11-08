@@ -60,10 +60,18 @@ from .common import (
     open_connectors,
 )
 
+# a specialist's answer; "desk_consult" is what journals wrote before teams were renamed
+CONSULT_EVENTS = ("team_consult", "desk_consult")
+
+
+def _team(p: dict[str, Any]) -> str | None:
+    """The team on an event; older journals call it "desk"."""
+    return p.get("team") or p.get("desk")
+
 
 def consult_words(p: dict[str, Any]) -> str:
-    """A `desk_consult` event in words: who was asked what, and what they said."""
-    who = f"the {p.get('role', '?')} on {p.get('model', '?')} ({p.get('desk', '?')} desk)"
+    """A `team_consult` event in words: who was asked what, and what they said."""
+    who = f"the {p.get('role', '?')} on {p.get('model', '?')} ({_team(p) or '?'} team)"
     question = textwrap.shorten(str(p.get("question") or ""), 160, placeholder="…")
     tools = p.get("tools") or []
     how = []
@@ -108,8 +116,8 @@ def summarize(event: JournalEvent) -> str:
         i = p["intent"]
         how = f"limit {i['limit_price']}" if i.get("limit_price") else i["order_type"]
         why = f" ({i['rationale']})" if i.get("rationale") else ""
-        desk = f" by the {p['desk']} desk" if p.get("desk") else ""
-        return f"{i['side']} {i['quantity']} {i['instrument']['symbol']} {how}{_from(i)}{desk}{why}"
+        team = f" by the {_team(p)} team" if _team(p) else ""
+        return f"{i['side']} {i['quantity']} {i['instrument']['symbol']} {how}{_from(i)}{team}{why}"
     if event.kind == "risk_check":
         failed = [f"{c['name']}: {c['detail']}" for c in p["checks"] if not c["passed"]]
         return "passed" if p["passed"] else "blocked: " + "; ".join(failed)
@@ -137,7 +145,7 @@ def summarize(event: JournalEvent) -> str:
     if event.kind == "ui_logout":
         n = p.get("sessions", 0)
         return f"ui signed out everywhere from {p.get('ip')} ({n} session{'s' * (n != 1)})"
-    if event.kind == "desk_consult":
+    if event.kind in CONSULT_EVENTS:
         return consult_words(p)
     if event.kind == "fill":
         return f"{p['quantity']} at {p['price']}"
@@ -185,7 +193,7 @@ def summarize(event: JournalEvent) -> str:
         return f"{p.get('job', '?')} ran" + (f": tickets {tickets}" if tickets else ", no order")
     if event.kind == "session_start":
         book = f", {p['playbook']} playbook" if p.get("playbook") else ""
-        book += f", {p['desk']} desk" if p.get("desk") else ""
+        book += f", {_team(p)} team" if _team(p) else ""
         return f"{p.get('source', '?')} session on {p.get('model', '?')}{book}"
     if event.kind == "equity_snapshot":
         return f"equity {p.get('equity')}"
@@ -334,10 +342,10 @@ def show_report(
             rate = f"{g.win_rate:.0f}% won" if g.win_rate is not None else ""
             noun = "trade " if g.trades == 1 else "trades"
             print(f"  {name or '(none)':<12} {g.trades:>4} {noun}  {rate:>8}  {_signed(g.pnl)}")
-    desks = results.by_desk()
-    if any(name is not None for name in desks):
-        print("by desk")
-        for name, g in sorted(desks.items(), key=lambda kv: kv[0] or ""):
+    teams = results.by_team()
+    if any(name is not None for name in teams):
+        print("by team")
+        for name, g in sorted(teams.items(), key=lambda kv: kv[0] or ""):
             rate = f"{g.win_rate:.0f}% won" if g.win_rate is not None else ""
             noun = "trade " if g.trades == 1 else "trades"
             print(f"  {name or '(none)':<12} {g.trades:>4} {noun}  {rate:>8}  {_signed(g.pnl)}")

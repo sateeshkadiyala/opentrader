@@ -38,11 +38,11 @@ from opentrader.core.spreads import (
     pair_shorts,
     shape_of,
 )
-from opentrader.desks.loader import ORDER_TOOLS, READ_ONLY_TOOLS
 from opentrader.governance import OrderGate, RiskContext, RiskEngine, RiskLimits
 from opentrader.governance.tools import GATE_APPROVED, spread_intent, trade_tools
 from opentrader.journal import Journal, trade_results
 from opentrader.surfaces.chat import order_card
+from opentrader.teams.loader import ORDER_TOOLS, READ_ONLY_TOOLS
 from opentrader.triggers import Inbox
 
 D = Decimal

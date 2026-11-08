@@ -7,7 +7,7 @@ sees the user, the lead's history or another role's tools, and has no tool that 
 changes or cancels an order: the lead alone proposes, and every order still goes through
 `OrderGate.propose`.
 
-Limits, so a desk can't run away:
+Limits, so a team can't run away:
 - at most `max_per_turn` consults per lead turn (one user message, or one signal);
 - at most `max_steps` model steps per consult;
 - a timeout per consult, checked before each model call and each tool run, and bounding
@@ -34,7 +34,7 @@ from ..governance.usage import on_surface
 from ..models.gateway import AssistantTurn, ModelGateway
 from ..runtime.engine import Engine, EventHandler, Session, TierPolicy, ToolRun
 from ..tools.registry import Tier, ToolRegistry, tool
-from .loader import READ_ONLY_TOOLS, DeskConfig, Role
+from .loader import READ_ONLY_TOOLS, Role, TeamConfig
 
 MAX_CONSULTS_PER_TURN = 4
 MAX_CONSULT_STEPS = 6
@@ -52,9 +52,9 @@ class ConsultError(Exception):
 
 @dataclass(frozen=True)
 class Consult:
-    """One consult, for the journal (`desk_consult`) and the chat's folded card."""
+    """One consult, for the journal (`team_consult`) and the chat's folded card."""
 
-    desk: str
+    team: str
     role: str
     model: str
     question: str
@@ -66,7 +66,7 @@ class Consult:
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "desk": self.desk,
+            "team": self.team,
             "role": self.role,
             "model": self.model,
             "question": _cut(self.question, SHORT),
@@ -78,10 +78,10 @@ class Consult:
         }
 
 
-def specialist_prompt(desk: DeskConfig, role: Role, tools: list[str], skills: str = "") -> str:
+def specialist_prompt(team: TeamConfig, role: Role, tools: list[str], skills: str = "") -> str:
     have = ", ".join(tools) if tools else "none; answer from what the question tells you"
     parts = [
-        f"You are the {role.name} on the {desk.name} desk: a specialist the desk's lead "
+        f"You are the {role.name} on the {team.name} team: a specialist the team's lead "
         f"trader consults. {role.instructions}",
         "You answer the lead trader's question, not the user. You cannot place, change or "
         "cancel orders, and you cannot consult anyone else: the lead decides, and proposes "
@@ -96,12 +96,12 @@ def specialist_prompt(desk: DeskConfig, role: Role, tools: list[str], skills: st
     return "\n\n".join(parts)
 
 
-def lead_prompt(desk: DeskConfig, lead_model: str, max_per_turn: int) -> str:
-    """The desk's part of the lead's system prompt: who it can ask, and how to read them."""
-    lines = [f"- {r.tool_name} ({r.model or lead_model}): {r.summary()}" for r in desk.roles]
+def lead_prompt(team: TeamConfig, lead_model: str, max_per_turn: int) -> str:
+    """The team's part of the lead's system prompt: who it can ask, and how to read them."""
+    lines = [f"- {r.tool_name} ({r.model or lead_model}): {r.summary()}" for r in team.roles]
     return (
-        f"Desk: {desk.name}. {desk.description}\n\n"
-        "You are the desk's lead trader. Before you decide, you can consult these "
+        f"Team: {team.name}. {team.description}\n\n"
+        "You are the team's lead trader. Before you decide, you can consult these "
         "specialists; each tool asks one of them one question and returns their answer:\n"
         + "\n".join(lines)
         + f"\n\nAsk when their view would change your decision, at most {max_per_turn} times "
@@ -113,14 +113,14 @@ def lead_prompt(desk: DeskConfig, lead_model: str, max_per_turn: int) -> str:
 
 
 class Consults:
-    """The desk's `ask_<role>` tools for one session. `tools` is the session's registry, which
+    """The team's `ask_<role>` tools for one session. `tools` is the session's registry, which
     each role's own registry is cut from; `session` is the lead's, set once it exists, whose
     token count the specialists add to. `on_event` gets a `consult` event per consult and a
     `consult_step` event per specialist step (so the web chat's Stop reaches a consult)."""
 
     def __init__(
         self,
-        desk: DeskConfig,
+        team: TeamConfig,
         gateway: ModelGateway,
         tools: ToolRegistry,
         lead_model: str,
@@ -132,7 +132,7 @@ class Consults:
         max_steps: int = MAX_CONSULT_STEPS,
         timeout: float | None = None,
     ) -> None:
-        self.desk = desk
+        self.team = team
         self.gateway = gateway
         self.lead_model = lead_model
         self.token_budget = token_budget
@@ -142,7 +142,7 @@ class Consults:
         self.session: Session | None = None
         self._emit = on_event or (lambda kind, data: None)
         self._skills = skills
-        self._registries = {r.name: role_registry(tools, r) for r in desk.roles}
+        self._registries = {r.name: role_registry(tools, r) for r in team.roles}
         self._lock = threading.Lock()
         self._late = 0  # tokens of calls that answered late, before `session` was set
         self._turn: int | None = None
@@ -160,7 +160,7 @@ class Consults:
         return self._registries[name].names()
 
     def tools(self) -> list[Callable[..., Any]]:
-        return [self._tool(role) for role in self.desk.roles]
+        return [self._tool(role) for role in self.team.roles]
 
     def _tool(self, role: Role) -> Callable[..., Any]:
         def ask(question: str) -> dict:
@@ -168,7 +168,7 @@ class Consults:
 
         ask.__name__ = ask.__qualname__ = role.tool_name
         ask.__doc__ = (
-            f"Ask the desk's {role.name} ({self.model_for(role)}): {role.summary()}\n\n"
+            f"Ask the team's {role.name} ({self.model_for(role)}): {role.summary()}\n\n"
             "    Args:\n"
             "        question: One question, with the symbols, prices and plan it needs; "
             "the specialist doesn't see this conversation.\n"
@@ -177,9 +177,9 @@ class Consults:
 
     # -- one consult -------------------------------------------------------------------
     def consult(self, name: str, question: str) -> dict:
-        role = self.desk.role(name)
+        role = self.team.role(name)
         if role is None:
-            raise ConsultError(f"the {self.desk.name} desk has no {name}")
+            raise ConsultError(f"the {self.team.name} team has no {name}")
         question = str(question or "").strip()[:MAX_QUESTION]
         if not question:
             raise ConsultError("ask a question")
@@ -189,13 +189,13 @@ class Consults:
             self._late = 0
         self._count_turn(lead)
         if self.token_budget and lead.tokens_used >= self.token_budget:
-            raise ConsultError("the session's token budget is used up; answer without the desk")
+            raise ConsultError("the session's token budget is used up; answer without the team")
         model = self.model_for(role)
         registry = self._registries[role.name]
         base = lead.tokens_used  # a late call can add to the lead's count meanwhile
         sub = Session(
             model=model,
-            system_prompt=specialist_prompt(self.desk, role, registry.names(), self._skills),
+            system_prompt=specialist_prompt(self.team, role, registry.names(), self._skills),
             tokens_used=base,  # the session's budget is shared
         )
         used: list[str] = []
@@ -214,7 +214,7 @@ class Consults:
 
         engine = Engine(
             _Deadline(
-                on_surface(self.gateway, f"desk:{role.name}"), deadline, limit, self._add_late
+                on_surface(self.gateway, f"team:{role.name}"), deadline, limit, self._add_late
             ),
             registry,
             TierPolicy(),  # no approver: a trade tool, were one ever here, is refused
@@ -242,7 +242,7 @@ class Consults:
             spent = max(sub.tokens_used - base, 0)
             lead.tokens_used += spent
         record = Consult(
-            self.desk.name,
+            self.team.name,
             role.name,
             model,
             question,
@@ -272,7 +272,7 @@ class Consults:
             if self._count >= self.max_per_turn:
                 raise ConsultError(
                     f"this message already used its {self.max_per_turn} consults; decide with "
-                    "what the desk has said"
+                    "what the team has said"
                 )
             self._count += 1
 
@@ -311,7 +311,7 @@ def explain(exc: BaseException, model: str, timeout: float) -> str:
 
     if isinstance(exc, TimeoutError):
         return f"it didn't answer within {timeout:g} seconds"
-    text = explain_error(exc, model, instead="change the role's model in the desk file")
+    text = explain_error(exc, model, instead="change the role's model in the team file")
     return shorten(redact(text), 240)
 
 

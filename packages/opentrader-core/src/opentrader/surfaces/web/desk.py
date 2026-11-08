@@ -778,7 +778,7 @@ class DeskPages(AppBase):
             "otherwise.</p>",
             f'<ol class="steps">{"".join(items)}</ol>',
             "<h2>Then</h2><ul>"
-            "<li>Pick a playbook or a desk in the chat's model menu: a persona with tighter "
+            "<li>Pick a playbook or a team in the chat's model menu: a persona with tighter "
             "limits, or a lead trader with specialists.</li>"
             '<li>Send trade calls from TradingView, Telegram or Discord in <a href="'
             '/settings/automation">Settings → Signal sources</a>; they wait in the Inbox.</li>'

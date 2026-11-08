@@ -95,7 +95,7 @@ def _skill(part: Part) -> list[Permission]:
     return [Permission("knowhow", "Adds know-how the agent can read when it needs it")]
 
 
-def _desk(part: Part) -> list[Permission]:
+def _team(part: Part) -> list[Permission]:
     models = part.detail.get("models", ())
     roles = part.detail.get("roles", ())
     words = f"Runs {len(roles)} specialist agent{'s' if len(roles) != 1 else ''}"
@@ -135,7 +135,7 @@ for _kind in (
     PartKind("connector", "Connector", "connectors", True, _connector),
     PartKind("playbook", "Playbook", "playbooks", False, _playbook),
     PartKind("skill", "Skill", "skills", False, _skill),
-    PartKind("desk", "Desk", "desks", False, _desk),
+    PartKind("team", "Team", "teams", False, _team),
     PartKind("mcp_server", "MCP server", "MCP servers", True, _mcp_server),
 ):
     register_kind(_kind)

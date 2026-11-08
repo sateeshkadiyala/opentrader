@@ -9,7 +9,7 @@ paper trade.
 | [Brokers and live trading](brokers.md) | Alpaca, Interactive Brokers, Charles Schwab, connecting accounts, turning on live trading |
 | [Risk limits and approvals](risk.md) | risk.toml, the reviewer model, standing approval rules |
 | [Options and crypto](options-and-crypto.md) | Option orders, expiry, spreads, crypto pairs and stops |
-| [Playbooks, skills and desks](playbooks-and-desks.md) | Personas with tighter limits, skills, sharing packs, teams of agents |
+| [Playbooks, skills and teams](playbooks-and-teams.md) | Personas with tighter limits, skills, sharing packs, teams of agents |
 | [Signals, alerts and notifications](signals.md) | The signal loop and inbox, TradingView, Telegram and Discord groups, notifications |
 | [The web UI](web-ui.md) | `opentrader ui`: chat, charts, the desk, the journal and settings |
 | [Challenges and backtests](results.md) | Paper challenges and backtesting |

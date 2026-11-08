@@ -162,7 +162,7 @@ class Engine:
         runs: list[ToolRun] = []
         nudged = False
         # sent with the next call only, never kept: in the history it would look like a new
-        # user message, so trimming could drop the real question and a desk's consult cap
+        # user message, so trimming could drop the real question and a team's consult cap
         # would start a new turn
         nudge: list[dict[str, Any]] = []
         for step in range(1, self.max_steps + 1):

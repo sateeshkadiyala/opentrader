@@ -85,9 +85,9 @@ def results_tools(
             ],
             "sells_without_a_recorded_buy": results.unmatched_sells,
         }
-        desks = results.by_desk()
-        if any(name is not None for name in desks):
-            out["by_desk"] = {name or "none": summary_json(s) for name, s in desks.items()}
+        teams = results.by_team()
+        if any(name is not None for name in teams):
+            out["by_team"] = {name or "none": summary_json(s) for name, s in teams.items()}
         return out
 
     @tool(Tier.READ)

@@ -24,7 +24,7 @@ from ..runtime.engine import (
 )
 from .accounts import MCP_PRESETS, _pass_interval, _whole_number
 from .alerts import _listen_address
-from .common import DEFAULT_BROKER, DEFAULT_MODEL, DESK_HELP, REVIEWER_HELP, automation_path
+from .common import DEFAULT_BROKER, DEFAULT_MODEL, REVIEWER_HELP, TEAM_HELP, automation_path
 from .results import _backtest_money, _day, _percent
 
 
@@ -59,9 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
     chat_cmd.add_argument(
         "--playbook",
         default=os.environ.get("OPENTRADER_PLAYBOOK") or None,
-        help="a desk persona with its own skills and tighter limits (env OPENTRADER_PLAYBOOK)",
+        help="a persona with its own skills and tighter limits (env OPENTRADER_PLAYBOOK)",
     )
-    chat_cmd.add_argument("--desk", help=DESK_HELP)
+    chat_cmd.add_argument("--team", "--desk", dest="team", help=TEAM_HELP)
     chat_cmd.add_argument(
         "--data",
         default=os.environ.get("OPENTRADER_DATA") or None,
@@ -184,15 +184,17 @@ def build_parser() -> argparse.ArgumentParser:
     live_off = live_sub.add_parser("disable", help="turn live trading off for one account")
     live_off.add_argument("ref")
 
-    sub.add_parser("playbooks", help="list installed playbooks (desk personas)")
+    sub.add_parser("playbooks", help="list installed playbooks (trading personas)")
     sub.add_parser("skills", help="list installed skills")
-    pack_cmd = sub.add_parser("pack", help="share playbooks, skills and desks as a .zip")
+    pack_cmd = sub.add_parser("pack", help="share playbooks, skills and teams as a .zip")
     pack_sub = pack_cmd.add_subparsers(dest="pack_command")
     pack_export = pack_sub.add_parser("export", help="write installed items into a pack")
     pack_export.add_argument("name", help="the pack's name, such as my-swing")
     pack_export.add_argument("--playbook", action="append", help="a playbook (repeatable)")
     pack_export.add_argument("--skill", action="append", help="a skill (repeatable)")
-    pack_export.add_argument("--desk", action="append", help="a desk (repeatable)")
+    pack_export.add_argument(
+        "--team", "--desk", dest="team", action="append", help="a team (repeatable)"
+    )
     pack_export.add_argument("--description", help="one line on what it's for")
     pack_export.add_argument("-o", "--output", help="the .zip to write (default NAME.zip)")
     pack_export.add_argument("--force", action="store_true", help="write over the file")
@@ -209,7 +211,11 @@ def build_parser() -> argparse.ArgumentParser:
     pack_sub.add_parser("list", help="installed packs")
     pack_remove = pack_sub.add_parser("remove", help="take out what a pack installed")
     pack_remove.add_argument("name")
-    sub.add_parser("desks", help="list desks: a lead trader and the specialists it can ask")
+    sub.add_parser(
+        "teams",
+        aliases=["desks"],
+        help="list teams: a lead trader and the specialists it can ask",
+    )
     plugins_cmd = sub.add_parser(
         "plugins", help="what's installed, which plugin brought it, and what it can do"
     )
@@ -240,7 +246,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip the model calls, the reviewer's too (they cost a few tokens)",
     )
     doctor_cmd.add_argument("--reviewer", metavar="MODEL", help="reviewer model to test")
-    doctor_cmd.add_argument("--desk", help="also check this desk and each of its roles' models")
+    doctor_cmd.add_argument(
+        "--team",
+        "--desk",
+        dest="team",
+        help="also check this team and each of its roles' models",
+    )
     doctor_cmd.add_argument(
         "--config", default=str(automation_path()), help="automation TOML, for [[notify]]"
     )
@@ -375,7 +386,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--model", help="model for the chat pane (default: as for `opentrader chat`)"
     )
     ui_cmd.add_argument("--playbook", default=os.environ.get("OPENTRADER_PLAYBOOK") or None)
-    ui_cmd.add_argument("--desk", help="the chat pane's desk (pick another in the chat)")
+    ui_cmd.add_argument(
+        "--team", "--desk", dest="team", help="the chat pane's team (pick another in the chat)"
+    )
     ui_cmd.add_argument(
         "--token-budget",
         type=_whole_number,

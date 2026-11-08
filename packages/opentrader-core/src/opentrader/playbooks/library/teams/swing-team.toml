@@ -1,5 +1,5 @@
-# The built-in desk: the swing playbook's lead trader, with a researcher and a risk manager.
-# Copy it to ~/.opentrader/desks/swing-desk.toml to change it; yours replaces this one.
+# The built-in team: the swing playbook's lead trader, with a researcher and a risk manager.
+# Copy it to ~/.opentrader/teams/swing-team.toml to change it; yours replaces this one.
 description = "Swing trades with a researcher for the chart and a risk manager for the book"
 playbook = "swing"
 # model = "anthropic:claude-sonnet-5-5"   # the lead's model; leave out to use the session's
@@ -27,11 +27,11 @@ tools = [
 [roles.risk]
 description = "The account, open positions and orders, and how much a new trade may risk"
 instructions = """
-You are the desk's risk manager. Read the account, the open positions and orders, and the
+You are the team's risk manager. Read the account, the open positions and orders, and the
 risk limits, and say how big a new position may be: shares at the planned entry and stop,
 dollars at risk and the share of equity. Flag a trade that would crowd the book (the same
 sector or symbol as a holding, too many open positions) or break a limit, and how the
-desk's recent results went when it matters."""
+team's recent results went when it matters."""
 tools = [
     "get_account",
     "get_positions",

@@ -204,10 +204,10 @@ class MarketPages(AppBase):
         if accounts:
             out.append("<p>This desk's accounts:</p>" + accounts)
         kinds = {p.kind for p in item.parts}
-        if kinds & {"playbook", "skill", "desk"}:
+        if kinds & {"playbook", "skill", "team"}:
             out.append(
-                "<p>Use its playbooks and desks from the chat's picker, or with "
-                "<code>opentrader chat --playbook NAME</code> and <code>--desk NAME</code>. "
+                "<p>Use its playbooks and teams from the chat's picker, or with "
+                "<code>opentrader chat --playbook NAME</code> and <code>--team NAME</code>. "
                 'Manage them on <a href="/settings/library">Playbooks, skills and packs</a>.</p>'
             )
         if "mcp_server" in kinds:

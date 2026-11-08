@@ -16,7 +16,6 @@ from ..connectors import (
 )
 from ..core.models import Instrument
 from ..core.paths import MODES_APPLY, home
-from ..desks import DeskConfig, DeskError
 from ..governance import (
     MarketCalendar,
     Reviewer,
@@ -31,6 +30,7 @@ from ..governance.usage import (
 from ..journal import Journal
 from ..models.gateway import AisuiteGateway
 from ..playbooks import Playbook, load_library
+from ..teams import TeamConfig, TeamError
 from ..tools import Tier, ToolRegistry, tool
 from ..triggers import (
     AutomationConfig,
@@ -41,9 +41,9 @@ from .common import (
     DEFAULT_MODEL,
     _path,
     connector_registry,
-    desk_library,
     halt_path,
     open_connectors,
+    team_library,
 )
 from .risk import _money
 
@@ -137,13 +137,13 @@ def _doctor_reviewer(
         check.ok(f"reviewer {model} answered with a verdict{took}")
 
 
-def _doctor_desk(
-    team: DeskConfig, lead: str, check: Checkup, skip_model: bool, gateway: Any = None
+def _doctor_team(
+    team: TeamConfig, lead: str, check: Checkup, skip_model: bool, gateway: Any = None
 ) -> None:
-    """A desk's file, its playbook, and one call to each role's model (each model once)."""
-    check.note(f"desk {team.name} ({team.source}): lead on {lead}")
+    """A team's file, its playbook, and one call to each role's model (each model once)."""
+    check.note(f"team {team.name} ({team.source}): lead on {lead}")
     if team.playbook and team.playbook not in load_library(home()).playbooks:
-        check.fail(f"desk {team.name} uses playbook {team.playbook}, which isn't installed")
+        check.fail(f"team {team.name} uses playbook {team.playbook}, which isn't installed")
     checked = {lead}
     for role in team.roles:
         model = role.model or lead
@@ -413,14 +413,14 @@ def doctor(
     paper_state: str | None = None,
     check: Checkup | None = None,
     reviewer_model: str | None = None,
-    desk_name: str | None = None,
+    team_name: str | None = None,
     automation: str | None = None,
     server: UiServer | None = None,
 ) -> int:
     """Check every piece a chat needs, with real calls, before money depends on it. The
     web UI passes a quiet `check` and reads its lines. `reviewer_model` is `--reviewer`'s
-    model, in place of risk.toml's [reviewer] one. `desk_name` (`--desk`) also checks the
-    desk's file and each of its roles' models. `automation` (`--config`) is the file whose
+    model, in place of risk.toml's [reviewer] one. `team_name` (`--team`) also checks the
+    team's file and each of its roles' models. `automation` (`--config`) is the file whose
     [[notify]] destinations are checked, without sending them anything. `server` is how
     `opentrader ui` is run; on your own server (remote mode, or once a login is set up) the
     login, TLS certificate, public URL and file permissions are checked too."""
@@ -489,19 +489,19 @@ def doctor(
         check.fail("no market data; quotes and trading would be off")
 
     team = None
-    if desk_name:
+    if team_name:
         try:
-            team = desk_library().get(desk_name)
-        except DeskError as exc:
+            team = team_library().get(team_name)
+        except TeamError as exc:
             check.fail(str(exc))
     playbook: Playbook | None = None
     if team is not None and team.playbook:
-        # the desk's playbook sets the model and tightens the reviewer, as in `chat --desk`
-        playbook = load_library(home()).playbooks.get(team.playbook)  # _doctor_desk: missing
+        # the team's playbook sets the model and tightens the reviewer, as in `chat --team`
+        playbook = load_library(home()).playbooks.get(team.playbook)  # _doctor_team: missing
         try:
             limits = limits.tightened(playbook.risk) if playbook is not None else limits
         except ValueError as exc:
-            check.fail(f"desk {team.name}'s playbook {team.playbook}: {exc}")
+            check.fail(f"team {team.name}'s playbook {team.playbook}: {exc}")
     model = (
         model
         or (team.model if team is not None else None)
@@ -524,7 +524,7 @@ def doctor(
         check.note(f"model {model}")
         _doctor_model(model, check, gateway)
     if team is not None:
-        _doctor_desk(team, model, check, skip_model, gateway)
+        _doctor_team(team, model, check, skip_model, gateway)
     reviewer = reviewer_model or limits.reviewer_model
     if reviewer and skip_model:
         check.note(f"reviewer {reviewer}: skipped")

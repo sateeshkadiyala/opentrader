@@ -12,7 +12,6 @@ from pathlib import Path
 from .. import __version__
 from ..backtest.tools import backtest_tools
 from ..core.ports import BrokerPort, MarketDataPort
-from ..desks import Consults, DeskConfig, DeskError, lead_prompt
 from ..governance import (
     GATE_APPROVED,
     OrderGate,
@@ -41,6 +40,7 @@ from ..runtime.engine import (
     TierPolicy,
 )
 from ..surfaces.chat import explain_error, missing_key
+from ..teams import Consults, TeamConfig, TeamError, lead_prompt
 from ..tools import ToolSpec
 from ..triggers import (
     Inbox,
@@ -54,7 +54,6 @@ from .common import (
     ask_approval,
     ask_ticket,
     build_registry,
-    desk_library,
     halt_path,
     journaling,
     library,
@@ -62,6 +61,7 @@ from .common import (
     open_connectors,
     render,
     show_auto_approval,
+    team_library,
 )
 
 
@@ -77,7 +77,7 @@ class Desk:
     data: MarketDataPort | None
     broker: BrokerPort | None
     standing: StandingRules | None
-    team: DeskConfig | None = None  # `--desk`: the specialists the lead can consult
+    team: TeamConfig | None = None  # `--team`: the specialists the lead can consult
 
 
 def build_desk(
@@ -99,22 +99,22 @@ def build_desk(
     approver: Callable[[ToolSpec, ToolCall], bool] = ask_approval,
     on_auto_approve: Callable[[Ticket, StandingRule], None] = show_auto_approval,
     reviewer_model: str | None = None,
-    desk_name: str | None = None,
+    team_name: str | None = None,
 ) -> Desk:
     """A chat session, or with `queue` an unattended one whose tickets go to the inbox.
     `reviewer_model` (`--reviewer`) asks that model about each ticket in place of the one in
-    risk.toml's [reviewer]; the mode still comes from risk.toml. `desk_name` (`--desk`) gives
-    the lead an ask_<role> tool per specialist; the desk's playbook and model apply unless
+    risk.toml's [reviewer]; the mode still comes from risk.toml. `team_name` (`--team`) gives
+    the lead an ask_<role> tool per specialist; the team's playbook and model apply unless
     the session names its own."""
     try:
         limits = RiskLimits.load(Path(risk_config) if risk_config else None)
     except (ValueError, OSError) as exc:
         raise SetupError(f"risk settings in {risk_config}: {exc}") from None
-    team: DeskConfig | None = None
-    if desk_name:
+    team: TeamConfig | None = None
+    if team_name:
         try:
-            team = desk_library().get(desk_name)
-        except DeskError as exc:
+            team = team_library().get(team_name)
+        except TeamError as exc:
             raise SetupError(str(exc)) from None
         playbook_name = playbook_name or team.playbook
     lib = library()
@@ -150,7 +150,7 @@ def build_desk(
             "playbook": playbook_name,
             "limits": described,
             "source": source,
-            **({"desk": desk_name} if team else {}),
+            **({"team": team_name} if team else {}),
         },
     )
     data, broker = open_connectors(data_ref, data_dir, paper_state, broker_ref)
@@ -176,7 +176,7 @@ def build_desk(
                 playbook_text=playbook.persona if playbook is not None else None,
                 meter=meter,
             ),
-            desk=team.name if team else None,
+            team=team.name if team else None,
         )
         gate.sync()  # snapshot opening equity and pick up orders that filled while away
     registry = build_registry(data, broker, gate, source)
@@ -189,7 +189,7 @@ def build_desk(
     if skills:
         registry.register_all(skill_tools(skills))
     registry.register_all(mcp_tools())
-    every_tool = registry  # what a desk's specialists pick their read-only tools from
+    every_tool = registry  # what a team's specialists pick their read-only tools from
     if playbook is not None and playbook.tools is not None:
         wanted = set(playbook.tools) | ({"load_skill", "read_skill_file"} if skills else set())
         missing = sorted(set(playbook.tools) - set(registry.names()))
@@ -241,7 +241,7 @@ def chat(
     playbook_name: str | None = None,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
     reviewer_model: str | None = None,
-    desk_name: str | None = None,
+    team_name: str | None = None,
 ) -> int:
     journal = Journal(journal_path or ":memory:")
     try:
@@ -257,7 +257,7 @@ def chat(
             broker_ref=broker_ref,
             token_budget=token_budget,
             reviewer_model=reviewer_model,
-            desk_name=desk_name,
+            team_name=team_name,
         )
     except SetupError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -274,7 +274,7 @@ def chat(
         print(f"{key} is not set, so {model} can't answer: run `opentrader setup` to pick a model")
     if desk.team is not None:
         roles = ", ".join(f"{r.name} on {r.model or model}" for r in desk.team.roles)
-        print(f"{desk.team.name} desk: you talk to the lead, who can ask its {roles}")
+        print(f"{desk.team.name} team: you talk to the lead, who can ask its {roles}")
     if gate is not None and gate.reviewer is not None:
         on = gate.reviewer.model_for(gate.risk.limits.reviewer_model)
         if on:

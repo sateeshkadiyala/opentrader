@@ -45,7 +45,7 @@ class InboxItem:
     note: str = ""
     ref_price: Decimal | None = None  # the market price when it was queued, for drift checks
     review: Review | None = None  # the reviewer's verdict when it was queued
-    desk: str | None = None  # the desk whose lead proposed it
+    team: str | None = None  # the team whose lead proposed it
 
 
 class Inbox:
@@ -77,8 +77,8 @@ class Inbox:
             "expires_at": ticket.created_at + self.ttl,
             "review": ticket.review.to_payload() if ticket.review is not None else None,
         }
-        if ticket.desk:
-            payload["desk"] = ticket.desk
+        if ticket.team:
+            payload["team"] = ticket.team
         self.journal.record(
             "inbox_added",
             payload,
@@ -157,7 +157,7 @@ class Inbox:
                         datetime.fromisoformat(p["expires_at"]),
                         ref_price=_dec(p.get("ref_price")),
                         review=Review.from_payload(p["review"]) if p.get("review") else None,
-                        desk=p.get("desk"),
+                        team=p.get("team") or p.get("desk"),  # "desk" before teams were renamed
                     )
                 )
                 self._seen_added = e.id

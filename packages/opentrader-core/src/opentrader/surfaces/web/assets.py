@@ -321,7 +321,7 @@ code { font: 12.5px ui-monospace, Menlo, Consolas, monospace; background: var(--
 .consult .answer { font: inherit; color: var(--fg); margin: 6px 0 0; font-size: 13px; }
 .consult .answer p { margin: 0 0 6px; }
 .consult .facts { font-size: 11.5px; }
-.desk-name { color: var(--muted); font-weight: 400; }
+.team-name { color: var(--muted); font-weight: 400; }
 .note { color: var(--muted); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .note.bad { color: var(--bad); }
 .typing { display: flex; gap: 4px; padding: 4px 2px; }

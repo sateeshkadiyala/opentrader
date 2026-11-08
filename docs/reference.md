@@ -22,9 +22,9 @@
 | `opentrader brief` | The morning brief now: market, account, positions, inbox and recent results; `--send` sends it to each destination with a brief |
 | `opentrader notify` | Lists the `[[notify]]` destinations and what each gets; `test [REF]` sends a test message |
 | `opentrader playbooks` / `opentrader skills` | Lists installed playbooks and skills |
-| `opentrader desks` | Lists installed desks with their roles, models and tools |
+| `opentrader teams` | Lists installed teams with their roles, models and tools |
 | `opentrader plugins [info ID]` | Lists every plugin (what ships with opentrader, connector packages, packs, your own files), what each brings and what it can do |
-| `opentrader pack` | Share playbooks, skills and desks: `export`, `show`, `install`, `list`, `remove` |
+| `opentrader pack` | Share playbooks, skills and teams: `export`, `show`, `install`, `list`, `remove` |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader challenge` | Paper challenges: `start NAME`, `status`, `stop NAME`, `list` |
 | `opentrader journal` | Recent proposals, risk checks, approvals, orders and fills |
