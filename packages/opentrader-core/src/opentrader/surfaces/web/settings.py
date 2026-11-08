@@ -534,7 +534,7 @@ class SettingsPages(AppBase):
                     for f in pack.flags
                 )
                 taken = conflicts(pack, where)  # what install would refuse to go over
-                loosens = looser(pack, lib, teams, self._base_limits())
+                loosens = self._looser(pack, lib, teams, where)
                 loose = (
                     '<p class="warn">It loosens what you use now (your risk.toml still '
                     "applies):</p><ul>"
@@ -570,6 +570,12 @@ class SettingsPages(AppBase):
         except PackError as exc:
             return f'<p class="bad">Can\'t use that pack: {escape(str(exc))}.</p>'
 
+    def _looser(self, pack: Any, lib: Library, teams: TeamLibrary, where: Path) -> list[str]:
+        """What installing `pack` loosens (see `packs.looser`), on this desk's MCP servers."""
+        servers = self.mcp.read()[0] if self.mcp is not None else []
+        update = pack.name in installed_packs_safe(where)
+        return looser(pack, lib, teams, self._base_limits(), servers, update)
+
     def _base_limits(self) -> RiskLimits:
         """risk.toml's limits, which a pack's playbooks are compared on."""
         try:
@@ -587,7 +593,7 @@ class SettingsPages(AppBase):
                 if pack.sha256 != form.get("sha256", ""):
                     return _back(back, "The pack changed since you checked it. Check it again.")
                 lib, teams = load_library(where), load_teams(where)
-                if looser(pack, lib, teams, self._base_limits()) and form.get("confirm") != "1":
+                if self._looser(pack, lib, teams, where) and form.get("confirm") != "1":
                     return _back(
                         back,
                         "Not installed: it loosens a playbook or team you use now. Tick "

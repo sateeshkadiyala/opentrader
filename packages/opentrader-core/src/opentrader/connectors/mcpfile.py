@@ -37,28 +37,43 @@ def digest(path: Path) -> str:
         return ""
 
 
-def set_tier(path: Path, server: str, tool: str, tier: Tier, seen: str) -> McpServerConfig:
-    """Write `tool`'s tier under `server` and return the server's config as it now reads.
-    `seen` is the `digest` of the file when the page was shown."""
+def set_tier(
+    path: Path, server: str, tool: str, tier: Tier, seen: str, plugin: bool = False
+) -> None:
+    """Write `tool`'s tier under `server`. `seen` is the `digest` of the file when the page
+    was shown. For a plugin's server (`plugin`), whose settings live with the plugin, the
+    tier goes in a [servers.NAME] section of its own holding only `tiers`, added if there
+    isn't one (and the file too)."""
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        raise ValueError(f"{path} is gone") from None
-    if hashlib.sha256(data).hexdigest() != seen:
+        if not plugin:
+            raise ValueError(f"{path} is gone") from None
+        data = b""
+    if (hashlib.sha256(data).hexdigest() if data or not plugin else "") != seen:
         raise ValueError(f"{path} changed since this page was shown. Look again and save.")
     text = data.decode("utf-8").replace("\r\n", "\n")  # a file saved on Windows
     raw = tomllib.loads(text)
     body = raw.get("servers", {}).get(server)
     if not isinstance(body, dict):
-        raise ValueError(f"no server {server!r} in {path}")
+        if not plugin:
+            raise ValueError(f"no server {server!r} in {path}")
+        body = {}
     tiers = dict(body.get("tiers", {}))
     tiers[tool] = tier.value
     expected = copy.deepcopy(raw)
-    expected["servers"][server]["tiers"] = tiers
+    expected.setdefault("servers", {}).setdefault(server, {})["tiers"] = tiers
     new = _edit(text, server, tool, tiers)
+    if new is None and plugin and server not in raw.get("servers", {}):
+        gap = "\n" if text.strip() else ""
+        new = f"{text.rstrip()}{gap}\n[servers.{_key(server)}]\ntiers = {_inline(tiers)}\n".lstrip()
     try:
         ok = new is not None and tomllib.loads(new) == expected
-        config = McpServerConfig.from_mapping(server, expected["servers"][server])
+        section = expected["servers"][server]
+        if plugin:
+            ok = ok and set(section) == {"tiers"}
+        else:
+            McpServerConfig.from_mapping(server, section)
     except (tomllib.TOMLDecodeError, McpConfigError):
         ok = False
     if not ok or new is None:
@@ -67,7 +82,6 @@ def set_tier(path: Path, server: str, tool: str, tier: Tier, seen: str) -> McpSe
             f'Add {_key(tool)} = "{tier.value}" to {server}\'s tiers by hand'
         )
     _write_atomic(path, new, prefix=".mcp-")
-    return config
 
 
 def _key(name: str) -> str:

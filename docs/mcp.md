@@ -41,6 +41,27 @@ The agent sees each tool as `server__tool`, in chat, the web UI and unattended r
 A server that won't start is a warning; the chat still opens without its tools. Local
 servers log to `~/.opentrader/logs/mcp-<server>.log`.
 
+### MCP servers from a pack
+
+A [pack](playbooks-and-teams.md) can bring a server as `mcp/<name>.toml`: one server's
+settings, without the `[servers.<name>]` line. It becomes part of that pack's plugin, so
+`opentrader plugins disable pack-<name>` turns it off with the rest, and `pack remove` takes
+it out. A plugin's server is held to tighter rules than yours:
+
+- **No tiers.** A pack can't set `tiers` (or `cwd`), and `read_only = true` hides tools but
+  doesn't let any run on its own. Every call asks until you give a tool a tier: a section
+  with only `tiers` in your `mcp.toml` (`[servers.news]` then `tiers = { headline = "read" }`)
+  or the tier picker on the web UI's MCP page, which writes that section for you.
+- **Only its own secrets.** `${NAME}` is read from `OPENTRADER_MCP_<SERVER>_<NAME>` or the
+  keychain, never from a bare `NAME`, so a pack can't ask for `APCA_API_SECRET_KEY`.
+- **A command is code.** A server with `command` starts a program with your access, and
+  `pack show` and `plugins info` say so before you install. An update that changes the
+  program or address, needs a new secret, or adds a server asks again.
+- **Yours wins.** A server in your `mcp.toml` with the same name replaces the pack's. A file in
+  `~/.opentrader/mcp/` that no pack installed is ignored, with a warning.
+- **Hosted desks run no programs.** With `OPENTRADER_HOSTED=1`, a pack server with `command`
+  is refused at install and skipped if already there; `url` servers still connect.
+
 ### Servers you sign in to, and Robinhood
 
 A remote server that uses OAuth gets `oauth = true` instead of an Authorization header. You

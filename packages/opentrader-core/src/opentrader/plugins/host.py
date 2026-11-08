@@ -238,8 +238,11 @@ def load_host(
     for plugin in host.plugins:
         if not plugin.on and not plugin.parts:
             plugin.parts.extend(_described_parts(host, plugin))
-    for server in mcp_servers:
-        yours.parts.append(_mcp_part(server))
+    by_id = {p.id: p for p in host.plugins}
+    for server in mcp_servers:  # a plugin's own server is its part; the rest are yours
+        by_id.get(str(getattr(server, "origin", "") or YOURS), yours).parts.append(
+            _mcp_part(server)
+        )
     _check(host)
     if not yours.parts:
         host.plugins.remove(yours)

@@ -45,7 +45,7 @@ from ..governance import (
 from ..journal import Journal
 from ..tools import Tier
 from ..triggers.config import LATE_START
-from .common import connector_registry, mcp_path, ref_mode
+from .common import connector_registry, mcp_path, mcp_servers, ref_mode
 
 
 def _whole_number(text: str) -> int:
@@ -374,7 +374,7 @@ def disconnect(ref: str) -> int:
 def _load_mcp() -> list[Any] | None:
     path = mcp_path()
     try:
-        servers = load_mcp_config(path)
+        servers = mcp_servers()
     except McpConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return None
@@ -483,7 +483,7 @@ def mcp_add(preset: str) -> int:
 
 def _load_mcp_quiet(path: Path) -> list[Any] | None:
     try:
-        return load_mcp_config(path)
+        return load_mcp_config(path) if path != mcp_path() else mcp_servers()
     except McpConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return None

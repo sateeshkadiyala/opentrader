@@ -60,14 +60,15 @@ opentrader pack remove my-swing
 ```
 
 A team brings its playbook, and a playbook the skills it names (built-in ones stay out:
-everyone has them). Nothing in a pack runs as code. A playbook's risk limits can only
+everyone has them). Nothing in a pack runs as code, except an MCP server that starts a
+program (see [MCP servers from a pack](mcp.md#mcp-servers-from-a-pack)). A playbook's risk limits can only
 tighten yours, a skill is text the agent reads, and a team's specialists only get read-only
 tools. Words can still steer the agent, so `show` lays out each item (risk limits, tools,
 models, files) and lists lines worth reading first: links, and anything that tries to
 override instructions or asks for keys.
 
 Before anything is written, a pack is checked:
-- It may hold only `pack.toml`, `playbooks/`, `skills/` and `teams/`.
+- It may hold only `pack.toml`, `playbooks/`, `skills/`, `teams/` and `mcp/`.
 - Only text files (Markdown, text, CSV, JSON, TOML, YAML), with no links, hidden files or
   paths that climb out.
 - At most 200 files and 2 MB.
