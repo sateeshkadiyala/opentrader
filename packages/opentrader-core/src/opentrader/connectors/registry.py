@@ -7,7 +7,7 @@ example `"alpaca:paper"` or `"ibkr:main"`. The account part is a user-chosen lab
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint, entry_points
 from typing import Any
@@ -30,6 +30,21 @@ class UnknownConnectorError(ConnectorError, KeyError):
 
 class PortMismatchError(ConnectorError, TypeError):
     pass
+
+
+class ConnectorOffError(ConnectorError, KeyError):
+    """The connector's plugin is installed but not on this desk, so it wasn't loaded."""
+
+    def __init__(self, connector_id: str, plugin_id: str) -> None:
+        super().__init__(
+            f"{connector_id} comes with the {plugin_id} plugin, which is off on this desk; "
+            f"add it with `opentrader plugins enable {plugin_id}`"
+        )
+        self.connector_id = connector_id
+        self.plugin_id = plugin_id
+
+    def __str__(self) -> str:
+        return str(self.args[0])
 
 
 @dataclass(frozen=True)
@@ -61,6 +76,9 @@ class ConnectorRegistry:
         # connector id -> the Python distribution its entry point came from; connectors
         # registered directly (the ones that ship with opentrader) have none
         self.sources: dict[str, str] = {}
+        # connector id -> the plugin it comes with, for connectors whose plugin is off this
+        # desk: they were never loaded, and opening one says which plugin to turn on
+        self.off: dict[str, str] = {}
 
     def register(self, connector: Connector, *, replace: bool = False) -> None:
         if not isinstance(connector, Connector):
@@ -70,10 +88,18 @@ class ConnectorRegistry:
             raise ConnectorError(f"connector {cid!r} is already registered")
         self._connectors[cid] = connector
 
-    def discover(self, eps: Iterable[EntryPoint] | None = None) -> list[str]:
-        """Load connectors from installed plugins. A broken plugin is recorded, not fatal."""
+    def discover(
+        self,
+        eps: Iterable[EntryPoint] | None = None,
+        *,
+        skip: Callable[[EntryPoint], bool] | None = None,
+    ) -> list[str]:
+        """Load connectors from installed plugins. A broken plugin is recorded, not fatal.
+        An entry point `skip` says yes to (its plugin is off this desk) is never imported."""
         found: list[str] = []
         for ep in entry_points(group=ENTRY_POINT_GROUP) if eps is None else eps:
+            if skip is not None and skip(ep):
+                continue
             try:
                 obj = ep.load()
                 connector = obj() if isinstance(obj, type) else obj
@@ -93,6 +119,10 @@ class ConnectorRegistry:
         try:
             return self._connectors[connector_id.lower()]
         except KeyError:
+            if connector_id.lower() in self.off:
+                raise ConnectorOffError(
+                    connector_id.lower(), self.off[connector_id.lower()]
+                ) from None
             known = ", ".join(sorted(self._connectors)) or "none"
             raise UnknownConnectorError(
                 f"unknown connector {connector_id!r} (installed: {known})"

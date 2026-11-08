@@ -216,9 +216,14 @@ def _plugin_folder(ep: EntryPoint) -> Path:
     return Path(value)
 
 
-def load_library(home: Path | None = None, *, eps: Iterable[EntryPoint] | None = None) -> Library:
+def load_library(
+    home: Path | None = None, *, eps: Iterable[EntryPoint] | None = None, builtin: bool = True
+) -> Library:
+    """The built-in library (unless `builtin` is False: its plugin is off this desk), each
+    plugin's from the entry points, then yours."""
     library = Library()
-    library.add_folder(BUILTIN_DIR, "builtin")
+    if builtin:
+        library.add_folder(BUILTIN_DIR, "builtin")
     for ep in entry_points(group=ENTRY_POINT_GROUP) if eps is None else eps:
         try:
             library.add_folder(_plugin_folder(ep), f"plugin {ep.name}")

@@ -8,11 +8,13 @@ import os
 import sys
 from collections.abc import Callable
 from datetime import datetime, tzinfo
+from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, Literal
 
 from ..builtin import BUILTIN_CONNECTORS
 from ..connectors import (
+    ConnectorOffError,
     ConnectorRef,
     ConnectorRegistry,
     MissingCredentialsError,
@@ -39,6 +41,10 @@ from ..governance.calendar import MARKET_TZ
 from ..journal import Journal
 from ..models.gateway import AssistantTurn, ToolCall
 from ..playbooks import Library, load_library
+from ..playbooks.loader import ENTRY_POINT_GROUP as PLAYBOOKS_GROUP
+from ..playbooks.packs import PackError, installed_packs
+from ..plugins.desk import Off, read_desk, what_is_off
+from ..plugins.host import find_packages
 from ..runtime.engine import (
     EventHandler,
     ToolRun,
@@ -108,11 +114,30 @@ def build_registry(
     return registry
 
 
+def desk_off() -> Off:
+    """What this desk turns off (desk.toml). An unreadable desk file raises DeskFileError,
+    which stops the command rather than turning every plugin on."""
+    desk = read_desk(home())
+    if desk.plugins is None:
+        return Off()
+    try:
+        packs = installed_packs(home())
+    except PackError:
+        packs = {}  # `opentrader plugins` reports it; no pack can be told apart from yours
+    return what_is_off(desk, find_packages(), packs)
+
+
 def connector_registry() -> ConnectorRegistry:
+    """Every connector on this desk. One whose plugin is off is never imported, and opening
+    it says which plugin to turn on."""
+    off = desk_off()
     connectors = ConnectorRegistry()
     for cls in BUILTIN_CONNECTORS:
-        connectors.register(cls())
-    connectors.discover()
+        connector = cls()
+        if connector.descriptor.id not in off.connectors:
+            connectors.register(connector)
+    connectors.discover(skip=off.skips)
+    connectors.off.update(off.connectors)
     for err in connectors.discovery_errors:
         print(f"warning: plugin {err.entry_point} failed to load: {err.error}", file=sys.stderr)
     return connectors
@@ -180,6 +205,8 @@ def open_connectors(
 
 def connector_problem(ref: str, exc: BaseException) -> str:
     """Why `ref` couldn't be opened, and what fixes it."""
+    if isinstance(exc, ConnectorOffError):
+        return str(exc)
     if isinstance(exc, UnknownConnectorError):
         return f"{exc.args[0] if exc.args else exc}; name an installed one, such as paper:main"
     if isinstance(exc, MissingCredentialsError):
@@ -320,15 +347,29 @@ def journaling(journal: Journal, model: str, then: EventHandler) -> EventHandler
     return handle
 
 
+def _plugin_eps(off: Off) -> list[Any]:
+    return [ep for ep in entry_points(group=PLAYBOOKS_GROUP) if not off.skips(ep)]
+
+
 def library() -> Library:
-    lib = load_library(home())
+    """The playbooks and skills on this desk: none from a plugin that is off."""
+    off = desk_off()
+    lib = load_library(home(), eps=_plugin_eps(off), builtin=off.builtin_library is None)
+    for name in [n for n, s in lib.skills.items() if off.plugin_of("skills", n)]:
+        del lib.skills[name]
+    for name in [n for n, p in lib.playbooks.items() if off.plugin_of("playbooks", n)]:
+        del lib.playbooks[name]
     for err in lib.errors:
         print(f"warning: {err}", file=sys.stderr)
     return lib
 
 
 def team_library() -> TeamLibrary:
-    lib = load_teams(home())
+    """The teams on this desk: none from a plugin that is off."""
+    off = desk_off()
+    lib = load_teams(home(), eps=_plugin_eps(off), builtin=off.builtin_library is None)
+    for name in [n for n in lib.teams if off.plugin_of("teams", n)]:
+        del lib.teams[name]
     for err in lib.errors:
         print(f"warning: {err}", file=sys.stderr)
     return lib

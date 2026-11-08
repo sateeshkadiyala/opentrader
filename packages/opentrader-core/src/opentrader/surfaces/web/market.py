@@ -2,8 +2,9 @@
 
 Everything that extends opentrader, as plugins: brokers, market data, signal sources,
 notifications, playbooks, and your own files. Search and the category chips are plain GET
-forms and links, so the page works without the script. Read-only for now: a plugin page says
-how to connect or install, and links to the forms that already do it.
+forms and links, so the page works without the script. A plugin page says how to connect or
+install it, links to the forms that already do that, and puts the plugin on this desk or
+takes it off (desk.toml); nothing here installs or removes a package.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ _PALETTE = ("#00897b", "#3949ab", "#8e24aa", "#c2185b", "#455a64", "#6d4c41")
 _STATE: dict[str, tuple[str, Tone]] = {
     "in use": ("In use on this desk", "good"),
     "installed": ("Installed", ""),
+    "off": ("Off this desk", "warn"),
     "not installed": ("Not installed", ""),
     "needs attention": ("Needs attention", "warn"),
 }
@@ -123,7 +125,7 @@ class MarketPages(AppBase):
         if not shown:
             parts.append(_empty("Nothing matches that. Try another word, or All."))
             return "Marketplace", "\n".join(parts)
-        order = {"in use": 0, "needs attention": 1, "installed": 2, "not installed": 3}
+        order = {"in use": 0, "needs attention": 1, "installed": 2, "off": 3, "not installed": 4}
         shown.sort(key=lambda i: (order[i.state], i.title.lower()))
         if chosen or q:
             parts.append(f'<div class="mgrid">{"".join(_card(i) for i in shown)}</div>')
@@ -179,10 +181,56 @@ class MarketPages(AppBase):
         )
         main.append(f'<ul class="plist">{perms}</ul>')
         main.append(_GUARD)
+        main.append(self._on_desk(item))
         main.append(self._set_up(item))
         return item.title, back + (
             f'<div class="pdetail"><div>{"".join(main)}</div>{_facts(item)}</div>'
         )
+
+    def _on_desk(self, item: Listing) -> str:
+        """Whether the plugin is on this desk, and the button that changes it."""
+        plugin = item.plugin
+        if plugin is None or plugin.id == "yours":
+            return ""
+        on = plugin.on
+        out = ["<h3>On this desk</h3>"]
+        if on:
+            out.append("<p>On this desk: its parts load in every session.</p>")
+            if item.state == "in use":
+                out.append(
+                    '<p class="warn">This desk\'s accounts use it. Taken off, they stop opening '
+                    "until you add it back.</p>"
+                )
+        else:
+            out.append("<p>Off this desk: nothing of it loads, and its code never runs.</p>")
+            if plugin.runs_code:
+                out.append(
+                    '<p class="warn">Added, it runs Python code on this computer, with full '
+                    "access to it.</p>"
+                )
+        command = f"opentrader plugins {'disable' if on else 'enable'} {plugin.id}"
+        if self.market is None or self.market.switch is None:
+            out.append(f"<p>Change it from a terminal: <code>{escape(command)}</code></p>")
+            return "".join(out)
+        label = "Take off this desk" if on else "Add to this desk"
+        out.append(
+            '<form method="post" action="/marketplace/desk">'
+            f'<input type="hidden" name="id" value="{escape(plugin.id)}">'
+            f'<input type="hidden" name="on" value="{"0" if on else "1"}">'
+            f"<button{'' if on else ' class=primary'}>{label}</button></form>"
+            '<p class="muted">It applies to chats and sessions started after; restart '
+            "<code>opentrader ui</code> for the accounts it has open.</p>"
+        )
+        return "".join(out)
+
+    def _post_desk(self, form: dict[str, str]) -> tuple[str, str]:
+        """Put a plugin on this desk or take it off: where to go back to, and what happened."""
+        plugin_id = form.get("id", "")[:80]
+        back = _href(plugin_id) if plugin_id else "/marketplace"
+        if self.market is None or self.market.switch is None:
+            return "/marketplace", "The Marketplace can't change the desk in this UI."
+        _, words = self.market.switch(plugin_id, form.get("on") == "1")
+        return back, words
 
     def _set_up(self, item: Listing) -> str:
         out = ["<h3>Set up</h3>"]

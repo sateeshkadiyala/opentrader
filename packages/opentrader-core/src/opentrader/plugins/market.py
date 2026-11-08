@@ -16,7 +16,7 @@ from .catalog import CatalogEntry
 from .host import Plugin, PluginHost
 from .kinds import KINDS, Part, Permission, permissions
 
-State = Literal["in use", "installed", "not installed", "needs attention"]
+State = Literal["in use", "installed", "off", "not installed", "needs attention"]
 Tone = Literal["", "good", "bad", "warn"]
 
 CATEGORIES: dict[str, str] = {
@@ -110,7 +110,9 @@ def listings(host: PluginHost, refs: Iterable[str] = ()) -> list[Listing]:
 def _installed(plugin: Plugin, used: set[str]) -> Listing:
     parts = tuple(plugin.parts)
     state: State = "installed"
-    if plugin.problems:
+    if not plugin.on:
+        state = "off"
+    elif plugin.problems:
         state = "needs attention"
     elif any(p.kind == "connector" and p.id in used for p in parts):
         state = "in use"

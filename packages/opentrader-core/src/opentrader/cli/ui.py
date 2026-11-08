@@ -470,10 +470,19 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         on_connected=connected,
     )
 
+    from ..governance.usage import hosted
     from ..surfaces.market_ui import MarketPanel
-    from .plugins import plugin_host
+    from .plugins import plugin_host, switch_plugin
 
-    market_panel = MarketPanel(plugin_host, lambda: [r for r in (args.broker, args.data) if r])
+    def switch(plugin_id: str, on: bool) -> tuple[bool, str]:
+        return switch_plugin(plugin_host(), plugin_id, on)
+
+    market_panel = MarketPanel(
+        plugin_host,
+        lambda: [r for r in (args.broker, args.data) if r],
+        # a hosted customer's desk is the operator's to change (`opentrader-hosted exec`)
+        switch=None if hosted() else switch,
+    )
 
     return WebApp(
         journal,

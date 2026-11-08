@@ -17,6 +17,7 @@ from pathlib import Path
 from ..core.paths import home
 from ..core.ports import Port
 from ..firstrun import apply_settings, setup
+from ..plugins.desk import DeskFileError
 from .accounts import (
     check_connectors,
     connect,
@@ -147,6 +148,14 @@ __all__ = [
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except DeskFileError as exc:  # never fall back to every plugin on
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     apply_settings()  # the model and keys `opentrader setup` saved, where the env has none
     parser = build_parser()
     state, risk_default, journal_default = defaults()

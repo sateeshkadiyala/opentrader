@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib.metadata import EntryPoint, PackageNotFoundError, entry_points
 from importlib.metadata import version as dist_version
@@ -86,6 +86,7 @@ class Plugin:
     synthesized: bool = False  # no manifest: made up from what the package declares
     parts: list[Part] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    on: bool = True  # on this desk (desk.toml); one that is off was never imported
 
     @property
     def id(self) -> str:
@@ -204,10 +205,13 @@ def load_host(
     version: str | None = None,
     shipped_dir: Path = SHIPPED_DIR,
     catalog: Catalog | None = None,
+    on: Callable[[str], bool] | None = None,
 ) -> PluginHost:
     """Build the host over what the loaders found. `teams` is a TeamLibrary, `packs` the
     record `pack install` keeps, `mcp_servers` the McpServerConfig entries of mcp.toml, and
-    `catalog` the Official list (the shipped one unless given)."""
+    `catalog` the Official list (the shipped one unless given). `on` says whether a plugin is
+    on this desk (all are, unless given); the loaders didn't load the parts of one that is
+    off, so its parts come from the catalog, or its manifest's list of connectors."""
     host = PluginHost(
         [], version or opentrader_version(), catalog=load_catalog() if catalog is None else catalog
     )
@@ -227,8 +231,13 @@ def load_host(
     )
     host.plugins.append(yours)
 
+    for plugin in host.plugins:
+        plugin.on = on is None or on(plugin.id)
     _attach_connectors(host, connectors)
     _attach_library(host, library, teams, packs or {})
+    for plugin in host.plugins:
+        if not plugin.on and not plugin.parts:
+            plugin.parts.extend(_described_parts(host, plugin))
     for server in mcp_servers:
         yours.parts.append(_mcp_part(server))
     _check(host)
@@ -331,10 +340,33 @@ def _add_packages(
         )
 
 
-def _synthesize(source: PackageSource, connectors: ConnectorRegistry) -> PluginManifest:
-    pid = source.distribution.lower().replace("_", "-").removeprefix("opentrader-")
+def synthesized_id(distribution: str) -> str:
+    """The id of a package's plugin when it has no manifest."""
+    pid = distribution.lower().replace("_", "-").removeprefix("opentrader-")
     if not PLUGIN_ID.fullmatch(pid):
         pid = "package-" + "".join(c if c.isalnum() else "-" for c in pid.lower())[:50]
+    return pid
+
+
+def package_manifest(source: PackageSource) -> PluginManifest | None:
+    """A package's manifest, read without importing it; None when it has none or it can't be
+    read (the host reports why)."""
+    path = source.root / MANIFEST_FILE if source.root else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        return read_manifest(path)
+    except ManifestError:
+        return None
+
+
+def pack_id(name: str) -> str:
+    """The id of an installed pack's plugin."""
+    return "pack-" + "".join(c if c.isalnum() or c == "-" else "-" for c in name.lower())[:58]
+
+
+def _synthesize(source: PackageSource, connectors: ConnectorRegistry) -> PluginManifest:
+    pid = synthesized_id(source.distribution)
     entries = []
     for desc in connectors.descriptors():
         if connectors.sources.get(desc.id) == source.distribution:
@@ -349,7 +381,7 @@ def _synthesize(source: PackageSource, connectors: ConnectorRegistry) -> PluginM
 
 
 def _add_pack(host: PluginHost, name: str, entry: Mapping[str, object]) -> None:
-    pid = "pack-" + "".join(c if c.isalnum() or c == "-" else "-" for c in name.lower())[:58]
+    pid = pack_id(name)
     source = str(entry.get("source") or "")
     _add(
         host,
@@ -482,6 +514,14 @@ def _mcp_part(server: object) -> Part:
     )
 
 
+def _described_parts(host: PluginHost, plugin: Plugin) -> list[Part]:
+    """What an off plugin brings, from what it says rather than from loading it."""
+    entry = host.catalog.get(plugin.id)
+    if plugin.official and entry is not None:
+        return list(entry.parts)
+    return [Part("connector", c.id, c.id) for c in plugin.manifest.connectors]
+
+
 def _check(host: PluginHost) -> None:
     for plugin in host.plugins:
         try:
@@ -491,6 +531,8 @@ def _check(host: PluginHost) -> None:
                 )
         except ManifestError as exc:
             plugin.problems.append(str(exc))
+        if not plugin.on:
+            continue  # nothing of it was loaded to check
         found = {p.id: p for p in plugin.parts if p.kind == "connector"}
         for entry in plugin.manifest.connectors:
             part = found.get(entry.id)
