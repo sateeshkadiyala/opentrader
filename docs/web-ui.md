@@ -97,8 +97,9 @@ Settings has eight pages, and a Get started card that opens the first-run checkl
 - **Playbooks, skills and packs** lists every playbook, skill and team and where each comes
   from, checks a pack from a link before installing it, and removes installed packs (see
   [Sharing them as packs](playbooks-and-teams.md#sharing-them-as-packs)).
-- **Connectors** shows how the Alpaca account is connected (signed in, keys, or not at all)
-  with **Connect with Alpaca** and **Disconnect** (see
+- **Connectors** shows how each account the UI uses is connected (signed in, keys and where
+  they come from, needs sign-in again, or not at all), with a form for its keys, **Test**,
+  **Connect with Alpaca** and **Disconnect** (see [Connectors](brokers.md#connectors) and
   [Connect with Alpaca](brokers.md#connect-with-alpaca-no-keys-to-copy)). The page that Alpaca sends
   the browser back to is the only one that opens without your session, since the login cookie
   doesn't travel on a redirect from another site; only a sign-in started from this page, used

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from ...connectors.descriptor import AuthField
 from ...core.paths import home
 from ...governance import riskfile
 from ...governance.live import LiveAccounts
@@ -29,13 +30,14 @@ from ...playbooks.packs import (
     conflicts,
     fetch_pack,
     install_pack,
+    looser,
     read_pack,
     remove_pack,
 )
 from ...teams.loader import TeamLibrary, load_teams
 from ...tools.registry import Tier
 from ...triggers.config import ALERT_KINDS, AutomationConfig
-from ..connectors_ui import CALLBACK, AccountView
+from ..connectors_ui import CALLBACK, FIELD, AccountView
 from .base import AppBase
 from .common import _NO_PAGE, Response, _back, _clipped, _count, _when
 from .html import _page, _theme_switch
@@ -64,7 +66,7 @@ class SettingsPages(AppBase):
     notifications, and playbooks, skills and packs."""
 
     def _post_settings(self, path: str, form: dict[str, str]) -> Response:
-        if path in ("/settings/connectors/connect", "/settings/connectors/disconnect"):
+        if path.startswith("/settings/connectors/"):
             return self._post_connectors(path, form)
         if path == "/settings/library/install":
             return self._install_pack(form)
@@ -137,6 +139,12 @@ class SettingsPages(AppBase):
         ref = form.get("ref", "")[:80]
         if path == "/settings/connectors/disconnect":
             return _back(back, self.connectors.disconnect(ref))
+        if path == "/settings/connectors/keys":
+            return _back(back, self.connectors.save_keys(ref, form)[1])
+        if path == "/settings/connectors/test":
+            return _back(back, self.connectors.test(ref)[1])
+        if path != "/settings/connectors/connect":
+            return Response(404, _page("Not found", "<p>No such action.</p>"))
         state, why = self.connectors.start(ref, self._base_url() + CALLBACK)
         if state is None:
             return _back(back, why)
@@ -178,11 +186,13 @@ class SettingsPages(AppBase):
             parts.append(f'<p class="bad">Can\'t read the connectors: {escape(str(exc))}</p>')
             views = []
         if not views:
-            parts.append(_empty("No account here signs in with a broker; see Doctor for keys."))
+            parts.append(_empty("This UI trades no account that can be connected here."))
         parts.extend(_account_cards(views))
         parts.append(
-            '<p class="muted">Connect with Alpaca signs you in at Alpaca: no API keys to copy, '
-            "and the agent never sees the sign-in. A live account signs in here only once "
+            '<p class="muted">Each account\'s keys are asked for here as '
+            "<code>opentrader connect</code> asks for them in a terminal. Connect with Alpaca "
+            "signs you in at Alpaca instead: no API keys to copy. The agent never sees either. "
+            "A live account signs in, or takes keys, here only once "
             "<code>opentrader live enable</code> is on for it, from a terminal.</p>"
         )
         return "Connectors", "\n".join(parts)
@@ -524,6 +534,16 @@ class SettingsPages(AppBase):
                     for f in pack.flags
                 )
                 taken = conflicts(pack, where)  # what install would refuse to go over
+                loosens = looser(pack, lib, teams, self._base_limits())
+                loose = (
+                    '<p class="warn">It loosens what you use now (your risk.toml still '
+                    "applies):</p><ul>"
+                    + "".join(f"<li>{escape(line)}</li>" for line in loosens)
+                    + '</ul><label class="check"><input type="checkbox" name="confirm" '
+                    'value="1" required> Install it with these looser settings</label>'
+                    if loosens
+                    else ""
+                )
                 replace = (
                     f'<p class="warn">You already have {escape(", ".join(taken))}.</p>'
                     '<label class="check"><input type="checkbox" name="replace" value="1"> '
@@ -544,11 +564,18 @@ class SettingsPages(AppBase):
                     + '<form method="post" action="/settings/library/install">'
                     f'<input type="hidden" name="url" value="{escape(url)}">'
                     f'<input type="hidden" name="sha256" value="{pack.sha256}">'
-                    f'{replace}<button class="primary">Install {escape(pack.name)}</button>'
+                    f'{loose}{replace}<button class="primary">Install {escape(pack.name)}</button>'
                     f'</form><p class="muted sha">sha256 {pack.sha256}</p></section>'
                 )
         except PackError as exc:
             return f'<p class="bad">Can\'t use that pack: {escape(str(exc))}.</p>'
+
+    def _base_limits(self) -> RiskLimits:
+        """risk.toml's limits, which a pack's playbooks are compared on."""
+        try:
+            return RiskLimits.load(self.risk_path)
+        except (OSError, ValueError):
+            return RiskLimits()
 
     def _install_pack(self, form: dict[str, str]) -> Response:
         url = form.get("url", "").strip()[:500]
@@ -559,6 +586,13 @@ class SettingsPages(AppBase):
             with read_pack(data, load_library(where), load_teams(where), label=url) as pack:
                 if pack.sha256 != form.get("sha256", ""):
                     return _back(back, "The pack changed since you checked it. Check it again.")
+                lib, teams = load_library(where), load_teams(where)
+                if looser(pack, lib, teams, self._base_limits()) and form.get("confirm") != "1":
+                    return _back(
+                        back,
+                        "Not installed: it loosens a playbook or team you use now. Tick "
+                        '"Install it with these looser settings" once you\'ve read what.',
+                    )
                 paths = install_pack(pack, where, source=url, replace=form.get("replace") == "1")
         except PackConflict as exc:
             return _back(
@@ -595,8 +629,8 @@ class SettingsPages(AppBase):
             "sign-in, and making a tool stricter.",
             "/settings/library": "The playbooks, skills and teams you have, and packs: "
             "check one from a link before you install it, or take one out.",
-            "/settings/connectors": "How the broker account is connected, and Connect with "
-            "Alpaca: sign in there instead of pasting API keys.",
+            "/settings/connectors": "How each account is connected: enter or test its keys, "
+            "or Connect with Alpaca to sign in there instead.",
         }
         cards = "".join(
             f'<div class="card"><a href="{href}"><strong>{name}</strong></a>'
@@ -999,27 +1033,82 @@ stays on record in the journal.</p>"""
 
 
 def _account_cards(views: Sequence[AccountView]) -> list[str]:
-    """A card per account with Connect or Disconnect, as on the Connectors page."""
+    """A card per account: how it's connected, Connect with the broker, Test, Disconnect,
+    and its keys form, drawn from the connector's settings schema."""
     out = []
     for v in views:
         ref = escape(v.ref)
+        hidden = f'<input type="hidden" name="ref" value="{ref}">'
         buttons = ""
-        if v.problem:
-            buttons += f'<p class="muted">{escape(v.problem)}</p>'
-        elif not v.signed_in:
+        if v.oauth and v.problem:
+            buttons += f'<p class="muted">{_ticks(v.problem)}</p>'
+        elif v.oauth and not v.signed_in:
             buttons += (
                 '<form method="post" action="/settings/connectors/connect" class="inline">'
-                f'<input type="hidden" name="ref" value="{ref}">'
-                f'<button class="primary">Connect with {escape(v.title)}</button></form> '
+                f'{hidden}<button class="primary">Connect with {escape(v.title)}</button></form> '
             )
-        if v.signed_in:
+        if v.signed_in or v.saved or v.needs_sign_in or v.how.startswith("API keys"):
+            buttons += (
+                '<form method="post" action="/settings/connectors/test" class="inline">'
+                f"{hidden}<button>Test</button></form> "
+            )
+        if v.signed_in or v.saved:
             buttons += (
                 '<form method="post" action="/settings/connectors/disconnect" '
-                f'class="inline"><input type="hidden" name="ref" value="{ref}">'
-                '<button class="danger">Disconnect</button></form>'
+                f'class="inline">{hidden}<button class="danger">Disconnect</button></form>'
             )
+        tone = ' class="bad"' if v.needs_sign_in else ' class="muted"'
         out.append(
-            f'<div class="card"><strong>{ref}</strong><div class="muted">{escape(v.how)}'
-            f"</div>{buttons}</div>"
+            f'<div class="card"><strong>{ref}</strong><div{tone}>{escape(v.how)}</div>'
+            f"{buttons}{_keys_form(v)}</div>"
         )
     return out
+
+
+def _keys_form(v: AccountView) -> str:
+    """The account's keys, one input per field of its schema. Open when it isn't connected
+    or needs sign-in again; secrets are never filled in."""
+    if not v.fields:
+        return ""
+    if v.keys_problem:
+        return f'<p class="muted">{_ticks(v.keys_problem)}</p>'
+    rows = "".join(_field_input(f) for f in v.fields)
+    is_open = " open" if v.needs_sign_in or v.how == "Not connected" else ""
+    what = "Enter new keys" if v.saved or v.signed_in else "Enter keys"
+    return (
+        f"<details{is_open}><summary>{what}</summary>"
+        '<form method="post" action="/settings/connectors/keys" class="keysform" '
+        'autocomplete="off">'
+        f'<input type="hidden" name="ref" value="{escape(v.ref)}">{rows}'
+        '<p class="muted">They are checked with one read call before anything is saved, then '
+        "kept in the keychain (or the encrypted secrets file), never shown again, and never "
+        "seen by the agent.</p>"
+        '<button class="primary">Check and save</button></form></details>'
+    )
+
+
+def _ticks(text: str) -> str:
+    """Escaped text with `commands` shown as code."""
+    parts = escape(text).split("`")
+    return "".join(f"<code>{p}</code>" if i % 2 else p for i, p in enumerate(parts))
+
+
+def _field_input(f: AuthField) -> str:
+    name = escape(FIELD + f.key)
+    label = escape(f.label) + ("" if f.required else ' <span class="muted">(optional)</span>')
+    need = " required" if f.required and not f.default else ""
+    hint = f'<span class="muted">{escape(f.help)}</span>' if f.help else ""
+    if f.kind == "choice":
+        options = "".join(
+            f"<option{' selected' if c and c == f.default else ''}>{escape(c)}</option>"
+            for c in ((() if f.required or f.default else ("",)) + f.choices)
+        )
+        control = f'<select name="{name}"{need}>{options}</select>'
+    else:
+        kind = {"secret": "password", "number": "text"}.get(f.kind, "text")
+        extra = ' inputmode="numeric" pattern="[0-9]*"' if f.kind == "number" else ""
+        if f.kind == "secret":
+            extra += ' autocomplete="new-password" spellcheck="false"'
+        placeholder = f' placeholder="{escape(f.default)}"' if f.default else ""
+        control = f'<input name="{name}" type="{kind}"{extra}{placeholder}{need}>'
+    return f"<label><span>{label}</span>{control}{hint}</label>"

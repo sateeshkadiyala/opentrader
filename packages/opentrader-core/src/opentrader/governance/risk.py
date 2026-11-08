@@ -231,6 +231,18 @@ class RiskLimits:
                 values[f.name] = mine | theirs
         return replace(self, **values)
 
+    def looser_than(self, before: RiskLimits) -> list[tuple[str, str, str]]:
+        """Where these limits let through something `before` stopped, by the same rules as
+        `tightened`: (setting, before, now) in words, in field order. Empty when nothing is
+        looser, however much else changed."""
+        out = []
+        was, now = before.describe(), self.describe()
+        for f in fields(self):
+            old, new = getattr(before, f.name), getattr(self, f.name)
+            if _looser(f.name, old, new):
+                out.append((f.name, was[f.name], now[f.name]))
+        return out
+
     def describe(self) -> dict[str, str]:
         out = {}
         for f in fields(self):
@@ -246,6 +258,28 @@ class RiskLimits:
                 value = "auto"
             out[f.name] = str(value)
         return out
+
+
+def _looser(name: str, old: Any, new: Any) -> bool:
+    if name == "reviewer_model":
+        return bool(old) and not new
+    if name == "reviewer_mode":
+        return old == "block" and new != "block"
+    if name == "reviewer_timeout_seconds":
+        return False  # how long a review waits doesn't let an order through
+    if name.startswith("allow_"):
+        return not old and new
+    if isinstance(old, bool):
+        return old and not new
+    if name in HIGHER_IS_STRICTER:
+        return new < old
+    if isinstance(old, Decimal | int):
+        return new > old
+    if name == "asset_classes":
+        return bool(new - old)
+    if name == "symbols":  # empty allows any symbol
+        return bool(old) and (not new or bool(new - old))
+    return bool(old - new)  # a block list that shrank
 
 
 REVIEWER_MODES = ("advise", "block")

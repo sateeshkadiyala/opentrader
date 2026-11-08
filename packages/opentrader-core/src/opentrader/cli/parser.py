@@ -208,6 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="install over items you already have (what it replaces is gone for good)",
     )
+    pack_install.add_argument(
+        "--allow-looser",
+        action="store_true",
+        help="with --yes: install even if it loosens a playbook or team you use now",
+    )
+    pack_install.add_argument("--risk", default=risk_default, help=argparse.SUPPRESS)
     pack_sub.add_parser("list", help="installed packs")
     pack_remove = pack_sub.add_parser("remove", help="take out what a pack installed")
     pack_remove.add_argument("name")

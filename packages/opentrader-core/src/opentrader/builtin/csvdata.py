@@ -62,7 +62,9 @@ class CsvConnector:
         ports=frozenset({Port.MARKET_DATA}),
         asset_classes=frozenset({AssetClass.EQUITY}),
         modes=frozenset({"paper", "live"}),
-        auth_fields=(AuthField("directory", "Folder with one <SYMBOL>.csv file per symbol"),),
+        auth_fields=(
+            AuthField("directory", "Folder with one <SYMBOL>.csv file per symbol", kind="path"),
+        ),
         description="Daily bars from local CSV files.",
     )
 

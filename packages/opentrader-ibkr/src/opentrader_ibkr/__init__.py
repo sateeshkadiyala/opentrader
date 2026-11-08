@@ -878,13 +878,12 @@ class IbkrConnector:
         asset_classes=frozenset({AssetClass.EQUITY, AssetClass.OPTION}),
         modes=frozenset({"paper", "live"}),
         auth_fields=(
-            AuthField(
-                "host", "TWS or IB Gateway host", required=False, help=f"default {DEFAULT_HOST}"
-            ),
+            AuthField("host", "TWS or IB Gateway host", required=False, default=DEFAULT_HOST),
             AuthField(
                 "port",
                 "API port",
                 required=False,
+                kind="number",
                 help="default 4002 for paper, 4001 for live (IB Gateway); TWS uses 7497 "
                 "for paper, 7496 for live",
             ),
@@ -892,7 +891,9 @@ class IbkrConnector:
                 "client_id",
                 "API client id",
                 required=False,
-                help=f"default {DEFAULT_CLIENT_ID}; each running opentrader needs its own",
+                help="each running opentrader needs its own",
+                kind="number",
+                default=str(DEFAULT_CLIENT_ID),
             ),
             AuthField(
                 "account_id",

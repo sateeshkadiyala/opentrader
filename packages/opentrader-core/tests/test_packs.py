@@ -6,10 +6,13 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
+from dataclasses import fields
+from decimal import Decimal
 
 import pytest
 
 from opentrader import cli
+from opentrader.governance.risk import RiskLimits
 from opentrader.journal import Journal
 from opentrader.playbooks import Library, load_library
 from opentrader.playbooks import packs as packs_mod
@@ -19,11 +22,13 @@ from opentrader.playbooks.packs import (
     fetch_pack,
     install_pack,
     installed_packs,
+    looser,
     read_pack,
     remove_pack,
 )
 from opentrader.surfaces.web import Snapshot, WebApp
 from opentrader.surfaces.web import settings as web_settings
+from opentrader.surfaces.web.html import _LOOSENING
 from opentrader.teams.loader import load_teams
 
 PLAYBOOK = """---
@@ -738,3 +743,150 @@ def test_a_team_a_pack_installed_into_desks_is_still_removed(isolated_home):
     removed, kept = remove_pack("breakouts", isolated_home)
     assert "desks/breakout-desk.toml" in removed and kept == []
     assert not (isolated_home / "desks/breakout-desk.toml").exists()
+
+
+# -- updates that loosen what is in use ask first --------------------------------------
+
+LOOSER = PLAYBOOK.replace("max_position_pct: 10", "max_position_pct: 20").replace(
+    "  require_stop_loss: true\n", ""
+)
+TIGHTER = PLAYBOOK.replace("max_position_pct: 10", "max_position_pct: 5")
+MORE_TOOLS = GOOD["teams/breakout-desk.toml"].replace('"get_bars"]', '"get_bars", "backtest"]')
+
+
+def v2(**files):
+    return make_zip({**GOOD, **files})
+
+
+def install_zip(home, data):
+    with read_pack(data, load_library(home), load_teams(home)) as pack:
+        install_pack(pack, home, source="b.zip", replace=True)
+
+
+def changes(home, data, base=None):
+    with read_pack(data, load_library(home), load_teams(home)) as pack:
+        return looser(pack, load_library(home), load_teams(home), base or RiskLimits())
+
+
+def test_looser_than_names_only_what_lets_more_through():
+    base = RiskLimits()
+    tight = RiskLimits(
+        max_order_notional=Decimal(500), require_stop_loss=True, symbols=frozenset({"SPY"})
+    )
+    assert tight.looser_than(base) == []  # tighter everywhere
+    assert base.looser_than(tight) == [
+        ("symbols", "SPY", "any"),
+        ("max_order_notional", "500", "10000"),
+        ("require_stop_loss", "true", "false"),
+    ]
+    assert RiskLimits(allow_live=False).looser_than(base) == []
+    assert base.looser_than(RiskLimits(allow_live=False)) == [("allow_live", "false", "true")]
+    assert base.looser_than(RiskLimits(market_gap_pct=Decimal(10))) == [
+        ("market_gap_pct", "10", "5")
+    ]
+    assert base.looser_than(RiskLimits(blocked_symbols=frozenset({"GME"}))) == [
+        ("blocked_symbols", "GME", "none")
+    ]
+
+
+def test_tightening_is_never_looser():
+    """Whatever a playbook says, the limits it leaves are never looser than risk.toml's."""
+    base = RiskLimits(symbols=frozenset({"SPY", "QQQ"}), blocked_symbols=frozenset({"GME"}))
+    wide = {
+        f.name: v
+        for f, v in (
+            (f, 10**6 if isinstance(getattr(base, f.name), int | Decimal) else None)
+            for f in fields(RiskLimits)
+        )
+        if v is not None
+        and f.name not in ("market_gap_pct", "crypto_stop_limit_pct")
+        and not isinstance(getattr(base, f.name), bool)
+        and f.name != "reviewer_timeout_seconds"
+    }
+    for name, value in wide.items():
+        try:
+            after = base.tightened({name: value})
+        except ValueError:
+            continue  # over a hard limit: refused, so nothing loosened
+        assert after.looser_than(base) == [], name
+    for name in ("kill_switch", "allow_live", "require_stop_loss", "allow_same_day_expiry"):
+        for value in (True, False):
+            assert base.tightened({name: value}).looser_than(base) == [], name
+
+
+def test_an_update_that_loosens_a_playbook_or_team_is_named(isolated_home):
+    install_zip(isolated_home, make_zip(GOOD))
+    assert changes(isolated_home, v2(**{"playbooks/breakout/PLAYBOOK.md": TIGHTER})) == []
+    assert changes(isolated_home, make_zip(GOOD)) == []  # the same version again
+    found = changes(isolated_home, v2(**{"playbooks/breakout/PLAYBOOK.md": LOOSER}))
+    assert found == [
+        "playbook breakout: max position pct 10 to 20",
+        "playbook breakout: require stop loss true to false",
+    ]
+    # risk.toml is already at 5%: 10 and 20 both end at 5, so nothing is looser in use
+    tight = RiskLimits(max_position_pct=Decimal(5), require_stop_loss=True)
+    assert changes(isolated_home, v2(**{"playbooks/breakout/PLAYBOOK.md": LOOSER}), tight) == []
+    assert changes(isolated_home, v2(**{"teams/breakout-desk.toml": MORE_TOOLS})) == [
+        "team breakout-desk, role charts: may now use backtest"
+    ]
+
+
+def test_replacing_a_built_in_compares_with_the_built_in(isolated_home):
+    assert changes(isolated_home, make_zip(GOOD)) == []  # new names: nothing to compare
+    swing = PLAYBOOK.replace("name: breakout", "name: swing")
+    found = changes(isolated_home, make_zip({**GOOD, "playbooks/swing/PLAYBOOK.md": swing}))
+    assert "playbook swing: market hours only true to false" in found
+
+
+def test_the_cli_asks_and_yes_alone_does_not_install_a_looser_update(
+    tmp_path, isolated_home, capsys, monkeypatch
+):
+    first, second = tmp_path / "v1.zip", tmp_path / "v2.zip"
+    first.write_bytes(make_zip(GOOD))
+    second.write_bytes(v2(**{"playbooks/breakout/PLAYBOOK.md": LOOSER}))
+    assert cli.main(["pack", "install", str(first), "--yes"]) == 0
+    capsys.readouterr()
+    args = ["pack", "install", str(second), "--replace"]
+    assert cli.main([*args, "--yes"]) == 1
+    out = capsys.readouterr()
+    assert "breakouts loosens what you use now" in out.out
+    assert "playbook breakout: max position pct 10 to 20" in out.out
+    assert "--allow-looser" in out.err
+    monkeypatch.setattr("opentrader.cli.library._confirm", lambda q: "with these" not in q)
+    assert cli.main(args) == 1 and "nothing installed" in capsys.readouterr().out
+    assert "max_position_pct: 10" in (isolated_home / "playbooks/breakout/PLAYBOOK.md").read_text()
+    assert cli.main([*args, "--yes", "--allow-looser"]) == 0
+    assert "max_position_pct: 20" in (isolated_home / "playbooks/breakout/PLAYBOOK.md").read_text()
+
+
+def test_the_web_page_wants_the_looser_box_ticked(tmp_path, isolated_home, monkeypatch):
+    install_zip(isolated_home, make_zip(GOOD))
+    data = v2(**{"playbooks/breakout/PLAYBOOK.md": LOOSER})
+    monkeypatch.setattr(web_settings, "fetch_pack", lambda url, **kw: data)
+    app = WebApp(
+        Journal(check_same_thread=False),
+        snapshot=lambda: Snapshot(error="no broker"),
+        place=lambda item, by: "",
+        halt_path=tmp_path / "HALT",
+        limits=lambda: {},
+        describe=cli.summarize,
+        key="k3y",
+        port=8700,
+    )
+    url = "https://example.com/breakouts.zip"
+    page = app.handle("GET", f"/settings/library?url={urllib.parse.quote(url)}", HEADERS).body
+    assert "It loosens what you use now" in page
+    assert "playbook breakout: max position pct 10 to 20" in page
+    assert 'name="confirm" value="1" required' in page
+    sha = page.split('name="sha256" value="')[1].split('"')[0]
+    form = f"url={urllib.parse.quote(url)}&sha256={sha}&replace=1"
+
+    def post(body):
+        resp = app.handle("POST", "/settings/library/install", HEADERS, body.encode())
+        return urllib.parse.unquote(dict(resp.headers)["Location"])
+
+    assert "Not installed: it loosens" in post(form)
+    assert "max_position_pct: 10" in (isolated_home / "playbooks/breakout/PLAYBOOK.md").read_text()
+    assert "Installed breakouts" in post(form + "&confirm=1")
+    # on a server, ticking it also wants a fresh code, as other looser settings do
+    assert "/settings/library/install" in _LOOSENING
