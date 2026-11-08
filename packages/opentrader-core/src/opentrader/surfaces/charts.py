@@ -23,9 +23,9 @@ def _scale(values: Sequence[float], lo: float, hi: float, top: float, bottom: fl
 
 def sparkline(values: Sequence[Decimal | float], width: int = 220, height: int = 44) -> str:
     """A bare trend line, rising green or falling red. Empty for fewer than two points."""
-    if len(values) < 2:
+    vals = [float(v) for v in values if math.isfinite(float(v))]
+    if len(vals) < 2:
         return ""
-    vals = [float(v) for v in values]
     ys = _scale(vals, min(vals), max(vals), 3, height - 3)
     step = width / (len(vals) - 1)
     points = " ".join(f"{i * step:.1f},{y:.1f}" for i, y in enumerate(ys))
@@ -46,10 +46,12 @@ def _ticks(lo: float, hi: float, about: int, unit: str) -> list[tuple[float, str
     """About `about` round prices between lo and hi (240, 260, 280 rather than 243.38),
     each with its label, to as many places as the step needs."""
     raw = (hi - lo) / (max(about, 1) + 1)
-    if raw <= 0:
+    if not math.isfinite(raw) or raw <= 0:
         return []
     power = math.floor(math.log10(raw))
     mult = next(m for m in (1, 2, 2.5, 5, 10) if m * 10**power >= raw)
+    if mult == 10:  # a step of 10**(power+1) needs that power's places, not one more
+        mult, power = 1, power + 1
     step = mult * 10**power
     places = 0 if step >= 1 and float(step).is_integer() else max(2, -power + (mult == 2.5))
     first = math.ceil(lo / step)
@@ -82,10 +84,20 @@ def price_chart(
     class for the svg (see `responsive_chart`); `stamp` the strftime for the two dates
     (chosen from the span when None); `labels` one hover label per point; `unit` goes before
     each amount ("$")."""
+    # a bad quote (NaN or infinity) has no place on the chart, and would break the scale
+    kept = [i for i, c in enumerate(closes) if math.isfinite(float(c))]
+    if len(kept) < len(closes):
+        dates = [dates[i] for i in kept] if len(dates) == len(closes) else dates
+        labels = (
+            [labels[i] for i in kept]
+            if labels is not None and len(labels) == len(closes)
+            else labels
+        )
+        closes = [closes[i] for i in kept]
     if len(closes) < 2:
         return f'<p class="muted">{escape(empty)}</p>'
     vals = [float(c) for c in closes]
-    marks = [float(v) for _, v in levels]
+    marks = [float(v) for _, v in levels if math.isfinite(float(v))]
     lo, hi = min(vals + marks), max(vals + marks)
     pad = (hi - lo) * 0.06 or 1.0
     lo, hi = lo - pad, hi + pad

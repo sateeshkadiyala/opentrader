@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 
@@ -593,3 +595,36 @@ def test_run_refuses_a_pass_interval_longer_than_a_job_window(capsys):
     with pytest.raises(SystemExit):
         cli.main(["run", "--every", "3600"])
     assert "at most 1800 seconds" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM from a thread is POSIX only")
+def test_a_loop_whose_parent_died_runs_its_cleanup():
+    # the watch thread ends the loop while the main thread sleeps between passes
+    script = """
+import threading, time
+from opentrader.cli.automation import exit_on_sigterm
+from opentrader.surfaces import runner
+exit_on_sigterm()
+started = threading.Event()
+threading.Thread(target=lambda: (started.wait(), runner._end()), daemon=True).start()
+try:
+    started.set()
+    time.sleep(30)
+finally:
+    print("cleanup ran", flush=True)
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=20
+    )
+    assert "cleanup ran" in done.stdout
+    assert done.returncode != 1  # not the hard exit
+
+
+def test_the_cli_runs_as_a_module():
+    done = subprocess.run(
+        [sys.executable, "-m", "opentrader.cli", "--version"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0 and done.stdout.startswith("opentrader ")

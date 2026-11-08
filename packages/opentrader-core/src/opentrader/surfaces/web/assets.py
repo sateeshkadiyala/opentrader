@@ -410,6 +410,10 @@ label.live input { margin-right: 6px; }
   .table.stack td:first-child { font-weight: 600; }
   .table.stack td:first-child::before { content: none; }
   .table.stack td[data-label=""] { flex-direction: row; justify-content: flex-end; gap: 6px; }
+  .table.stack td:has(form.rename), .table.stack td:nth-child(2):nth-last-child(2) {
+    grid-column: 1 / -1; }
+  .table.stack form.rename { align-self: stretch; min-width: 0; }
+  .table.stack form.rename input { flex: 1; width: auto; }
   .table.stack td[data-label=""]::before { content: none; }
   .table.stack td:empty { display: none; }
   .chart.wide { display: none; } .chart.narrow { display: block; }

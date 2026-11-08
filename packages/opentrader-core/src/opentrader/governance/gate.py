@@ -208,6 +208,11 @@ class OrderGate:
         self.playbook = playbook
         self.queue = queue  # unattended runs: tickets wait in the inbox for the user
         self.approved_by = approved_by
+        # set when the broker confirmed that the last order it failed to send never arrived
+        self.refused = False
+        # the inbox ticket being placed, if any: journaled with the approval so that a lost
+        # answer found on a later sync settles that ticket too
+        self.inbox_ticket: str | None = None
         self.reviewer = reviewer  # asked about each ticket when risk.toml turns it on
         self.desk = desk  # the desk whose lead proposes here; on each proposal, for results
         self._clock = clock
@@ -230,6 +235,7 @@ class OrderGate:
         is still open by then. `reviewed`: the reviewer's verdict the user already saw on
         this order (the web UI's review, an inbox ticket), used again instead of asking the
         reviewer twice while it is fresh."""
+        self.refused = False
         self.sync()
         intent = self._shape(intent)
         ticket_id = f"t-{uuid.uuid4().hex[:10]}"
@@ -383,6 +389,8 @@ class OrderGate:
         approved: dict[str, Any] = {"approval": approval, "client_id": client_id}
         if plan is not None:
             approved["protect"] = plan
+        if self.inbox_ticket is not None:
+            approved["inbox"] = self.inbox_ticket
         self.journal.record("approval", approved, account_ref=account, ticket_id=ticket_id)
         try:
             order = self.broker.submit(issue(sent, approval, client_id))
@@ -406,27 +414,39 @@ class OrderGate:
 
     def _lost_answer(self, exc: Exception, client_id: str, account: str, ticket_id: str) -> Order:
         """Sending failed: the order the broker took anyway, when it can be asked and has it
-        (the answer was lost, not the order). Otherwise the error is journaled and raised,
-        as `SubmitUnknown` when the broker couldn't be asked."""
+        (the answer was lost, not the order). When it has none, the error is journaled and
+        raised, with `refused` set: nothing went out. Otherwise (the broker couldn't be asked,
+        or can't look orders up at all) it is raised as `SubmitUnknown`."""
         msg = f"{type(exc).__name__}: {exc}"
-        if isinstance(self.broker, FindsOrders):
-            try:
-                found = self.broker.find(client_id)
-            except Exception:
-                self.journal.record(
-                    "order_error",
-                    {"error": msg, "unknown": True},
-                    account_ref=account,
-                    ticket_id=ticket_id,
-                )
-                raise SubmitUnknown(
-                    f"{msg}; the broker couldn't be asked whether the order arrived, so it "
-                    "may be live: opentrader looks it up on the next sync and won't send it "
-                    "again"
-                ) from exc
-            if found is not None:
-                return found
+        if not isinstance(self.broker, FindsOrders):
+            self.journal.record(
+                "order_error",
+                {"error": msg, "unknown": True},
+                account_ref=account,
+                ticket_id=ticket_id,
+            )
+            raise SubmitUnknown(
+                f"{msg}; this broker can't be asked whether the order arrived, so it may be "
+                "live: check the broker's own orders before placing it again"
+            ) from exc
+        try:
+            found = self.broker.find(client_id)
+        except Exception:
+            self.journal.record(
+                "order_error",
+                {"error": msg, "unknown": True},
+                account_ref=account,
+                ticket_id=ticket_id,
+            )
+            raise SubmitUnknown(
+                f"{msg}; the broker couldn't be asked whether the order arrived, so it "
+                "may be live: opentrader looks it up on the next sync and won't send it "
+                "again"
+            ) from exc
+        if found is not None:
+            return found
         self.journal.record("order_error", {"error": msg}, account_ref=account, ticket_id=ticket_id)
+        self.refused = True
         raise exc
 
     def _unconfirmed(self, account_ref: str) -> None:
@@ -461,8 +481,20 @@ class OrderGate:
                     account_ref=account,
                     ticket_id=approved.ticket_id,
                 )
+                if approved.payload.get("inbox"):  # never sent: the ticket is free again
+                    self.journal.record("inbox_released", {}, ticket_id=approved.payload["inbox"])
                 continue
             self._record_order(found, approved.ticket_id)
+            if approved.payload.get("inbox"):
+                self.journal.record(
+                    "inbox_resolved",
+                    {
+                        "status": "approved",
+                        "by": approved.payload["approval"]["approved_by"],
+                        "note": f"placed as {approved.ticket_id} (found on the broker later)",
+                    },
+                    ticket_id=approved.payload["inbox"],
+                )
             plan = approved.payload.get("protect")
             if plan and found.status is not OrderStatus.REJECTED:
                 self.journal.record(
@@ -579,6 +611,7 @@ class OrderGate:
             orders = self.broker.orders()
         except Exception:
             return  # the broker can't be read now; the desk still shows shares without a stop
+        waiting = {o.order_id for o in orders if o.status not in TERMINAL}
         for symbol, (shares, what) in moved.items():
             held = sum((p.quantity for p in positions if p.instrument.symbol == symbol), Decimal(0))
             stops = [
@@ -588,6 +621,8 @@ class OrderGate:
                 and o.intent.side is Side.SELL
                 and o.intent.order_type in (OrderType.STOP, OrderType.STOP_LIMIT)
                 and o.status not in TERMINAL
+                # a bracket's stop waits with its buy: it guards shares not bought yet
+                and o.parent_id not in waiting
             ]
             selling = sum((o.intent.quantity - o.filled_quantity for o in stops), Decimal(0))
             canceled, failed = [], []
@@ -1025,18 +1060,22 @@ class OrderGate:
         or expired part filled included). Repeats of the last journaled state are skipped, so
         a cancel of a filled order or a second sync never records the fill again; the check
         and the write are one transaction, so neither does a sync in another process at once.
-        A spread's fill is journaled once it is done filling, with each leg's fills."""
+        A spread's fill is journaled once it is done filling (part filled, too), with each
+        leg's fills."""
 
         def records(last: JournalEvent | None) -> list[tuple[str, dict[str, Any]]]:
             out: list[tuple[str, dict[str, Any]]] = [("order", {"order": order})]
             before, before_avg = _filled(last)
             if order.intent.legs:
-                if order.status is OrderStatus.FILLED:
+                # booked once it is done filling: in full, or canceled or expired part filled
+                if order.status in TERMINAL and order.filled_quantity > before:
                     fill: dict[str, Any] = {
                         "quantity": order.filled_quantity,
                         "price": order.avg_fill_price,
                         "legs": spread_fills(order),  # what each leg filled at, for results
                     }
+                    if order.status is not OrderStatus.FILLED:
+                        fill["partial"] = True
                     if order.filled_at is not None:
                         fill["filled_at"] = order.filled_at
                     out.append(("fill", fill))

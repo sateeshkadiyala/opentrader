@@ -283,6 +283,84 @@ def test_a_ticket_declined_at_the_prompt_is_free_again():
     assert inbox.claim(item.ticket_id, "user:local") is not None
 
 
+def test_a_journal_error_after_the_order_went_out_keeps_the_ticket_held():
+    import sqlite3
+
+    gate, broker, journal, clock = setup()
+    inbox, item = queued(journal, clock)
+    real, calls = journal.record_order_if, []
+
+    def locked_once(*args, **kw):  # another process holds the journal's write lock
+        if not calls:
+            calls.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kw)
+
+    journal.record_order_if = locked_once
+    with pytest.raises(sqlite3.OperationalError):
+        cli.place_ticket(inbox, gate, item, "user:local", lambda t: True, [])
+    assert len(broker.paper.orders()) == 1
+    assert inbox.claim(item.ticket_id, "user:local") is None
+
+
+class NoFind:
+    """A Flaky broker that can't look an order up by its client id (Schwab)."""
+
+    def __init__(self, clock):
+        self.flaky = Flaky(clock)
+        self.paper, self.mode = self.flaky.paper, self.flaky.mode
+        self.account, self.positions = self.flaky.account, self.flaky.positions
+        self.orders, self.cancel, self.submit = (
+            self.flaky.orders,
+            self.flaky.cancel,
+            self.flaky.submit,
+        )
+
+
+def test_a_lost_answer_on_a_broker_that_cant_look_orders_up_keeps_the_ticket_held():
+    clock = Clock()
+    broker = NoFind(clock)
+    journal = Journal(clock=clock)
+    gate = OrderGate(broker, Prices(), journal, approver=lambda t: True, clock=clock)
+    inbox, item = queued(journal, clock)
+    broker.flaky.send = "lost"  # placed, then the answer timed out
+    with pytest.raises(SubmitUnknown, match="check the broker"):
+        cli.place_ticket(inbox, gate, item, "user:local", lambda t: True, [])
+    assert inbox.claim(item.ticket_id, "user:local") is None
+    assert len(broker.paper.orders()) == 1
+    [error] = journal.events(kind="order_error")
+    assert error.payload["unknown"] is True
+
+
+def test_a_ticket_found_on_the_broker_later_shows_as_placed():
+    gate, broker, journal, clock = setup()
+    inbox, item = queued(journal, clock)
+    broker.send = "died"
+    with pytest.raises(Killed):
+        cli.place_ticket(inbox, gate, item, "user:local", lambda t: True, [])
+    clock.wait(minutes=3)
+    broker.send = "ok"
+    gate.sync()  # the next process finds the order
+    clock.wait(days=1)
+    placed = inbox.get(item.ticket_id, clock())
+    assert placed.status == "approved" and "found on the broker later" in placed.note
+
+
+def test_a_ticket_the_broker_never_got_after_a_crash_is_free_again():
+    gate, broker, journal, clock = setup()
+    inbox, item = queued(journal, clock)
+
+    def killed_before_sending(order):
+        raise Killed
+
+    broker.submit = killed_before_sending  # the process stopped before the order went out
+    with pytest.raises(Killed):
+        cli.place_ticket(inbox, gate, item, "user:local", lambda t: True, [])
+    clock.wait(minutes=3)
+    gate.sync()  # the broker has no such order
+    assert inbox.claim(item.ticket_id, "user:local") is not None
+
+
 # --- the paper broker ----------------------------------------------------------------------
 
 

@@ -232,6 +232,11 @@ def _alive(pid: int) -> bool:
 
 def _end() -> None:
     """Stop the way Ctrl-C or `kill` would, so the loop's cleanup runs; then for sure."""
-    signal.raise_signal(signal.SIGTERM)  # os.kill on Windows ends the process outright
+    if sys.platform == "win32":
+        signal.raise_signal(signal.SIGTERM)  # os.kill on Windows ends the process outright
+    else:
+        # to the whole process: raise_signal would send it to this (watching) thread only,
+        # leaving the main thread asleep until the hard exit below
+        os.kill(os.getpid(), signal.SIGTERM)
     time.sleep(5)
     os._exit(1)

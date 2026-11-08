@@ -298,13 +298,25 @@ class RateLimit:
             return True
 
 
-def _drain(request: Any) -> None:
-    """Read one request's head and body, which a client may send in several pieces, up to
-    MAX_BODY past the head. Stops early when the client goes quiet or closes."""
+def _drain(request: Any, wait: float = 1.0) -> None:
+    """Read the rest of a request we are about to turn away, so the reply reaches the
+    client (Windows aborts a connection closed with unread data). It runs on the accept
+    thread, so `wait` bounds the whole read: a client sending a byte at a time cannot hold
+    the webhook up past it."""
+    deadline = time.monotonic() + wait
+
+    def recv(size: int) -> bytes:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return b""
+        request.settimeout(left)
+        piece: bytes = request.recv(size)
+        return piece
+
     data = b""
     limit = MAX_BODY + 8192
     while b"\r\n\r\n" not in data and len(data) < limit:
-        piece = request.recv(limit - len(data))
+        piece = recv(limit - len(data))
         if not piece:
             return
         data += piece
@@ -316,7 +328,7 @@ def _drain(request: Any) -> None:
             length = min(int(value.strip()), MAX_BODY)
     left = length - len(rest)
     while left > 0:
-        piece = request.recv(min(left, 65536))
+        piece = recv(min(left, 65536))
         if not piece:
             return
         left -= len(piece)
@@ -337,10 +349,10 @@ class _Server(ThreadingHTTPServer):
                 f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
             )
             try:
-                request.settimeout(0.5)
                 # read the request first: closing with it unread resets the connection, and
                 # the client sees a broken pipe instead of the 503
                 _drain(request)
+                request.settimeout(0.5)
                 request.sendall(head.encode() + body)
             except OSError:
                 pass
