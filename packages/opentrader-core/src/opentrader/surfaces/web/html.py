@@ -38,6 +38,7 @@ _NAV = [
     ("/journal", "Journal"),
     ("/report", "Results"),
     ("/backtest", "Backtest"),
+    ("/marketplace", "Marketplace"),
     ("/settings", "Settings"),
 ]
 
@@ -118,6 +119,7 @@ def _side(
             href == here
             or (href == "/settings" and settings)
             or (href == "/report" and here.startswith("/report/"))
+            or (href == "/marketplace" and here.startswith("/marketplace/"))
         )
         cls = ' class="here" aria-current="page"' if chosen else ""
         links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')

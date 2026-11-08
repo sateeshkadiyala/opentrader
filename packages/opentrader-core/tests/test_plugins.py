@@ -16,7 +16,6 @@ from opentrader.core import Port
 from opentrader.desks.loader import load_desks
 from opentrader.playbooks import load_library
 from opentrader.plugins import (
-    OFFICIAL,
     ManifestError,
     PackageSource,
     load_host,
@@ -115,7 +114,7 @@ def test_every_connector_in_this_repo_belongs_to_an_official_plugin(tmp_path):
     from opentrader.cli.common import connector_registry
 
     assert owned == {d.id for d in connector_registry().descriptors()}
-    assert set(OFFICIAL) <= {p.id for p in host.plugins}
+    assert host.available() == []  # every Official plugin is installed in the workspace
     assert host.owner("connector", "telegram-user").id == "telegram"
     assert host.owner("playbook", "swing").id == "starter"
     assert host.owner("desk", "swing-desk").id == "starter"
@@ -203,6 +202,41 @@ def test_saying_publisher_opentrader_does_not_make_it_official(tmp_path):
     assert not plugin.official
     assert plugin.publisher == "unverified"
     assert "not the Official alpaca plugin" in plugin.problems[0]
+
+
+def test_an_official_package_with_a_changed_manifest_is_not_official(tmp_path):
+    text = manifest(id="alpaca", publisher="opentrader")
+    plugin = fake_host(tmp_path, text, dist="opentrader-alpaca").get("alpaca")
+    assert not plugin.official and plugin.publisher == "unverified"
+    assert "differs from the one opentrader published" in plugin.problems[0]
+
+
+def test_the_catalog_lists_official_plugins_that_are_not_installed(tmp_path):
+    registry = ConnectorRegistry()
+    home = tmp_path / "home"
+    host = load_host(
+        connectors=registry, library=load_library(home), desks=load_desks(home), packages=[]
+    )
+    missing = {e.id: e for e in host.available()}
+    assert "alpaca" in missing and "paper" not in missing  # shipped ones are always here
+    assert missing["alpaca"].install == "pip install opentrader-alpaca"
+    assert {p.kind for p in missing["alpaca"].parts} == {"connector"}
+
+
+def test_the_catalog_is_current():
+    """catalog.json is generated from the manifests; after changing one, run
+    `python -m opentrader.plugins.build_catalog`."""
+    from opentrader.plugins.catalog import CATALOG_FILE, build_catalog, official_plugins, render
+
+    assert CATALOG_FILE.read_text(encoding="utf-8") == render(build_catalog(official_plugins()))
+
+
+def test_a_missing_catalog_makes_nothing_official(tmp_path):
+    from opentrader.plugins.catalog import load_catalog
+
+    assert load_catalog(tmp_path / "none.json").entries == ()
+    (tmp_path / "bad.json").write_text("{", encoding="utf-8")
+    assert load_catalog(tmp_path / "bad.json").entries == ()
 
 
 def test_a_port_contract_from_another_version_is_a_problem(tmp_path):

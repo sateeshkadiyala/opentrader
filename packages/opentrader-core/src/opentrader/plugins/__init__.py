@@ -8,8 +8,8 @@ once. Governance (risk.toml, standing rules, live trading) is not a plugin and n
 change it.
 """
 
+from .catalog import Catalog, CatalogEntry, load_catalog
 from .host import (
-    OFFICIAL,
     PackageSource,
     Plugin,
     PluginHost,
@@ -31,7 +31,8 @@ from .manifest import (
 __all__ = [
     "KINDS",
     "MANIFEST_FILE",
-    "OFFICIAL",
+    "Catalog",
+    "CatalogEntry",
     "ConnectorEntry",
     "ManifestError",
     "PackageSource",
@@ -42,6 +43,7 @@ __all__ = [
     "PluginHost",
     "PluginManifest",
     "find_packages",
+    "load_catalog",
     "load_host",
     "opentrader_version",
     "parse_manifest",

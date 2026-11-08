@@ -470,6 +470,11 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         on_connected=connected,
     )
 
+    from ..surfaces.market_ui import MarketPanel
+    from .plugins import plugin_host
+
+    market_panel = MarketPanel(plugin_host, lambda: [r for r in (args.broker, args.data) if r])
+
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args, desk_connectors, journal),
@@ -499,6 +504,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         trading=trader,
         mcp=mcp_panel,
         connectors=connectors_panel,
+        market=market_panel,
         remote=remote,
     )
 
