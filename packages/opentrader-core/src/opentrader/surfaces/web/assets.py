@@ -201,6 +201,11 @@ label.code input { width: 8em; font-size: 17px; letter-spacing: .15em; font-weig
 .signin label { display: flex; flex-direction: column; gap: 3px; margin: 0 0 12px;
   font-size: 13px; }
 .signin input { width: 100%; box-sizing: border-box; }
+.keysform { max-width: 28em; margin: 10px 0 0; }
+.keysform label { display: flex; flex-direction: column; gap: 3px; margin: 0 0 10px;
+  font-size: 13px; }
+.keysform input, .keysform select { width: 100%; box-sizing: border-box; }
+.keysform .muted { font-size: 12px; font-weight: 400; }
 .riskform .grid { align-items: start; }
 .riskform label .muted { font-size: 11.5px; }
 .doctor { list-style: none; padding: 12px 16px; font-size: 13.5px; }

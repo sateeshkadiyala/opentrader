@@ -1032,9 +1032,15 @@ class PaperConnector:
         modes=frozenset({"paper"}),
         auth_fields=(
             AuthField(
-                "starting_cash", "Starting cash (USD)", required=False, help="Default 100000"
+                "starting_cash",
+                "Starting cash (USD)",
+                required=False,
+                kind="number",
+                default="100000",
             ),
-            AuthField("state_path", "File to keep the paper account in", required=False),
+            AuthField(
+                "state_path", "File to keep the paper account in", required=False, kind="path"
+            ),
         ),
         description="Simulated fills against live quotes. No money moves.",
     )

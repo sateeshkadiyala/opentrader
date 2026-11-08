@@ -167,3 +167,11 @@ journal. Orders you place in TWS show up under their IBKR permanent id.
 
 The account part is your own label, so `alpaca:paper` and `alpaca:swing` can hold two
 different paper accounts.
+
+`connect` asks for each setting the way the connector describes it: secrets hidden as you
+type, a whole number where one is needed, the choices when there are a few (Alpaca's feed is
+`iex` or `sip`), and the default an empty answer takes. The web UI's Settings → Connectors
+draws the same form for each account the UI uses, checks the keys with one real call before
+saving them, and has **Test**: keys that stop working (revoked at the broker, say) mark the
+account as needing sign-in again, with the form open. A live account takes keys there only
+once `opentrader live enable` is on for it.

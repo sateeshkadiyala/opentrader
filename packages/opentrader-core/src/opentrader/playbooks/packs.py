@@ -495,6 +495,51 @@ def _excerpt(text: str, match: re.Match[str], width: int = 160) -> str:
 # -- installing ----------------------------------------------------------------------------
 
 
+def looser(pack: Pack, library: Library, teams: Any, base: Any) -> list[str]:
+    """What installing `pack` loosens next to what is in use now, in words: a playbook
+    whose limits (applied to `base`, the risk.toml limits) let more through than the one it
+    replaces, or that may now use more tools, and a team role with more tools. Each is a
+    change to ask about first, even though each playbook on its own only tightens risk.toml.
+    Empty for a pack that only adds new names or tightens."""
+    from ..teams.loader import read_team
+
+    if pack.root is None:
+        raise PackError("the pack is closed")
+    out: list[str] = []
+    for folder in _folders(pack.root / "playbooks"):
+        new = read_playbook(folder, "pack")
+        old = library.playbooks.get(new.name)
+        if old is None:
+            continue
+        try:
+            before = base.tightened(old.risk)
+        except ValueError:
+            continue  # the one in use can't run with these limits, so nothing is loosened
+        try:
+            after = base.tightened(new.risk)
+        except ValueError:
+            continue  # nor can this one: it refuses every order
+        for name, was, now in after.looser_than(before):
+            out.append(f"playbook {new.name}: {name.replace('_', ' ')} {was} to {now}")
+        if old.tools is not None:
+            added = sorted(set(new.tools) - set(old.tools)) if new.tools is not None else None
+            if added is None:
+                out.append(f"playbook {new.name}: may now use every tool, not only its list")
+            elif added:
+                out.append(f"playbook {new.name}: may now use {', '.join(added)}")
+    for path in _team_files(pack.root):
+        team = read_team(path, "pack")
+        current = teams.teams.get(team.name) if teams is not None else None
+        if current is None:
+            continue
+        for role in team.roles:
+            had = current.role(role.name)
+            added = sorted(set(role.tools) - set(had.tools if had is not None else ()))
+            if added:
+                out.append(f"team {team.name}, role {role.name}: may now use {', '.join(added)}")
+    return out
+
+
 class PackConflict(PackError):
     """Installing would go over items you have (or a pack of the same name)."""
 

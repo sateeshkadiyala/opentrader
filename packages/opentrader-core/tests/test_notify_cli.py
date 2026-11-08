@@ -209,7 +209,7 @@ def test_connect_email_asks_for_the_server_and_hides_the_password(
     out = capsys.readouterr().out
     assert [a.strip() for a in asked] == [
         "SMTP server:",
-        "Port:",
+        "Port (Enter for 587):",
         "User name:",
         "From address:",
     ]

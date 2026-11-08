@@ -77,7 +77,15 @@ Links must be https. Installing never overwrites a playbook, skill or team of yo
 you pass `--replace`; one with a built-in's name shadows it without touching it.
 `--replace` is permanent: what it installs over isn't kept. `~/.opentrader/packs.toml`
 records each file a pack put in, so `remove` takes out exactly those, and keeps any
-you changed or added since. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
+you changed or added since.
+
+A pack can be a new version of one you have, or replace a built-in playbook. Each playbook
+only tightens your risk.toml, but a new one can still let more through than the one you use
+now: a higher position limit, a stop-loss no longer required, more tools, or a team role with
+more tools. Install lists each of those (worked out with your risk.toml, so a limit
+risk.toml already caps doesn't count) and asks first. `--yes` alone won't install it; add
+`--allow-looser` once you've read the list. The web UI wants a box ticked, and on a server
+a fresh code too. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
 link to check a pack, install it, or remove one.
 
 ## Teams

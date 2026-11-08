@@ -802,7 +802,8 @@ class SchwabConnector:
                 "callback_url",
                 "Callback URL",
                 required=False,
-                help=f"as registered with the app (default {DEFAULT_CALLBACK})",
+                help="as registered with the app",
+                default=DEFAULT_CALLBACK,
             ),
             AuthField(
                 "account_number",

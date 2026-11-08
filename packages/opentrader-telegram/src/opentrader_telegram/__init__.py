@@ -457,7 +457,9 @@ class TelegramUserConnector:
         title="Telegram (your account)",
         ports=frozenset({Port.SIGNALS}),
         auth_fields=(
-            AuthField("api_id", "API ID from my.telegram.org", env=("TELEGRAM_API_ID",)),
+            AuthField(
+                "api_id", "API ID from my.telegram.org", env=("TELEGRAM_API_ID",), kind="number"
+            ),
             AuthField(
                 "api_hash", "API hash from my.telegram.org", secret=True, env=("TELEGRAM_API_HASH",)
             ),

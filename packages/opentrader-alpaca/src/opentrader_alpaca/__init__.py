@@ -929,7 +929,10 @@ class AlpacaConnector:
                 "feed",
                 "Market data feed",
                 required=False,
-                help="iex (free, default) or sip (paid plans)",
+                help="iex is free; sip needs a paid plan",
+                kind="choice",
+                choices=("iex", "sip"),
+                default="iex",
             ),
         ),
         description="US stocks, options and crypto: paper or live account, positions, orders, "

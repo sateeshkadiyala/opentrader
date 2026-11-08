@@ -173,7 +173,13 @@ class EmailConnector:
         ports=frozenset({Port.NOTIFIER}),
         auth_fields=(
             AuthField("host", "SMTP server", help="such as smtp.gmail.com or smtp.fastmail.com"),
-            AuthField("port", "Port", help=f"{STARTTLS_PORT} (STARTTLS) or {TLS_PORT} (TLS)"),
+            AuthField(
+                "port",
+                "Port",
+                help=f"{STARTTLS_PORT} (STARTTLS) or {TLS_PORT} (TLS)",
+                kind="number",
+                default=str(STARTTLS_PORT),
+            ),
             AuthField("username", "User name", help="often your email address"),
             AuthField("from_address", "From address", help="the address mail comes from"),
             AuthField(

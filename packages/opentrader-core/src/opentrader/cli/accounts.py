@@ -80,11 +80,29 @@ def _pass_interval(text: str) -> int:
     return seconds
 
 
-def _ask(field: AuthField) -> str:
+def _ask(field: AuthField, tries: int = 3) -> str:
+    """One field, asked for as its schema says: hidden for a secret, the choices and the
+    default shown, and asked again (up to `tries` times) when the answer doesn't fit."""
     if field.help:
         print(f"  {field.label}: {field.help}")
-    prompt = f"  {field.label}{'' if field.required else ' (optional, Enter to skip)'}: "
-    return (getpass.getpass(prompt) if field.secret else input(prompt)).strip()
+    hints = []
+    if field.choices:
+        hints.append(" or ".join(field.choices))
+    if field.default:
+        hints.append(f"Enter for {field.default}")
+    elif not field.required:
+        hints.append("optional, Enter to skip")
+    shown = f" ({'; '.join(hints)})" if hints else ""
+    prompt = f"  {field.label}{shown}: "
+    for attempt in range(tries):
+        answer = getpass.getpass(prompt) if field.secret else input(prompt)
+        try:
+            return field.parse(answer)
+        except ValueError as exc:
+            if attempt == tries - 1:
+                raise
+            print(f"  {exc}; try again")
+    raise AssertionError("unreachable")
 
 
 def _usage(parsed: ConnectorRef, connector: Any) -> str:
@@ -132,7 +150,11 @@ def connect(ref: str, check: bool = True) -> int:
     values: dict[str, str] = {}
     try:
         for field in desc.auth_fields:
-            value = _ask(field)
+            try:
+                value = _ask(field)
+            except ValueError as exc:
+                print(f"error: {exc}; nothing was saved", file=sys.stderr)
+                return 2
             if not value and field.required:
                 print(f"error: {field.label} is required; nothing was saved", file=sys.stderr)
                 return 2

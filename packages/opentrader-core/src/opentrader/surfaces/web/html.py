@@ -413,7 +413,11 @@ def _chat_entry(e: Entry) -> str:
     return f'<div class="note">{text}</div>'
 
 
-_LOOSENING = ("/settings/risk/confirm", "/settings/mcp/tier")  # a ticked confirm loosens
+_LOOSENING = (
+    "/settings/risk/confirm",
+    "/settings/mcp/tier",
+    "/settings/library/install",
+)  # a ticked confirm loosens
 
 
 _POST_FORM = re.compile(r'(<form method="post"[^>]*>)')

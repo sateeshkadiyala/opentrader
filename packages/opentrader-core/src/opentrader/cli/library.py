@@ -8,14 +8,15 @@ import sys
 from pathlib import Path
 
 from ..core.paths import home
+from ..governance.risk import RiskLimits
 from ..playbooks import Library
 from ..playbooks.packs import (
-    PackError,
     conflicts,
     export_pack,
     fetch_pack,
     install_pack,
     installed_packs,
+    looser,
     printable,
     read_pack,
     remove_pack,
@@ -94,6 +95,21 @@ def pack_command(args: argparse.Namespace) -> int:
             if what == "show":
                 return 0
             taken = conflicts(pack, where)
+            base = RiskLimits.load(Path(args.risk) if args.risk else None)
+            loosens = looser(pack, library(), team_library(), base)
+            if loosens:
+                print(f"{pack.name} loosens what you use now (your risk.toml still applies):")
+                print("\n".join(printable(f"  {line}") for line in loosens))
+                if args.yes and not args.allow_looser:
+                    print(
+                        "error: it loosens limits, so --yes alone doesn't install it; add "
+                        "--allow-looser once you've read the above",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if not args.yes and not _confirm(f"install {pack.name} with these? [y/N] "):
+                    print("nothing installed")
+                    return 1
             question = f"install {pack.name}? [y/N] "
             if taken and args.replace:
                 question = (
@@ -104,7 +120,7 @@ def pack_command(args: argparse.Namespace) -> int:
                 print("nothing installed")
                 return 1
             paths = install_pack(pack, where, source=source, replace=args.replace)
-    except (PackError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {safe_error(str(exc))}", file=sys.stderr)
         return 2
     print(f"installed {pack.name} into {where}: {', '.join(paths)}")
