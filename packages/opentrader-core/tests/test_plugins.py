@@ -13,7 +13,6 @@ from opentrader import cli
 from opentrader.connectors import ConnectorDescriptor, ConnectorRegistry
 from opentrader.connectors.mcp import McpServerConfig
 from opentrader.core import Port
-from opentrader.desks.loader import load_desks
 from opentrader.playbooks import load_library
 from opentrader.plugins import (
     ManifestError,
@@ -23,6 +22,7 @@ from opentrader.plugins import (
     satisfies,
 )
 from opentrader.plugins.host import find_packages
+from opentrader.teams.loader import load_teams
 
 GOOD = {
     "manifest_version": 1,
@@ -97,7 +97,7 @@ def real_host(tmp_path, **kw):
     return load_host(
         connectors=connector_registry(),
         library=load_library(tmp_path),
-        desks=load_desks(tmp_path),
+        teams=load_teams(tmp_path),
         home=tmp_path,
         **kw,
     )
@@ -117,7 +117,7 @@ def test_every_connector_in_this_repo_belongs_to_an_official_plugin(tmp_path):
     assert host.available() == []  # every Official plugin is installed in the workspace
     assert host.owner("connector", "telegram-user").id == "telegram"
     assert host.owner("playbook", "swing").id == "starter"
-    assert host.owner("desk", "swing-desk").id == "starter"
+    assert host.owner("team", "swing-team").id == "starter"
 
 
 def test_what_a_plugin_can_do_is_computed_from_its_parts(tmp_path):
@@ -165,7 +165,7 @@ def fake_host(tmp_path, manifest=None, dist="acme-labs-opentrader", connector=No
     return load_host(
         connectors=registry,
         library=load_library(home),
-        desks=load_desks(home),
+        teams=load_teams(home),
         home=home,
         packages=[PackageSource(dist, "1.2.3", root, ("acme",))],
     )
@@ -215,7 +215,7 @@ def test_the_catalog_lists_official_plugins_that_are_not_installed(tmp_path):
     registry = ConnectorRegistry()
     home = tmp_path / "home"
     host = load_host(
-        connectors=registry, library=load_library(home), desks=load_desks(home), packages=[]
+        connectors=registry, library=load_library(home), teams=load_teams(home), packages=[]
     )
     missing = {e.id: e for e in host.available()}
     assert "alpaca" in missing and "paper" not in missing  # shipped ones are always here
@@ -285,7 +285,7 @@ def test_two_plugins_with_one_id_are_both_listed_and_the_clash_reported(tmp_path
     host = load_host(
         connectors=registry,
         library=load_library(home),
-        desks=load_desks(home),
+        teams=load_teams(home),
         packages=[
             PackageSource("acme-one", "1", root),
             PackageSource("acme-two", "1", root),

@@ -27,7 +27,6 @@ from ..connectors.tools import broker_tools, market_data_tools
 from ..core.paths import home
 from ..core.ports import BrokerPort, MarketDataPort, Port
 from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
-from ..desks import Consult, DeskLibrary, load_desks
 from ..governance import (
     GATE_APPROVED,
     OrderGate,
@@ -44,6 +43,7 @@ from ..runtime.engine import (
     EventHandler,
     ToolRun,
 )
+from ..teams import Consult, TeamLibrary, load_teams
 from ..tools import BUILTIN_TOOLS, ToolRegistry, ToolSpec
 from ..triggers import (
     AutomationConfig,
@@ -56,9 +56,9 @@ REVIEWER_HELP = (
     "ask this model (provider:model) about each order ticket before you approve it, for this "
     "session, in place of [reviewer] model in risk.toml; the mode stays risk.toml's"
 )
-DESK_HELP = (
+TEAM_HELP = (
     "a team: the agent you talk to leads it and can ask its specialists, such as a researcher "
-    "and a risk manager (see `opentrader desks`)"
+    "and a risk manager (see `opentrader teams`)"
 )
 EXIT_WORDS = {"exit", "quit", ":q"}
 SETUP_INSTEAD = "run `opentrader setup` to pick another model"
@@ -303,7 +303,7 @@ def journaling(journal: Journal, model: str, then: EventHandler) -> EventHandler
                 },
             )
         elif kind == "consult" and isinstance(data, Consult):
-            journal.record("desk_consult", data.to_payload())
+            journal.record("team_consult", data.to_payload())
         elif kind == "tool_end" and isinstance(data, ToolRun):
             journal.record(
                 "tool_run",
@@ -327,8 +327,8 @@ def library() -> Library:
     return lib
 
 
-def desk_library() -> DeskLibrary:
-    lib = load_desks(home())
+def team_library() -> TeamLibrary:
+    lib = load_teams(home())
     for err in lib.errors:
         print(f"warning: {err}", file=sys.stderr)
     return lib

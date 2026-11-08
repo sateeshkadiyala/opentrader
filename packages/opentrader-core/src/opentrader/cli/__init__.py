@@ -1,5 +1,5 @@
 """`opentrader` command line: `chat` with the agent, `connect` accounts, and the `connectors`,
-`rules`, `playbooks`, `skills`, `desks`, `plugins`, `doctor`, `halt`, `resume`, `risk`, `report`
+`rules`, `playbooks`, `skills`, `teams`, `plugins`, `doctor`, `halt`, `resume`, `risk`, `report`
 and `journal` commands, plus `signal`, `alerts`, `chats`, `parse`, `run`, `jobs`, `inbox`,
 `brief` and `notify` for work done while nobody is watching.
 
@@ -74,7 +74,7 @@ from .common import (
     ref_mode,
 )
 from .desk import build_desk, chat
-from .library import list_desks, list_playbooks, list_skills, pack_command
+from .library import list_playbooks, list_skills, list_teams, pack_command
 from .parser import build_parser, defaults
 from .plugins import plugins_command
 from .results import (
@@ -182,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             args.playbook,
             args.token_budget,
             args.reviewer,
-            args.desk,
+            args.team,
         )
     if args.command == "connect":
         if args.oauth_app:
@@ -221,8 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         return list_skills()
     if args.command == "pack":
         return pack_command(args)
-    if args.command == "desks":
-        return list_desks()
+    if args.command in ("teams", "desks"):
+        return list_teams()
     if args.command == "plugins":
         return plugins_command(args)
     if args.command == "doctor":
@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             args.skip_model,
             str(Path(args.paper_state).expanduser()) if args.paper_state else None,
             reviewer_model=args.reviewer,
-            desk_name=args.desk,
+            team_name=args.team,
             automation=args.config,
             server=UiServer.from_args(args),
         )

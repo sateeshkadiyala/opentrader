@@ -1,4 +1,4 @@
-"""Packs: playbooks, skills and desks shared as one .zip file.
+"""Packs: playbooks, skills and teams shared as one .zip file.
 
 A pack is a zip holding the same folders opentrader reads from `~/.opentrader`:
 
@@ -6,13 +6,13 @@ A pack is a zip holding the same folders opentrader reads from `~/.opentrader`:
 pack.toml                      # optional: name and description
 playbooks/swing/PLAYBOOK.md    # with its own skills/ if it has any
 skills/trade-plan/SKILL.md     # and any files the skill reads
-desks/swing-desk.toml
+teams/swing-team.toml
 ```
 
 `opentrader pack export` writes one from what you have installed; `opentrader pack show` and
 `opentrader pack install` read one from a file or an https link. Nothing in a pack runs as
 code: a playbook is a persona and risk limits that can only tighten yours, a skill is text the
-agent reads, and a desk's specialists can only have read-only tools. A pack can still steer
+agent reads, and a team's specialists can only have read-only tools. A pack can still steer
 the agent with its words, so `show` lays out what each item does (risk limits, tools, models)
 and points at lines worth reading before you trust it: links, and words that try to override
 instructions or ask for keys.
@@ -65,7 +65,9 @@ MAX_BYTES = 2 * 1024 * 1024  # the whole pack, unpacked
 MAX_FILE = 256 * 1024
 MAX_FILES = 200
 TEXT_SUFFIXES = {".md", ".txt", ".csv", ".json", ".toml", ".yaml", ".yml"}
-KINDS = ("playbooks", "skills", "desks")
+KINDS = ("playbooks", "skills", "teams", "desks")
+# where a pack keeps team files: packs made before teams were renamed use desks/
+TEAM_DIRS = ("desks", "teams")
 MANIFEST = "packs.toml"
 FETCH_TIMEOUT = 20
 
@@ -96,7 +98,7 @@ class Flag:
 
 @dataclass(frozen=True)
 class Item:
-    kind: str  # playbook, skill, desk
+    kind: str  # playbook, skill, team
     name: str
     description: str
     details: tuple[str, ...] = ()  # what it does, in words
@@ -142,9 +144,9 @@ class Pack:
         return out
 
 
-def read_pack(data: bytes, library: Library, desks: Any = None, *, label: str = "") -> Pack:
+def read_pack(data: bytes, library: Library, teams: Any = None, *, label: str = "") -> Pack:
     """Check and unpack `data` (a zip) into a temporary folder; the caller closes it.
-    `library` and `desks` (a DeskLibrary) say what is installed, for the replace notes."""
+    `library` and `teams` (a TeamLibrary) say what is installed, for the replace notes."""
     if len(data) > MAX_BYTES:
         raise PackError(f"the pack is over {MAX_BYTES // 1024 // 1024} MB")
     try:
@@ -184,9 +186,9 @@ def read_pack(data: bytes, library: Library, desks: Any = None, *, label: str = 
                 raise PackError(f"{info.filename}: can't be unpacked ({exc.strerror})") from None
         name, description = _pack_meta(root, label)
         pack = Pack(name, description, hashlib.sha256(data).hexdigest(), root=root, _tmp=tmp)
-        pack.items = _items(root, library, desks)
+        pack.items = _items(root, library, teams)
         if not pack.items:
-            raise PackError("the pack has no playbooks, skills or desks")
+            raise PackError("the pack has no playbooks, skills or teams")
         _check_text("pack.toml", description)
         for i in pack.items:  # YAML and TOML escapes can spell what the files can't hold
             for text in (i.description, *i.details):
@@ -241,12 +243,12 @@ def _check_member(info: zipfile.ZipInfo) -> None:
     if path.parts == ("pack.toml",):
         return
     if len(path.parts) < 2 or path.parts[0] not in KINDS:
-        raise PackError(f"{where}: a pack holds only pack.toml, playbooks/, skills/ and desks/")
+        raise PackError(f"{where}: a pack holds only pack.toml, playbooks/, skills/ and teams/")
     if path.suffix.lower() not in TEXT_SUFFIXES:
         raise PackError(f"{where}: only text files (Markdown, text, CSV, JSON, TOML, YAML)")
-    if path.parts[0] == "desks" and (len(path.parts) != 2 or path.suffix != ".toml"):
-        raise PackError(f"{where}: a desk is one desks/NAME.toml file")
-    if path.parts[0] != "desks" and not NAME.fullmatch(path.parts[1]):
+    if path.parts[0] in TEAM_DIRS and (len(path.parts) != 2 or path.suffix != ".toml"):
+        raise PackError(f"{where}: a team is one teams/NAME.toml file")
+    if path.parts[0] not in TEAM_DIRS and not NAME.fullmatch(path.parts[1]):
         raise PackError(f"{where}: {path.parts[1]!r} must be lowercase letters, digits and -")
 
 
@@ -315,9 +317,9 @@ def _stem(label: str) -> str:
     return stem if stem and NAME.fullmatch(stem) else ""
 
 
-def _items(root: Path, library: Library, desks: Any) -> list[Item]:
-    from ..desks.loader import DeskError, read_desk
+def _items(root: Path, library: Library, teams: Any) -> list[Item]:
     from ..governance.risk import RiskLimits
+    from ..teams.loader import TeamError, read_team
 
     _check_front_matter(root)
     items: list[Item] = []
@@ -363,23 +365,22 @@ def _items(root: Path, library: Library, desks: Any) -> list[Item]:
                 _replaces(installed_skill),
             )
         )
-    desk_dir = root / "desks"
-    for path in sorted(desk_dir.glob("*.toml")) if desk_dir.is_dir() else []:
+    for path in _team_files(root):
         try:
-            desk = read_desk(path, "pack")
-        except (DeskError, OSError) as exc:
+            team = read_team(path, "pack")
+        except (TeamError, OSError) as exc:
             raise PackError(_relative(str(exc), root)) from None
-        installed_desk = desks.desks.get(desk.name) if desks is not None else None
-        notes = [f"playbook {desk.playbook}"] if desk.playbook else []
-        if desk.playbook and desk.playbook not in have_books:
-            notes.append(f"needs the {desk.playbook} playbook, which you don't have")
-        if desk.model:
-            notes.append(f"lead model {desk.model}")
-        for role in desk.roles:
+        installed_team = teams.teams.get(team.name) if teams is not None else None
+        notes = [f"playbook {team.playbook}"] if team.playbook else []
+        if team.playbook and team.playbook not in have_books:
+            notes.append(f"needs the {team.playbook} playbook, which you don't have")
+        if team.model:
+            notes.append(f"lead model {team.model}")
+        for role in team.roles:
             model = f", model {role.model}" if role.model else ""
             notes.append(f"role {role.name}: tools {', '.join(role.tools) or 'none'}{model}")
         items.append(
-            Item("desk", desk.name, desk.description, tuple(notes), _replaces(installed_desk))
+            Item("team", team.name, team.description, tuple(notes), _replaces(installed_team))
         )
     seen: set[tuple[str, str]] = set()
     for i in items:  # a playbook's own skills belong to it, and may share a name with others
@@ -603,10 +604,19 @@ def _targets(root: Path, home: Path) -> list[tuple[Path, Path]]:
     out = []
     for kind in ("playbooks", "skills"):
         out += [(f, home / kind / f.name) for f in _folders(root / kind)]
-    desk_dir = root / "desks"
-    if desk_dir.is_dir():
-        out += [(f, home / "desks" / f.name) for f in sorted(desk_dir.glob("*.toml"))]
+    out += [(f, home / "teams" / f.name) for f in _team_files(root)]
     return out
+
+
+def _team_files(root: Path) -> list[Path]:
+    """A pack's team files, from teams/ and from the desks/ of packs made before teams were
+    renamed; teams/ wins when both have one by the same name."""
+    found: dict[str, Path] = {}
+    for folder in TEAM_DIRS:
+        d = root / folder
+        for f in sorted(d.glob("*.toml")) if d.is_dir() else []:
+            found[f.name] = f
+    return [found[n] for n in sorted(found)]
 
 
 def remove_pack(name: str, home: Path) -> tuple[list[str], list[str]]:
@@ -634,7 +644,7 @@ def _remove_item(home: Path, rel: str, files: dict[str, str]) -> str:
     that leaves empty: "removed", "kept" (something of yours is left) or "gone" (already)."""
     parts = PurePosixPath(rel).parts
     if len(parts) != 2 or parts[0] not in KINDS or ".." in parts:
-        return "gone"  # a hand-edited manifest never deletes outside the three folders
+        return "gone"  # a hand-edited manifest never deletes outside these folders
     path = home.joinpath(*parts)
     if path.is_symlink():
         return "kept"  # not what the pack put there
@@ -763,21 +773,21 @@ def printable(text: str) -> str:
 
 def export_pack(
     library: Library,
-    desks: Any,
+    teams: Any,
     *,
     name: str,
     description: str = "",
     playbooks: Iterable[str] = (),
     skills: Iterable[str] = (),
-    desk_names: Iterable[str] = (),
+    team_names: Iterable[str] = (),
 ) -> bytes:
-    """A pack of the named items, as zip bytes. A desk brings its playbook, and a playbook the
+    """A pack of the named items, as zip bytes. A team brings its playbook, and a playbook the
     skills it names, unless they are built in (everyone has those)."""
     if not NAME.fullmatch(name):
         raise PackError(f"name {name!r} must be lowercase letters, digits and -")
-    want_desks = [_get(desks.desks, d, "desk") for d in desk_names]
+    want_teams = [_get(teams.teams, t, "team") for t in team_names]
     want_books = {p: _get(library.playbooks, p, "playbook") for p in playbooks}
-    for d in want_desks:
+    for d in want_teams:
         if d.playbook and d.playbook not in want_books:
             pb = _get(library.playbooks, d.playbook, "playbook")
             if pb.source != "builtin":
@@ -788,8 +798,8 @@ def export_pack(
             skill = library.skills.get(s)
             if skill is not None and skill.source != "builtin" and s not in want_skills:
                 want_skills[s] = skill
-    if not (want_desks or want_books or want_skills):
-        raise PackError("name at least one playbook, skill or desk to put in the pack")
+    if not (want_teams or want_books or want_skills):
+        raise PackError("name at least one playbook, skill or team to put in the pack")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         meta = f"name = {_toml_str(name)}\ndescription = {_toml_str(description)}\n"
@@ -798,8 +808,8 @@ def export_pack(
             _add_folder(z, pb.path, f"playbooks/{pb.name}")
         for skill in want_skills.values():
             _add_folder(z, skill.path, f"skills/{skill.name}")
-        for d in want_desks:
-            z.writestr(f"desks/{d.name}.toml", _read_text(d.path))
+        for d in want_teams:
+            z.writestr(f"teams/{d.name}.toml", _read_text(d.path))
     return buf.getvalue()
 
 

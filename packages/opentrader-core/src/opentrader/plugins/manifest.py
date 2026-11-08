@@ -10,7 +10,7 @@ summary = "US stocks, options and crypto, paper or live."
 requires = "opentrader>=0.1"         # the host version range, not the port contracts
 categories = ["brokers", "market-data"]
 docs = "https://docs.alpaca.markets/"
-library = "library"                  # optional: a folder with skills/, playbooks/, desks/
+library = "library"                  # optional: a folder with skills/, playbooks/, teams/
 
 [[connectors]]                       # each connector the plugin adds
 id = "alpaca"

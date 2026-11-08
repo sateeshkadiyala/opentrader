@@ -5,7 +5,7 @@ A **skill** is a folder with a `SKILL.md`: YAML front matter with a `name` and a
 prompt; the agent loads the instructions with the `load_skill` tool when a task calls for
 them, and can read other files in the folder with `read_skill_file`.
 
-A **playbook** is a desk persona: a folder with a `PLAYBOOK.md` whose front matter can name
+A **playbook** is a trading persona: a folder with a `PLAYBOOK.md` whose front matter can name
 the skills and tools it uses, a default model, and risk limits. The body is the persona,
 added to the system prompt. A playbook's risk limits can only tighten the user's own, never
 loosen them. A playbook folder may hold its own `skills/`.

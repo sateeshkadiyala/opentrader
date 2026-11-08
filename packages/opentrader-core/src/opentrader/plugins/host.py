@@ -8,11 +8,11 @@ Plugins come from four places, read in this order:
   entry point, described by the `opentrader-plugin.toml` next to their module (a package
   without one gets a manifest made up from its metadata, marked as such);
 - **packs** installed with `opentrader pack install`, one plugin each;
-- **Yours**: your own skills, playbooks and desks in `~/.opentrader`, and the servers in your
+- **Yours**: your own skills, playbooks and teams in `~/.opentrader`, and the servers in your
   mcp.toml.
 
 The host is read-only for now. The loaders keep finding what they found before (connector
-registry, playbook library, desk library, mcp.toml), and the host works out which plugin each
+registry, playbook library, team library, mcp.toml), and the host works out which plugin each
 part came from, checks every manifest against what was really found (port contracts, the
 opentrader version it needs), and says what each plugin can do. Finding a manifest never
 imports a plugin's code.
@@ -51,6 +51,9 @@ from .manifest import (
     read_manifest,
     satisfies,
 )
+
+# the folders team files sit in (desks/ from before teams were renamed), as teams.loader reads them
+TEAM_DIRS = ("desks", "teams")
 
 log = logging.getLogger(__name__)
 
@@ -193,7 +196,7 @@ def load_host(
     *,
     connectors: ConnectorRegistry,
     library: Library,
-    desks: object | None = None,
+    teams: object | None = None,
     home: Path | None = None,
     packs: Mapping[str, Mapping[str, object]] | None = None,
     mcp_servers: Sequence[object] = (),
@@ -202,7 +205,7 @@ def load_host(
     shipped_dir: Path = SHIPPED_DIR,
     catalog: Catalog | None = None,
 ) -> PluginHost:
-    """Build the host over what the loaders found. `desks` is a DeskLibrary, `packs` the
+    """Build the host over what the loaders found. `teams` is a TeamLibrary, `packs` the
     record `pack install` keeps, `mcp_servers` the McpServerConfig entries of mcp.toml, and
     `catalog` the Official list (the shipped one unless given)."""
     host = PluginHost(
@@ -217,7 +220,7 @@ def load_host(
             id=YOURS,
             title="Yours",
             publisher="you",
-            summary="Your own skills, playbooks, desks and MCP servers",
+            summary="Your own skills, playbooks, teams and MCP servers",
         ),
         "yours",
         root=home,
@@ -225,7 +228,7 @@ def load_host(
     host.plugins.append(yours)
 
     _attach_connectors(host, connectors)
-    _attach_library(host, library, desks, packs or {})
+    _attach_library(host, library, teams, packs or {})
     for server in mcp_servers:
         yours.parts.append(_mcp_part(server))
     _check(host)
@@ -405,10 +408,10 @@ def _attach_connectors(host: PluginHost, connectors: ConnectorRegistry) -> None:
 def _attach_library(
     host: PluginHost,
     library: Library,
-    desks: object | None,
+    teams: object | None,
     packs: Mapping[str, Mapping[str, object]],
 ) -> None:
-    """Give each skill, playbook and desk to the plugin whose folder holds it: a plugin's
+    """Give each skill, playbook and team to the plugin whose folder holds it: a plugin's
     library folder, else the pack that installed it (packs.toml), else Yours."""
     yours = host.plugins[-1]
     roots = [(p, r.resolve()) for p in host.plugins if (r := p.library_root()) is not None]
@@ -425,8 +428,10 @@ def _attach_library(
         for plugin, root in roots:
             if plugin is winner:
                 return None
-            target = root / kind_dir / (f"{name}.toml" if kind_dir == "desks" else name)
-            if target.exists():
+            dirs = TEAM_DIRS if kind_dir in TEAM_DIRS else (kind_dir,)
+            if any(
+                (root / d / (f"{name}.toml" if d in TEAM_DIRS else name)).exists() for d in dirs
+            ):
                 return plugin.id
         return None
 
@@ -434,7 +439,7 @@ def _attach_library(
         resolved = path.resolve()
         winner = next((p for p, root in roots if resolved.is_relative_to(root)), None)
         if winner is None:
-            key = f"{kind_dir}/{name}.toml" if kind_dir == "desks" else f"{kind_dir}/{name}"
+            key = f"{kind_dir}/{name}.toml" if kind_dir in TEAM_DIRS else f"{kind_dir}/{name}"
             winner = by_pack.get(key, yours)
         return winner, overrides(winner, kind_dir, name)
 
@@ -454,12 +459,12 @@ def _attach_library(
         plugin.parts.append(
             Part("playbook", pb.name, pb.name, pb.description, detail, overrides=over)
         )
-    for desk in sorted(getattr(desks, "desks", {}).values(), key=lambda d: d.name):
-        plugin, over = owner(desk.path, "desks", desk.name)
-        models = tuple(sorted({r.model for r in desk.roles if r.model} | ({desk.model} - {None})))
-        detail = {"roles": tuple(r.name for r in desk.roles), "models": models}
+    for team in sorted(getattr(teams, "teams", {}).values(), key=lambda t: t.name):
+        plugin, over = owner(team.path, team.path.parent.name, team.name)
+        models = tuple(sorted({r.model for r in team.roles if r.model} | ({team.model} - {None})))
+        detail = {"roles": tuple(r.name for r in team.roles), "models": models}
         plugin.parts.append(
-            Part("desk", desk.name, desk.name, desk.description, detail, overrides=over)
+            Part("team", team.name, team.name, team.description, detail, overrides=over)
         )
 
 

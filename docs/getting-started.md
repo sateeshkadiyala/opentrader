@@ -83,7 +83,7 @@ The paper simulator and Alpaca both support this.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--model` / `OPENTRADER_MODEL` | the playbook's model, else `anthropic:claude-sonnet-5-5` | Any [aisuite](https://github.com/andrewyng/aisuite) `provider:model` string |
-| `--playbook` / `OPENTRADER_PLAYBOOK` | none | A desk persona with its own skills and tighter limits, such as `swing` |
+| `--playbook` / `OPENTRADER_PLAYBOOK` | none | A persona with its own skills and tighter limits, such as `swing` |
 | `--broker` / `OPENTRADER_BROKER` | `paper` | `paper` (the built-in simulator) or `alpaca:paper` |
 | `--data` / `OPENTRADER_DATA` | the broker's data, else `yfinance` | Market data connector: `yfinance` (delayed, personal use), `csv` or `alpaca` |
 | `--data-dir` | | Folder of `<SYMBOL>.csv` files (`date,open,high,low,close,volume`) for `--data csv` |

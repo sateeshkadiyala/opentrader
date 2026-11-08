@@ -1,4 +1,4 @@
-"""Playbooks (desk personas) and skills (SKILL.md instructions loaded on demand)."""
+"""Playbooks (trading personas) and skills (SKILL.md instructions loaded on demand)."""
 
 from .loader import (
     BUILTIN_DIR,

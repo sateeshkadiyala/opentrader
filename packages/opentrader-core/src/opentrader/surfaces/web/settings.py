@@ -11,7 +11,6 @@ from typing import Any
 from urllib.parse import quote
 
 from ...core.paths import home
-from ...desks.loader import DeskLibrary, load_desks
 from ...governance import riskfile
 from ...governance.live import LiveAccounts
 from ...governance.risk import RiskLimits
@@ -33,6 +32,7 @@ from ...playbooks.packs import (
     read_pack,
     remove_pack,
 )
+from ...teams.loader import TeamLibrary, load_teams
 from ...tools.registry import Tier
 from ...triggers.config import ALERT_KINDS, AutomationConfig
 from ..connectors_ui import CALLBACK, AccountView
@@ -452,9 +452,9 @@ class SettingsPages(AppBase):
     def _library_page(self, query: dict[str, str]) -> tuple[str, str]:
         where = home()
         lib = load_library(where)
-        desks = load_desks(where)
+        teams = load_teams(where)
         parts = [
-            '<p class="muted">A pack is a .zip of playbooks, skills and desks someone shares. '
+            '<p class="muted">A pack is a .zip of playbooks, skills and teams someone shares. '
             "Nothing in it runs as code, and a playbook can only tighten your risk limits, but "
             "its words steer the agent: check it before you install it. Make one with "
             "<code>opentrader pack export</code>.</p>"
@@ -467,7 +467,7 @@ class SettingsPages(AppBase):
             "<button>Check it</button></form>"
         )
         if url:
-            parts.append(self._pack_preview(url, lib, desks, where))
+            parts.append(self._pack_preview(url, lib, teams, where))
         packs = installed_packs_safe(where)
         if packs:
             parts.append("<h2>Installed packs</h2>")
@@ -486,7 +486,7 @@ class SettingsPages(AppBase):
         shelves: tuple[tuple[str, dict[str, Any]], ...] = (
             ("Playbooks", lib.playbooks),
             ("Skills", lib.skills),
-            ("Desks", desks.desks),
+            ("Teams", teams.teams),
         )
         for title, found in shelves:
             parts.append(f"<h2>{title}</h2>")
@@ -501,10 +501,10 @@ class SettingsPages(AppBase):
             )
         return "Playbooks, skills and packs", "\n".join(parts)
 
-    def _pack_preview(self, url: str, lib: Library, desks: DeskLibrary, where: Path) -> str:
+    def _pack_preview(self, url: str, lib: Library, teams: TeamLibrary, where: Path) -> str:
         try:
             data = fetch_pack(url, public_only=True)
-            with read_pack(data, lib, desks, label=url) as pack:
+            with read_pack(data, lib, teams, label=url) as pack:
                 items = "".join(
                     f"<li><strong>{escape(i.kind)} {escape(i.name)}</strong>"
                     + (
@@ -556,7 +556,7 @@ class SettingsPages(AppBase):
         where = home()
         try:
             data = fetch_pack(url, public_only=True)
-            with read_pack(data, load_library(where), load_desks(where), label=url) as pack:
+            with read_pack(data, load_library(where), load_teams(where), label=url) as pack:
                 if pack.sha256 != form.get("sha256", ""):
                     return _back(back, "The pack changed since you checked it. Check it again.")
                 paths = install_pack(pack, where, source=url, replace=form.get("replace") == "1")
@@ -572,7 +572,7 @@ class SettingsPages(AppBase):
         return _back(
             "/settings/library",
             f"Installed {pack.name}: {', '.join(paths)}. Restart the UI to pick its playbooks "
-            "and desks in the chat menu.",
+            "and teams in the chat menu.",
         )
 
     # -- settings ------------------------------------------------------------------------
@@ -593,7 +593,7 @@ class SettingsPages(AppBase):
             "where they came from, and the monthly cap from usage.toml.",
             "/settings/mcp": "The MCP servers in mcp.toml: up or down, each tool's tier, "
             "sign-in, and making a tool stricter.",
-            "/settings/library": "The playbooks, skills and desks you have, and packs: "
+            "/settings/library": "The playbooks, skills and teams you have, and packs: "
             "check one from a link before you install it, or take one out.",
             "/settings/connectors": "How the broker account is connected, and Connect with "
             "Alpaca: sign in there instead of pasting API keys.",
@@ -792,7 +792,7 @@ stays on record in the journal.</p>"""
                 ["Setting", "Value"],
                 [
                     ["playbook", escape(_mask(config.signal_playbook or "none"))],
-                    ["desk", escape(_mask(config.signal_desk or "none"))],
+                    ["team", escape(_mask(config.signal_team or "none"))],
                     ["model", escape(_mask(config.signal_model or "the default"))],
                     ["inbox ttl", f"{ttl} minutes"],
                     ["token budget", f"{config.token_budget:,} per signal or job"],

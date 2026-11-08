@@ -163,7 +163,7 @@ def _available(entry: CatalogEntry) -> Listing:
 
 def inside(parts: Sequence[Part]) -> str:
     """What's inside, in a few words: "Broker · market data · stocks, options · paper and
-    live" for a connector, "1 playbook · 1 desk · 2 skills" for a bundle."""
+    live" for a connector, "1 playbook · 1 team · 2 skills" for a bundle."""
     connectors = [p for p in parts if p.kind == "connector"]
     if connectors and len(connectors) == len(parts):
         roles: list[str] = []

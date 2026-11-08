@@ -107,13 +107,13 @@
     {
       "id": "starter",
       "title": "Starter playbooks",
-      "summary": "The swing playbook, its swing desk, and skills for sizing and planning trades.",
+      "summary": "The swing playbook, its swing team, and skills for sizing and planning trades.",
       "categories": [
         "playbooks"
       ],
       "docs": null,
       "distribution": null,
-      "manifest_sha256": "2b347c4e941136b13639bd3ae15e9e68cbac33dc2027de0eb7cfe61f83d069fb",
+      "manifest_sha256": "3b418a05d09fa9a034582cf39380acc55b273ff9e1a53fce3356e74491f17ecf",
       "parts": [
         {
           "kind": "skill",
@@ -150,9 +150,9 @@
           }
         },
         {
-          "kind": "desk",
-          "id": "swing-desk",
-          "title": "swing-desk",
+          "kind": "team",
+          "id": "swing-team",
+          "title": "swing-team",
           "description": "Swing trades with a researcher for the chart and a risk manager for the book",
           "detail": {
             "models": [],

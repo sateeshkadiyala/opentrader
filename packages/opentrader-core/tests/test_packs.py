@@ -10,7 +10,6 @@ import zipfile
 import pytest
 
 from opentrader import cli
-from opentrader.desks.loader import load_desks
 from opentrader.journal import Journal
 from opentrader.playbooks import Library, load_library
 from opentrader.playbooks import packs as packs_mod
@@ -25,6 +24,7 @@ from opentrader.playbooks.packs import (
 )
 from opentrader.surfaces.web import Snapshot, WebApp
 from opentrader.surfaces.web import settings as web_settings
+from opentrader.teams.loader import load_teams
 
 PLAYBOOK = """---
 name: breakout
@@ -70,12 +70,12 @@ GOOD = {
     "playbooks/breakout/PLAYBOOK.md": PLAYBOOK,
     "skills/range-check/SKILL.md": SKILL,
     "skills/range-check/notes.md": "Ranges under 8% for 3 weeks.\n",
-    "desks/breakout-desk.toml": DESK,
+    "teams/breakout-desk.toml": DESK,
 }
 
 
 def lib(home):
-    return load_library(home), load_desks(home)
+    return load_library(home), load_teams(home)
 
 
 def test_a_pack_is_checked_described_installed_and_removed(isolated_home):
@@ -84,7 +84,7 @@ def test_a_pack_is_checked_described_installed_and_removed(isolated_home):
         assert [(i.kind, i.name, i.replaces) for i in pack.items] == [
             ("playbook", "breakout", ""),
             ("skill", "range-check", ""),
-            ("desk", "breakout-desk", ""),
+            ("team", "breakout-desk", ""),
         ]
         text = "\n".join(pack.describe())
         assert (
@@ -97,12 +97,12 @@ def test_a_pack_is_checked_described_installed_and_removed(isolated_home):
     assert paths == [
         "playbooks/breakout",
         "skills/range-check",
-        "desks/breakout-desk.toml",
+        "teams/breakout-desk.toml",
     ]
-    library, desks = lib(isolated_home)
+    library, teams = lib(isolated_home)
     assert library.playbooks["breakout"].source == "yours"
     assert library.skills["range-check"].files() == ["notes.md"]
-    assert desks.desks["breakout-desk"].playbook == "breakout"
+    assert teams.teams["breakout-desk"].playbook == "breakout"
     entry = installed_packs(isolated_home)["breakouts"]
     assert entry["source"] == "breakouts.zip" and entry["paths"] == paths
     # installing again over your own copies needs --replace
@@ -113,8 +113,8 @@ def test_a_pack_is_checked_described_installed_and_removed(isolated_home):
         install_pack(pack, isolated_home, source="again.zip", replace=True)
     assert installed_packs(isolated_home)["breakouts"]["source"] == "again.zip"
     assert remove_pack("breakouts", isolated_home) == (paths, [])
-    library, desks = lib(isolated_home)
-    assert "breakout" not in library.playbooks and "breakout-desk" not in desks.desks
+    library, teams = lib(isolated_home)
+    assert "breakout" not in library.playbooks and "breakout-desk" not in teams.teams
     assert installed_packs(isolated_home) == {}
     with pytest.raises(PackError, match="no pack called breakouts"):
         remove_pack("breakouts", isolated_home)
@@ -139,12 +139,12 @@ def test_a_pack_that_replaces_a_built_in_says_so_and_never_touches_it(isolated_h
         ({}, ("skills/a/SKILL.md",), "no links"),
         ({"skills/a/run.py": "import os"}, (), "only text files"),
         ({"skills/a/SKILL.md": b"\xff\xfe binary"}, (), "not a UTF-8 text file"),
-        ({"plugins/x/a.md": "x"}, (), "only pack.toml, playbooks/, skills/ and desks/"),
+        ({"plugins/x/a.md": "x"}, (), "only pack.toml, playbooks/, skills/ and teams/"),
         ({"README.md": "x"}, (), "only pack.toml"),
         ({"skills/Bad_Name/SKILL.md": SKILL}, (), "lowercase letters"),
-        ({"desks/sub/x.toml": DESK}, (), "one desks/NAME.toml file"),
+        ({"teams/sub/x.toml": DESK}, (), "one teams/NAME.toml file"),
         ({"skills/a/notes.md": "x"}, (), "skills/a: has no SKILL.md"),
-        ({"pack.toml": "name = 'x'"}, (), "no playbooks, skills or desks"),
+        ({"pack.toml": "name = 'x'"}, (), "no playbooks, skills or teams"),
         ({"pack.toml": "name = 'Bad Name'", "skills/range-check/SKILL.md": SKILL}, (), "name"),
         (
             {"playbooks/p/PLAYBOOK.md": "---\nname: p\ndescription: d\nrisk:\n  nope: 1\n---\n"},
@@ -152,7 +152,7 @@ def test_a_pack_that_replaces_a_built_in_says_so_and_never_touches_it(isolated_h
             "nope",
         ),
         (
-            {"desks/d.toml": DESK.replace('"get_bars"', '"propose_order"')},
+            {"teams/d.toml": DESK.replace('"get_bars"', '"propose_order"')},
             (),
             "propose_order",
         ),
@@ -188,7 +188,7 @@ def test_lines_that_try_to_steer_the_agent_are_pointed_out():
 def test_missing_playbooks_and_skills_are_noted():
     files = {
         "playbooks/breakout/PLAYBOOK.md": PLAYBOOK,
-        "desks/other.toml": DESK.replace('"breakout"', '"momentum"'),
+        "teams/other.toml": DESK.replace('"breakout"', '"momentum"'),
     }
     with read_pack(make_zip(files), load_library(None)) as pack:
         text = "\n".join(pack.describe())
@@ -196,23 +196,23 @@ def test_missing_playbooks_and_skills_are_noted():
     assert "needs the momentum playbook, which you don't have" in text
 
 
-def test_export_brings_a_desks_playbook_and_its_skills(isolated_home):
+def test_export_brings_a_teams_playbook_and_its_skills(isolated_home):
     with read_pack(make_zip(GOOD), *lib(isolated_home)) as pack:
         install_pack(pack, isolated_home, source="x")
-    library, desks = lib(isolated_home)
-    data = export_pack(library, desks, name="mine", description="d", desk_names=["breakout-desk"])
+    library, teams = lib(isolated_home)
+    data = export_pack(library, teams, name="mine", description="d", team_names=["breakout-desk"])
     names = sorted(zipfile.ZipFile(io.BytesIO(data)).namelist())
     assert names == [
-        "desks/breakout-desk.toml",
         "pack.toml",
         "playbooks/breakout/PLAYBOOK.md",
         "skills/range-check/SKILL.md",
         "skills/range-check/notes.md",
+        "teams/breakout-desk.toml",
     ]  # trade-plan is built in: left out
     with pytest.raises(PackError, match="no skill called nope"):
-        export_pack(library, desks, name="x", skills=["nope"])
+        export_pack(library, teams, name="x", skills=["nope"])
     with pytest.raises(PackError, match="name at least one"):
-        export_pack(library, desks, name="x")
+        export_pack(library, teams, name="x")
 
 
 def test_fetch_is_https_only_and_capped(monkeypatch):
@@ -444,7 +444,7 @@ def test_a_failed_install_puts_everything_back(isolated_home, monkeypatch):
     assert sorted(p.name for p in (isolated_home / "skills").iterdir()) == ["range-check"]
     assert not (isolated_home / "skills/range-check/notes.md").exists()
     assert not (isolated_home / "playbooks/breakout").exists()
-    assert not (isolated_home / "desks/breakout-desk.toml").exists()
+    assert not (isolated_home / "teams/breakout-desk.toml").exists()
     assert not any(p.name.startswith(".pack-") for p in isolated_home.rglob("*"))
 
 
@@ -453,7 +453,7 @@ def test_remove_keeps_what_you_changed_or_added(isolated_home):
     (isolated_home / "skills/range-check/my-notes.md").write_text("hours of my own work")
     (isolated_home / "playbooks/breakout/PLAYBOOK.md").write_text(PLAYBOOK + "\nMy edit.\n")
     removed, kept = remove_pack("breakouts", isolated_home)
-    assert removed == ["desks/breakout-desk.toml"]
+    assert removed == ["teams/breakout-desk.toml"]
     assert kept == ["playbooks/breakout", "skills/range-check"]
     assert (isolated_home / "skills/range-check/my-notes.md").read_text() == "hours of my own work"
     assert not (isolated_home / "skills/range-check/SKILL.md").exists()  # unchanged: removed
@@ -463,11 +463,11 @@ def test_remove_keeps_what_you_changed_or_added(isolated_home):
 
 def test_remove_says_what_it_kept(capsys, isolated_home):
     install(isolated_home, GOOD)
-    (isolated_home / "desks/breakout-desk.toml").write_text(DESK + "# mine\n")
+    (isolated_home / "teams/breakout-desk.toml").write_text(DESK + "# mine\n")
     assert cli.main(["pack", "remove", "breakouts"]) == 0
     out = capsys.readouterr().out
     assert "removed breakouts: playbooks/breakout, skills/range-check" in out
-    assert "kept desks/breakout-desk.toml: you changed or added files" in out
+    assert "kept teams/breakout-desk.toml: you changed or added files" in out
 
 
 def alias_bomb(levels):
@@ -554,7 +554,7 @@ def test_crafted_zips_give_the_cli_an_error_not_a_traceback(capsys, tmp_path):
         ({"skills/a/SKILL.md": skill_md("a", '"ok\\e[2Kclean"')}, "skill a: .*U\\+001B"),
         ({"skills/a/SKILL.md": skill_md("a", '"\\x9b"')}, "U\\+009B"),
         ({"pack.toml": 'description = "\\u001b[2J"', "skills/a/SKILL.md": skill_md("a")}, "pack"),
-        ({"desks/d.toml": DESK.replace("Breakouts", "\\u001b[1A")}, "desk d"),
+        ({"teams/d.toml": DESK.replace("Breakouts", "\\u001b[1A")}, "team d"),
     ],
 )
 def test_control_characters_are_refused(files, why):
@@ -715,3 +715,26 @@ def test_the_web_page_refuses_a_private_host(tmp_path, isolated_home, monkeypatc
     url = urllib.parse.quote("https://localhost:8700/settings")
     page = app.handle("GET", f"/settings/library?url={url}", HEADERS).body
     assert "private or local address" in page
+
+
+def test_a_pack_made_before_teams_were_renamed_installs_its_desks_as_teams(isolated_home):
+    old = {k.replace("teams/", "desks/"): v for k, v in GOOD.items()}
+    with read_pack(make_zip(old), *lib(isolated_home)) as pack:
+        assert ("team", "breakout-desk") in {(i.kind, i.name) for i in pack.items}
+        paths = install_pack(pack, isolated_home, source="old.zip")
+    assert "teams/breakout-desk.toml" in paths
+    assert lib(isolated_home)[1].teams["breakout-desk"].playbook == "breakout"
+
+
+def test_a_team_a_pack_installed_into_desks_is_still_removed(isolated_home):
+    """Installs from before the rename put team files in ~/.opentrader/desks/."""
+    with read_pack(make_zip(GOOD), *lib(isolated_home)) as pack:
+        install_pack(pack, isolated_home, source="breakouts.zip")
+    (isolated_home / "desks").mkdir()
+    (isolated_home / "teams/breakout-desk.toml").rename(isolated_home / "desks/breakout-desk.toml")
+    manifest = isolated_home / "packs.toml"
+    manifest.write_text(manifest.read_text().replace("teams/", "desks/"))
+    assert lib(isolated_home)[1].teams["breakout-desk"].source == "yours"
+    removed, kept = remove_pack("breakouts", isolated_home)
+    assert "desks/breakout-desk.toml" in removed and kept == []
+    assert not (isolated_home / "desks/breakout-desk.toml").exists()

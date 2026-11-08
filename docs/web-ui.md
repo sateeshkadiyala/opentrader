@@ -23,8 +23,8 @@ the chat as a card (price, cost, stop, target, dollars at risk) with Approve and
 the agent waits for your click. No answer in 10 minutes counts as Decline, and Stop ends the
 agent's turn. Standing rules apply as in the terminal. Chats are saved in
 `~/.opentrader/chats` (readable by you only) and listed in the sidebar, so you can pick one
-up again after a restart; the model, playbook and desk can be changed from the chat's header
-(`--desk` sets the one a new chat starts with).
+up again after a restart; the model, playbook and team can be changed from the chat's header
+(`--team` sets the one a new chat starts with).
 
 The desk shows equity with its curve, today's P&L, the open risk at your stops (and any
 position without one) and buying power. Type a symbol in the sidebar, or click one, to see
@@ -94,9 +94,9 @@ Settings has eight pages, and a Get started card that opens the first-run checkl
   from, the estimated cost for priced models and what's left of the cap, and sets the monthly
   cap and warning in usage.toml (not with `OPENTRADER_HOSTED=1`: then the cap is the host's).
 
-- **Playbooks, skills and packs** lists every playbook, skill and desk and where each comes
+- **Playbooks, skills and packs** lists every playbook, skill and team and where each comes
   from, checks a pack from a link before installing it, and removes installed packs (see
-  [Sharing them as packs](playbooks-and-desks.md#sharing-them-as-packs)).
+  [Sharing them as packs](playbooks-and-teams.md#sharing-them-as-packs)).
 - **Connectors** shows how the Alpaca account is connected (signed in, keys, or not at all)
   with **Connect with Alpaca** and **Disconnect** (see
   [Connect with Alpaca](brokers.md#connect-with-alpaca-no-keys-to-copy)). The page that Alpaca sends

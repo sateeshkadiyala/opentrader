@@ -474,7 +474,7 @@ def _spread(i: OrderIntent) -> dict[str, Any]:
 
 def data_block(tag: str, name: str, value: Any) -> str:
     """`value` as JSON inside `<data TAG NAME>` tags, `<` and `>` escaped so nothing in it can
-    close the tag early. Desks fence their specialists' answers the same way."""
+    close the tag early. Teams fence their specialists' answers the same way."""
     body = json.dumps(value, indent=1, default=str, ensure_ascii=False)
     body = body.replace("<", "\\u003c").replace(">", "\\u003e")
     return f"<data {tag} {name}>\n{body}\n</data {tag}>"

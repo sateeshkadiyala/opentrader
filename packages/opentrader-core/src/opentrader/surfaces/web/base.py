@@ -69,7 +69,7 @@ class AppBase:
         close: Callable[..., str] | None = None,  # close(symbol, live_ok=False)
         models: Sequence[str] = (),
         playbooks: Sequence[str] = (),
-        desks: Sequence[str] = (),
+        teams: Sequence[str] = (),
         runner: SignalRunner | None = None,
         backtest: Callable[[BacktestRequest], str] | None = None,
         backtests: BacktestStore | None = None,
@@ -101,7 +101,7 @@ class AppBase:
         self.close = close
         self.models = models
         self.playbooks = playbooks
-        self.desks = desks
+        self.teams = teams
         self.runner = runner
         self.backtest = backtest
         self.backtests = backtests

@@ -59,7 +59,7 @@ Your paper account starts with $100,000 on the built-in simulator. Connect an
 
 [Getting started](docs/getting-started.md) · [Brokers](docs/brokers.md) ·
 [Risk limits](docs/risk.md) · [Options and crypto](docs/options-and-crypto.md) ·
-[Playbooks and desks](docs/playbooks-and-desks.md) · [Signals](docs/signals.md) ·
+[Playbooks and teams](docs/playbooks-and-teams.md) · [Signals](docs/signals.md) ·
 [Web UI](docs/web-ui.md) · [Challenges and backtests](docs/results.md) ·
 [MCP servers](docs/mcp.md) · [Running it on a server](docs/self-hosting.md) ·
 [Other commands](docs/reference.md) · [Writing a connector](docs/writing-a-connector.md)

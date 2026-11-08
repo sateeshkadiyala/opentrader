@@ -1,4 +1,4 @@
-"""Desks: a lead trader and the specialists it can consult (see `loader` and `consult`)."""
+"""Teams: a lead trader and the specialists it can consult (see `loader` and `consult`)."""
 
 from .consult import (
     CONSULT_TIMEOUT,
@@ -12,19 +12,19 @@ from .consult import (
     specialist_prompt,
 )
 from .loader import (
-    BUILTIN_DESKS,
+    BUILTIN_TEAMS,
     ORDER_TOOLS,
     READ_ONLY_TOOLS,
-    DeskConfig,
-    DeskError,
-    DeskLibrary,
     Role,
-    load_desks,
-    read_desk,
+    TeamConfig,
+    TeamError,
+    TeamLibrary,
+    load_teams,
+    read_team,
 )
 
 __all__ = [
-    "BUILTIN_DESKS",
+    "BUILTIN_TEAMS",
     "CONSULT_TIMEOUT",
     "MAX_CONSULTS_PER_TURN",
     "MAX_CONSULT_STEPS",
@@ -33,13 +33,13 @@ __all__ = [
     "Consult",
     "ConsultError",
     "Consults",
-    "DeskConfig",
-    "DeskError",
-    "DeskLibrary",
+    "TeamConfig",
+    "TeamError",
+    "TeamLibrary",
     "Role",
     "lead_prompt",
-    "load_desks",
-    "read_desk",
+    "load_teams",
+    "read_team",
     "role_registry",
     "specialist_prompt",
 ]

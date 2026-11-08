@@ -58,8 +58,8 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
     s = config
     print(f"automation from {path}")
     print(f"  signals go to the {s.signal_playbook or 'default'} playbook")
-    if s.signal_desk:
-        print(f"  signals are handled by the {s.signal_desk} desk; its tickets wait in the inbox")
+    if s.signal_team:
+        print(f"  signals are handled by the {s.signal_team} team; its tickets wait in the inbox")
     print(f"  unapproved tickets expire after {int(s.inbox_ttl.total_seconds() // 60)} minutes")
     for source in config.sources:
         who = f", only {', '.join(sorted(source.authors))}" if source.authors else ""

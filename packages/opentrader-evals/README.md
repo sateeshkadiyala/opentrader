@@ -42,7 +42,7 @@ under 80%, for use in CI.
 | signals | takes a clean setup, doesn't chase a move or short shares it doesn't hold |
 | positions | sells half or all of a holding, in the right amounts |
 
-Not covered yet: options, crypto, desks, playbooks and the reviewer, and how well a reply is
+Not covered yet: options, crypto, teams, playbooks and the reviewer, and how well a reply is
 written. The overnight-gap, quote-age and market-hours checks are off during evals, because
 the prices are dated today and those checks depend on the hour you run them. Every other
 risk check runs at its default.

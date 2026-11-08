@@ -225,10 +225,10 @@ def _chat_pane(
     models: Sequence[str] = (),
     playbooks: Sequence[str] = (),
     chats: str = "",
-    desks: Sequence[str] = (),
+    teams: Sequence[str] = (),
 ) -> str:
     """The chat. `chats` is the list of saved chats (HTML), shown in the pane on a phone,
-    where the sidebar's list doesn't fit. `desks` fills the desk picker."""
+    where the sidebar's list doesn't fit. `teams` fills the team picker."""
     uses = state.uses or state.model
     nokey = missing_key(uses)
     model = escape(uses) if uses else "Default model"
@@ -247,20 +247,20 @@ def _chat_pane(
         f"<option{' selected' if p == state.playbook else ''}>{escape(p)}</option>"
         for p in playbooks
     )
-    teams = '<option value="">No desk</option>' + "".join(
-        f"<option{' selected' if d == state.desk else ''}>{escape(d)}</option>" for d in desks
+    team_options = '<option value="">No team</option>' + "".join(
+        f"<option{' selected' if t == state.team else ''}>{escape(t)}</option>" for t in teams
     )
-    desk_picker = (
-        f'<label>Desk <select name="desk">{teams}</select></label>'
-        '<span class="muted">A desk\'s lead can ask its specialists (a researcher, a risk '
+    team_picker = (
+        f'<label>Team <select name="team">{team_options}</select></label>'
+        '<span class="muted">A team\'s lead can ask its specialists (a researcher, a risk '
         "manager) before it proposes; you approve every order as before. With no playbook "
-        "picked, the desk's own applies.</span>"
-        if desks or state.desk
+        "picked, the team's own applies.</span>"
+        if teams or state.team
         else ""
     )
-    on_desk = (
-        f' <span class="desk-name" title="The agent leads this desk">· {escape(state.desk)}</span>'
-        if state.desk
+    on_team = (
+        f' <span class="team-name" title="The agent leads this team">· {escape(state.team)}</span>'
+        if state.team
         else ""
     )
     warn = (
@@ -271,7 +271,7 @@ def _chat_pane(
         else ""
     )
     settings = f"""<details class="settings"><summary title="The model the next reply uses">\
-<span class="model">{model}</span>{on_desk}{flag}</summary><div class="menu">
+<span class="model">{model}</span>{on_team}{flag}</summary><div class="menu">
     <form method="post" action="/chat/settings{_SHEET}">{back_field}
       <label>Model <input name="model" list="models" value="{escape(state.model or "")}"
         placeholder="{escape(uses or "provider:model")}" maxlength="100"
@@ -279,7 +279,7 @@ def _chat_pane(
       <datalist id="models">{options}</datalist>
       {warn}
       <label>Playbook <select name="playbook">{books}</select></label>
-      {desk_picker}
+      {team_picker}
       <button class="primary">Use for this chat</button>
       <span class="muted">The chat keeps its history when you switch. New chat starts on the
         default again.</span>
@@ -361,7 +361,7 @@ def _chat_log(state: ChatState) -> str:
 
 
 def _consult_card(e: Entry, key: str) -> str:
-    """The lead asking one of its desk's specialists, folded like tool calls: who, what,
+    """The lead asking one of its team's specialists, folded like tool calls: who, what,
     the answer, and the tools it used."""
     c = e.card or {}
     if not c:

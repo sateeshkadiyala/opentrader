@@ -6,7 +6,6 @@ import pytest
 
 from opentrader import cli
 from opentrader.connectors import ConnectorRegistry
-from opentrader.desks.loader import load_desks
 from opentrader.journal import Journal
 from opentrader.playbooks import load_library
 from opentrader.plugins import Part, load_host
@@ -14,6 +13,7 @@ from opentrader.plugins.market import chips, connect_hint, inside, listings
 from opentrader.surfaces.connectors_ui import AccountView
 from opentrader.surfaces.market_ui import MarketPanel
 from opentrader.surfaces.web import Snapshot, WebApp
+from opentrader.teams.loader import load_teams
 
 HOST = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
 
@@ -24,7 +24,7 @@ def real_host(home, **kw):
     return load_host(
         connectors=connector_registry(),
         library=load_library(home),
-        desks=load_desks(home),
+        teams=load_teams(home),
         home=home,
         **kw,
     )
@@ -85,7 +85,7 @@ def test_an_official_plugin_that_isnt_installed_is_listed_with_how_to_install(tm
     host = load_host(
         connectors=ConnectorRegistry(),
         library=load_library(home),
-        desks=load_desks(home),
+        teams=load_teams(home),
         packages=[],
     )
     item = {i.id: i for i in listings(host)}["schwab"]
@@ -181,7 +181,7 @@ def test_a_plugin_page_says_what_it_can_do_and_how_to_set_it_up(tmp_path, monkey
 
 def test_a_bundle_page_points_at_where_its_parts_are_used(tmp_path, monkeypatch):
     html = page(web(tmp_path, monkeypatch), "/marketplace/plugin?id=starter")
-    assert "Playbook swing" in html and "Desk swing-desk" in html
+    assert "Playbook swing" in html and "Team swing-team" in html
     assert "Tightens your risk limits" in html and "--playbook NAME" in html
 
 

@@ -99,7 +99,7 @@ user on 127.0.0.1 behind a Caddy on the same machine, with its files in
 ## Model usage and monthly caps
 
 Every model call is recorded in the journal as a `model_usage` event: the model, the input and
-output tokens, and where it came from (`chat`, `signal`, `job`, `desk:<role>`, `reviewer` or
+output tokens, and where it came from (`chat`, `signal`, `job`, `team:<role>`, `reviewer` or
 `doctor`). Providers that don't report token counts (Ollama often doesn't) are recorded as
 unknown rather than estimated; they count as calls but not toward a cap. `opentrader usage`
 shows this month, by model and by surface, with the cap and what's left of it:
@@ -133,7 +133,7 @@ output_per_million = 15.00
 Months are calendar months in New York time. Once a cap is reached, new model calls are
 refused until the next month or until the cap is raised (the file is read again when it
 changes): the chat says so, a signal is skipped and recorded as skipped (retry it from Signals
-once the cap allows), a scheduled job fails with the reason, and a desk specialist can't
+once the cap allows), a scheduled job fails with the reason, and a team's specialist can't
 answer. The reviewer is never let through: in block mode a refused review counts as a reject,
 so the order is blocked; in advise mode it is unavailable, so a human decides and no standing
 rule approves it. A file that can't be read (a typo, no permission to it) refuses every call

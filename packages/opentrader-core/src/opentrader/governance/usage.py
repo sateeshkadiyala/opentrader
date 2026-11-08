@@ -3,7 +3,7 @@
 `MeteredGateway` wraps the model gateway. Before each call it asks the `UsageMeter` whether
 a cap is reached, and refuses with `UsageCapReached` if so; after it, it records a
 `model_usage` event: the model, the input and output tokens, and the surface that called
-(chat, signal, job, desk:<role>, reviewer, doctor). A provider that reports no token counts
+(chat, signal, job, team:<role>, reviewer, doctor). A provider that reports no token counts
 (Ollama often doesn't) is recorded as unknown, not guessed: those calls count as calls, not
 tokens, so a cap doesn't hold them back.
 
@@ -51,7 +51,7 @@ from .calendar import MARKET_TZ
 MAX_TOKENS = 10**15  # a cap past this is a typo
 DEFAULT_WARN_PCT = 80
 RECORD_TRIES = 4  # writes of a call's usage, when the journal is busy
-SURFACES = ("chat", "signal", "job", "reviewer", "doctor")  # and desk:<role>
+SURFACES = ("chat", "signal", "job", "reviewer", "doctor")  # and team:<role>
 
 
 def usage_path() -> Path:

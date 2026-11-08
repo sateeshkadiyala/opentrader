@@ -9,7 +9,7 @@ from ..connectors.mcp import McpConfigError, load_mcp_config
 from ..core.paths import home
 from ..playbooks.packs import PackError, installed_packs
 from ..plugins import KINDS, Plugin, PluginHost, load_host
-from .common import connector_registry, desk_library, library, mcp_path
+from .common import connector_registry, library, mcp_path, team_library
 
 _FROM = {
     "shipped": "comes with opentrader",
@@ -35,7 +35,7 @@ def plugin_host() -> PluginHost:
     host = load_host(
         connectors=connector_registry(),
         library=library(),
-        desks=desk_library(),
+        teams=team_library(),
         home=where,
         packs=packs,
         mcp_servers=servers,

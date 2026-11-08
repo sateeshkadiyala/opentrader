@@ -42,7 +42,7 @@ Signals, jobs and the inbox live in the journal, so `run` and `inbox` need the j
 [signals]
 playbook = "swing"          # the playbook that looks at each signal (optional)
 model = "ollama:qwen3.5"    # the model for signals (optional); jobs can set one too
-desk = "swing-desk"         # a desk handles each signal (optional); see Desks
+team = "swing-team"         # a team handles each signal (optional); see Teams
 
 [inbox]
 ttl_minutes = 120           # an unapproved ticket expires after this long

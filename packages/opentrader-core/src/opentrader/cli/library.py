@@ -1,4 +1,4 @@
-"""`playbooks`, `skills`, `pack` and `desks`: what the agent can be told to be."""
+"""`playbooks`, `skills`, `pack` and `teams`: what the agent can be told to be."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from ..playbooks.packs import (
     remove_pack,
 )
 from ..triggers.alerts import safe_error
-from .common import _confirm, desk_library, library
+from .common import _confirm, library, team_library
 
 
 def list_playbooks() -> int:
@@ -70,12 +70,12 @@ def pack_command(args: argparse.Namespace) -> int:
         if what == "export":
             data = export_pack(
                 library(),
-                desk_library(),
+                team_library(),
                 name=args.name,
                 description=args.description or "",
                 playbooks=args.playbook or (),
                 skills=args.skill or (),
-                desk_names=args.desk or (),
+                team_names=args.team or (),
             )
             out = Path(args.output or f"{args.name}.zip").expanduser()
             if out.exists() and not args.force:
@@ -89,7 +89,7 @@ def pack_command(args: argparse.Namespace) -> int:
             return 0
         source = args.source
         data = fetch_pack(source) if "://" in source else Path(source).expanduser().read_bytes()
-        with read_pack(data, library(), desk_library(), label=source) as pack:
+        with read_pack(data, library(), team_library(), label=source) as pack:
             print("\n".join(pack.describe()))
             if what == "show":
                 return 0
@@ -126,22 +126,22 @@ def list_packs(where: Path) -> int:
     return 0
 
 
-def list_desks() -> int:
-    lib = desk_library()
-    if not lib.desks:
-        print("no desks installed")
+def list_teams() -> int:
+    lib = team_library()
+    if not lib.teams:
+        print("no teams installed")
         return 0
-    width = max(len(n) for n in lib.desks)
-    for desk in sorted(lib.desks.values(), key=lambda d: d.name):
+    width = max(len(n) for n in lib.teams)
+    for team in sorted(lib.teams.values(), key=lambda d: d.name):
         pad = " " * width
-        print(f"  {desk.name:<{width}}  {desk.description}  [{desk.source}]")
-        lead = desk.model or "the session's model"
-        book = f", {desk.playbook} playbook" if desk.playbook else ""
+        print(f"  {team.name:<{width}}  {team.description}  [{team.source}]")
+        lead = team.model or "the session's model"
+        book = f", {team.playbook} playbook" if team.playbook else ""
         print(f"  {pad}  lead trader on {lead}{book}")
-        for role in desk.roles:
+        for role in team.roles:
             model = role.model or "the lead's model"
             print(f"  {pad}  {role.name} on {model}: {role.summary()}")
             print(f"  {pad}    tools: {', '.join(role.tools) or 'none'}")
-    print("use one with: opentrader chat --desk <name>")
-    print(f"add your own in {home() / 'desks'}/<name>.toml")
+    print("use one with: opentrader chat --team <name>")
+    print(f"add your own in {home() / 'teams'}/<name>.toml")
     return 0
