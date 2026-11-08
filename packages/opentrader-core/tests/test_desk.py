@@ -3,14 +3,16 @@ load, and changed from the CLI and the Marketplace."""
 
 from __future__ import annotations
 
-from importlib.metadata import EntryPoint
+from importlib.metadata import entry_points
 
 import pytest
 
 from opentrader import cli
+from opentrader.cli import common
 from opentrader.cli.common import connector_registry, library, team_library
 from opentrader.cli.plugins import plugin_host
 from opentrader.connectors import ConnectorOffError, ConnectorRegistry
+from opentrader.connectors import registry as registry_module
 from opentrader.journal import Journal
 from opentrader.plugins.desk import DeskFile, DeskFileError, read_desk, what_is_off
 from opentrader.plugins.host import find_packages
@@ -73,9 +75,24 @@ def test_yours_is_always_on(isolated_home):
 
 def test_a_plugin_off_the_desk_is_never_imported(isolated_home, monkeypatch):
     desk(isolated_home, *EVERYTHING_BUT_ALPACA)
-    loaded = []
-    real = EntryPoint.load
-    monkeypatch.setattr(EntryPoint, "load", lambda ep: loaded.append(ep.name) or real(ep))
+    loaded: list[str] = []
+
+    class Spy:  # an entry point that notes when it is imported
+        def __init__(self, ep):
+            self.ep = ep
+
+        def __getattr__(self, name):
+            return getattr(self.ep, name)
+
+        def load(self):
+            loaded.append(self.ep.name)
+            return self.ep.load()
+
+    def spied(**kw):
+        return [Spy(ep) for ep in entry_points(**kw)]
+
+    monkeypatch.setattr(registry_module, "entry_points", spied)
+    monkeypatch.setattr(common, "entry_points", spied)
     registry = connector_registry()
     library()
     team_library()
