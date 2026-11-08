@@ -1,29 +1,58 @@
 name: ci
 
+# Actions minutes are paid for, and macOS and Windows runners cost 10x and 2x a Linux one, so:
+# - a pull request gets one Linux job: lint, format, types and the tests on the oldest Python.
+# - main gets the newest Python too, and checks the wheels a release would publish.
+# - macOS and Windows run weekly, by hand, before a release, or on a pull request labelled
+#   `all-os` (add the label when a change touches paths, files, sockets or processes).
+# `uv run python scripts/check.py --all` runs every one of these checks locally.
+
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  schedule:
+    - cron: "0 6 * * 1"  # Mondays
+  workflow_dispatch:
+
+# A new push to a pull request cancels the run it replaces (adding a label doesn't).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && 'label' || 'code' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
+    # Labelling a pull request only runs the job the label asks for.
+    if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.13"]
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.11"]') || fromJSON('["3.11", "3.13"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python-version }}
+          enable-cache: true
       - run: uv sync --all-packages
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest -q
+      # The wheels a release would publish install cleanly on their own, with the command on PATH.
+      - if: github.event_name != 'pull_request' && matrix.python-version == '3.13'
+        run: uv run python scripts/check.py --wheels-only
 
   # The same tests on the other systems traders run it on.
   test-os:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'all-os') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'all-os'))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,20 +63,6 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
+          enable-cache: true
       - run: uv sync --all-packages
       - run: uv run pytest -q -rfE --tb=short
-
-  # The wheels a release would publish install cleanly on their own, with the command on PATH.
-  package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: "3.12"
-      - run: uv build --all-packages -o dist
-      - run: uv tool install --find-links dist opentrader
-      - run: $(uv tool dir --bin)/opentrader --version
-      - run: $(uv tool dir --bin)/opentrader connectors
-        env:
-          OPENTRADER_HOME: ${{ runner.temp }}/opentrader-home

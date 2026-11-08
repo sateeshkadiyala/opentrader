@@ -27,8 +27,22 @@ jobs:
           name: dist
           path: dist
 
+  # Pull requests skip macOS and Windows to save minutes, so a release checks them first.
+  test-os:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --all-packages
+      - run: uv run pytest -q -rfE --tb=short
+
   publish:
-    needs: build
+    needs: [build, test-os]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
