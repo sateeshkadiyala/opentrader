@@ -96,6 +96,7 @@ from .risk import (
     show_risk,
     show_usage,
 )
+from .smoke import smoke
 from .ui import UiConnectors, _read_snapshot, build_ui, serve_ui, ui_login, ui_snapshot
 
 # what tests, the hosted package and evals reach through `opentrader.cli`
@@ -123,6 +124,7 @@ __all__ = [
     "clock",
     "connect_oauth",
     "doctor",
+    "smoke",
     "format_ticket",
     "halt_path",
     "home",
@@ -238,6 +240,17 @@ def main(argv: list[str] | None = None) -> int:
             desk_name=args.desk,
             automation=args.config,
             server=UiServer.from_args(args),
+        )
+    if args.command == "smoke":
+        return smoke(
+            broker_ref=args.broker,
+            data_ref=args.data,
+            data_dir=args.data_dir,
+            paper_state=_path(args.paper_state),
+            risk_config=_path(args.risk),
+            model=args.model,
+            symbol=args.symbol,
+            skip_model=args.skip_model,
         )
     if args.command == "halt":
         return halt()
