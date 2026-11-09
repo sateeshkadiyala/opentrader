@@ -61,6 +61,7 @@ from .common import (
     _confirm,
     _path,
     connector_registry,
+    extras,
     format_ticket,
     halt_path,
     mcp_path,
@@ -432,6 +433,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         playbook=args.playbook,
         team=args.team,
         resolve_model=chat_model,
+        expand=lambda text: extras().expand(text),
     )
 
     def risk_saved(limits: RiskLimits) -> None:
@@ -479,11 +481,27 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     def switch(plugin_id: str, on: bool) -> tuple[bool, str]:
         return switch_plugin(plugin_host(), plugin_id, on)
 
+    def add_automation(name: str, job_name: str, at: str, days: str) -> str:
+        from ..triggers.config import days_words
+        from ..triggers.jobsfile import JobsFileError, add_job
+        from .extras import automation_job
+
+        try:
+            job = automation_job(extras(), name, job_name or None, at or None, days or None)
+            add_job(Path(automation_file), job)
+        except (ValueError, JobsFileError) as exc:
+            return f"Not added: {exc}."
+        return (
+            f"Added job {job.name}: {job.at:%H:%M} New York, {days_words(job.days)}. Stop and "
+            "start the signal loop on Activity so it picks it up."
+        )
+
     market_panel = MarketPanel(
         plugin_host,
         lambda: [r for r in (args.broker, args.data) if r],
         # a hosted customer's desk is the operator's to change (`opentrader-hosted exec`)
         switch=None if hosted() else switch,
+        add_automation=None if hosted() else add_automation,
     )
 
     return WebApp(

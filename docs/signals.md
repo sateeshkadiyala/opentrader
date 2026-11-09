@@ -53,7 +53,7 @@ token_budget = 200000       # per signal or job
 [[jobs]]
 name = "morning-review"
 at = "09:45"                # New York time
-days = "market"             # market (trading days), weekdays or daily
+days = "market"             # market (trading days), weekdays, daily, or fridays and the like
 playbook = "swing"
 prompt = "Review my open positions against their plans. Propose exits where a plan broke."
 ```
@@ -64,6 +64,12 @@ each uses the `model` set for it in this file, then its playbook's, then `OPENTR
 A job runs once a day at its time while `opentrader run` is running. If it was not running
 then, the job is skipped for that day rather than run more than 30 minutes late.
 `opentrader jobs` lists the jobs and when each last ran.
+
+A job can name a `watchlist` ([Commands, watchlists and automations](playbooks-and-teams.md#commands-watchlists-and-automations)):
+its symbols are added to the prompt each time it runs. `opentrader automations add NAME`
+writes a ready-made job from a plugin into this file, marked `plugin = "..."`. Such a job is
+skipped while that plugin is off this desk, and `pack remove` takes out the jobs its pack's
+automations added.
 
 ## TradingView alerts
 

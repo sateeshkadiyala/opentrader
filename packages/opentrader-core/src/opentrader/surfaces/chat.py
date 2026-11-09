@@ -468,8 +468,11 @@ class WebChat:
         wait: float = APPROVAL_WAIT,
         resolve_model: Callable[..., str | None] | None = None,
         team: str | None = None,
+        expand: Callable[[str], str | None] | None = None,
     ) -> None:
         self._start = start
+        # /NAME words: the command's prompt (or ValueError saying what to type instead)
+        self._expand = expand
         self._describe = describe_ticket
         # (model, playbook, team=...) -> the model a reply would use; team only when one is set
         self._resolve = resolve_model
@@ -540,6 +543,12 @@ class WebChat:
         text = text.strip()[:MAX_MESSAGE]
         if not text:
             return "Type a message first."
+        prompt = text
+        if text.startswith("/") and self._expand is not None:
+            try:
+                prompt = self._expand(text) or text
+            except ValueError as exc:
+                return f"{str(exc)[0].upper()}{str(exc)[1:]}."
         with self._lock:
             if self._busy:
                 return "The agent is still working on your last message."
@@ -548,7 +557,7 @@ class WebChat:
             self._busy = True
             self._stop = False
             self._add("you", text)
-        self._thread = threading.Thread(target=self._run, args=(text,), daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(prompt,), daemon=True)
         self._thread.start()
         return None
 

@@ -31,6 +31,8 @@ from ..governance.usage import (
 from ..journal import Journal, results_tools
 from ..models.gateway import AisuiteGateway, ToolCall
 from ..playbooks import Playbook, PlaybookError, skill_tools, system_prompt
+from ..playbooks.extras import Extras
+from ..playbooks.tools import watchlist_tools
 from ..runtime.engine import (
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_TOKEN_BUDGET,
@@ -54,6 +56,7 @@ from .common import (
     ask_approval,
     ask_ticket,
     build_registry,
+    extras,
     halt_path,
     journaling,
     library,
@@ -188,6 +191,9 @@ def build_desk(
         )
     if skills:
         registry.register_all(skill_tools(skills))
+    watchlists = extras().watchlists
+    if watchlists:
+        registry.register_all(watchlist_tools(watchlists))
     registry.register_all(mcp_tools())
     every_tool = registry  # what a team's specialists pick their read-only tools from
     if playbook is not None and playbook.tools is not None:
@@ -230,6 +236,16 @@ def build_desk(
     return Desk(engine, session, gate, model, playbook, data, broker, standing, team)
 
 
+def commands_help(found: Extras) -> str:
+    if not found.commands:
+        return (
+            "no commands on this desk; a pack can bring some, or add ~/.opentrader/commands/NAME.md"
+        )
+    width = max(len(c.usage()) for c in found.commands.values())
+    lines = [f"  {c.usage():<{width}}  {c.description}" for _, c in sorted(found.commands.items())]
+    return "commands:\n" + "\n".join(lines)
+
+
 def chat(
     model: str | None,
     data_ref: str | None,
@@ -268,7 +284,10 @@ def chat(
     account = broker.account().account_ref if broker is not None else "no broker"
     if playbook is not None:
         account += f" · {playbook.name} playbook"
-    print(f"opentrader {__version__} · {model} · {feed} · {account} · type 'exit' to quit")
+    print(
+        f"opentrader {__version__} · {model} · {feed} · {account} · "
+        "/help lists commands · type 'exit' to quit"
+    )
     key = missing_key(model)
     if key:
         print(f"{key} is not set, so {model} can't answer: run `opentrader setup` to pick a model")
@@ -302,6 +321,15 @@ def chat(
             continue
         if text.lower() in EXIT_WORDS:
             return 0
+        if text.startswith("/"):
+            if text.strip().lower() in ("/", "/help", "/commands"):
+                print(commands_help(extras()))
+                continue
+            try:
+                text = extras().expand(text) or text
+            except ValueError as exc:
+                print(f"{exc}; /help lists the commands")
+                continue
         try:
             result = engine.run(session, text)
         except Exception as exc:  # keep the session alive on provider errors

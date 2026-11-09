@@ -1,0 +1,8 @@
+description = "Every Friday afternoon, a review of each open position against its plan"
+at = "15:30"
+days = "fridays"
+prompt = """
+It's the end of the trading week. Review each open position against its plan (entry, stop,
+target, size) and say which plans still hold. Propose an exit only where a plan broke; any
+order you propose waits in my inbox for my approval.
+"""

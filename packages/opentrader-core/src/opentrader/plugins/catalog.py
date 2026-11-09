@@ -152,6 +152,7 @@ def official_plugins() -> list[Any]:
     """The Official plugins of this repository, as the host sees them with every package
     installed. Run from the workspace, where they all are."""
     from ..connectors.registry import ConnectorRegistry
+    from ..playbooks.extras import Extras, load_extras
     from ..playbooks.loader import Library, load_library
     from ..teams.loader import TeamLibrary
     from .host import load_host
@@ -161,6 +162,7 @@ def official_plugins() -> list[Any]:
         connectors=registry if registry is not None else ConnectorRegistry(),
         library=load_library(None) if registry is not None else Library(),
         teams=_teams() if registry is not None else TeamLibrary(),
+        extras=load_extras(None) if registry is not None else Extras(),
         catalog=Catalog(),
     )
     return [

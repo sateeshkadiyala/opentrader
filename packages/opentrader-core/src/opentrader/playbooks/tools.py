@@ -1,11 +1,13 @@
-"""Tools that let the agent load a skill's instructions when it needs them."""
+"""Tools that let the agent load a skill's instructions when it needs them, and read your
+watchlists."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from ..tools.registry import Tier, tool
+from .extras import Watchlist
 from .loader import Skill
 
 MAX_FILE_BYTES = 64_000
@@ -53,3 +55,30 @@ def skill_tools(skills: Iterable[Skill]) -> list[Callable[..., Any]]:
         return {"name": name, "path": path, "text": text}
 
     return [load_skill, read_skill_file]
+
+
+def watchlist_tools(watchlists: Mapping[str, Watchlist]) -> list[Callable[..., Any]]:
+    """`get_watchlist`, so the agent can read the lists of symbols you keep."""
+    lists = dict(watchlists)
+
+    @tool(Tier.READ)
+    def get_watchlist(name: str = "") -> dict:
+        """Read one of the user's watchlists, or list them all when no name is given.
+
+        Args:
+            name: The watchlist's name; leave empty to list every watchlist.
+        """
+        if not name:
+            return {
+                "watchlists": [
+                    {"name": w.name, "description": w.description, "count": len(w.symbols)}
+                    for w in sorted(lists.values(), key=lambda w: w.name)
+                ]
+            }
+        found = lists.get(name)
+        if found is None:
+            known = ", ".join(sorted(lists)) or "none"
+            raise ValueError(f"no watchlist {name!r} (available: {known})")
+        return {"name": found.name, "description": found.description, "symbols": found.symbols}
+
+    return [get_watchlist]

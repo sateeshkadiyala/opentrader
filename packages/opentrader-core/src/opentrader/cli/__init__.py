@@ -75,6 +75,7 @@ from .common import (
     ref_mode,
 )
 from .desk import build_desk, chat
+from .extras import automations_command, list_commands, list_watchlists
 from .library import list_playbooks, list_skills, list_teams, pack_command
 from .parser import build_parser, defaults
 from .plugins import plugins_command
@@ -234,6 +235,12 @@ def _main(argv: list[str] | None) -> int:
         return list_teams()
     if args.command == "plugins":
         return plugins_command(args)
+    if args.command == "commands":
+        return list_commands()
+    if args.command == "watchlists":
+        return list_watchlists(args.name)
+    if args.command == "automations":
+        return automations_command(args)
     if args.command == "doctor":
         return doctor(
             args.model,

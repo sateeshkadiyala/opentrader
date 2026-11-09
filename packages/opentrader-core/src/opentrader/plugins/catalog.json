@@ -107,13 +107,13 @@
     {
       "id": "starter",
       "title": "Starter playbooks",
-      "summary": "The swing playbook, its swing team, and skills for sizing and planning trades.",
+      "summary": "The swing playbook and team, skills for sizing and planning trades, /brief and /review, and a Friday review.",
       "categories": [
         "playbooks"
       ],
       "docs": null,
       "distribution": null,
-      "manifest_sha256": "3b418a05d09fa9a034582cf39380acc55b273ff9e1a53fce3356e74491f17ecf",
+      "manifest_sha256": "6737921728939dde302d353f2912936af182c813dc6be2738ccb4205627055c1",
       "parts": [
         {
           "kind": "skill",
@@ -160,6 +160,39 @@
               "researcher",
               "risk"
             ]
+          }
+        },
+        {
+          "kind": "command",
+          "id": "brief",
+          "title": "/brief",
+          "description": "A short brief on your account, open positions and anything waiting for you",
+          "detail": {
+            "args": "",
+            "watchlist": null
+          }
+        },
+        {
+          "kind": "command",
+          "id": "review",
+          "title": "/review",
+          "description": "Review one symbol or position against a trade plan",
+          "detail": {
+            "args": "SYMBOL",
+            "watchlist": null
+          }
+        },
+        {
+          "kind": "automation",
+          "id": "friday-review",
+          "title": "friday-review",
+          "description": "Every Friday afternoon, a review of each open position against its plan",
+          "detail": {
+            "at": "15:30",
+            "days": "fridays",
+            "playbook": null,
+            "watchlist": null,
+            "when": "15:30 New York, Fridays"
           }
         }
       ]

@@ -7,6 +7,10 @@ pack.toml                      # optional: name and description
 playbooks/swing/PLAYBOOK.md    # with its own skills/ if it has any
 skills/trade-plan/SKILL.md     # and any files the skill reads
 teams/swing-team.toml
+mcp/news.toml                  # an MCP server: a part of the pack's plugin
+commands/scan.md               # /scan in chat
+watchlists/techs.toml
+automations/tech-watch.toml    # a job you add with `opentrader automations add`
 ```
 
 `opentrader pack export` writes one from what you have installed; `opentrader pack show` and
@@ -50,6 +54,8 @@ from typing import Any
 
 import yaml
 
+from .extras import SUFFIX as EXTRA_KINDS
+from .extras import Extras
 from .loader import (
     NAME,
     Library,
@@ -65,7 +71,7 @@ MAX_BYTES = 2 * 1024 * 1024  # the whole pack, unpacked
 MAX_FILE = 256 * 1024
 MAX_FILES = 200
 TEXT_SUFFIXES = {".md", ".txt", ".csv", ".json", ".toml", ".yaml", ".yml"}
-KINDS = ("playbooks", "skills", "teams", "desks", "mcp")
+KINDS = ("playbooks", "skills", "teams", "desks", "mcp", *EXTRA_KINDS)
 # where a pack keeps team files: packs made before teams were renamed use desks/
 TEAM_DIRS = ("desks", "teams")
 MANIFEST = "packs.toml"
@@ -244,7 +250,8 @@ def _check_member(info: zipfile.ZipInfo) -> None:
         return
     if len(path.parts) < 2 or path.parts[0] not in KINDS:
         raise PackError(
-            f"{where}: a pack holds only pack.toml, playbooks/, skills/, teams/ and mcp/"
+            f"{where}: a pack holds only pack.toml, playbooks/, skills/, teams/, mcp/, "
+            "commands/, watchlists/ and automations/"
         )
     if path.suffix.lower() not in TEXT_SUFFIXES:
         raise PackError(f"{where}: only text files (Markdown, text, CSV, JSON, TOML, YAML)")
@@ -253,6 +260,11 @@ def _check_member(info: zipfile.ZipInfo) -> None:
     if path.parts[0] == "mcp":
         if len(path.parts) != 2 or path.suffix != ".toml" or not NAME.fullmatch(path.stem):
             raise PackError(f"{where}: an MCP server is one mcp/NAME.toml file")
+        return
+    if path.parts[0] in EXTRA_KINDS:
+        kind, suffix = path.parts[0], EXTRA_KINDS[path.parts[0]]
+        if len(path.parts) != 2 or path.suffix != suffix or not NAME.fullmatch(path.stem):
+            raise PackError(f"{where}: each of {kind}/ is one {kind}/NAME{suffix} file")
         return
     if path.parts[0] not in TEAM_DIRS and not NAME.fullmatch(path.parts[1]):
         raise PackError(f"{where}: {path.parts[1]!r} must be lowercase letters, digits and -")
@@ -392,6 +404,7 @@ def _items(root: Path, library: Library, teams: Any) -> list[Item]:
         items.append(
             Item("mcp server", server.name, str(server.url or server.command), _mcp_details(server))
         )
+    items += _extra_items(root)
     seen: set[tuple[str, str]] = set()
     for i in items:  # a playbook's own skills belong to it, and may share a name with others
         if i.own:
@@ -399,6 +412,34 @@ def _items(root: Path, library: Library, teams: Any) -> list[Item]:
         if (i.kind, i.name) in seen:
             raise PackError(f"two {i.kind}s in the pack are called {i.name}")
         seen.add((i.kind, i.name))
+    return items
+
+
+def _extra_items(root: Path) -> list[Item]:
+    """The pack's commands, watchlists and automations, read as opentrader reads them."""
+    found = Extras()
+    found.add_folder(root, "pack")
+    if found.errors:
+        raise PackError(_relative(found.errors[0], root))
+    lists = set(found.watchlists)
+    items = []
+    for c in found.commands.values():
+        details = [f"type {c.usage()} in chat"]
+        if c.watchlist:
+            details.append(f"reads the {c.watchlist} watchlist")
+        items.append(Item("command", c.name, c.description, tuple(details)))
+    for w in found.watchlists.values():
+        shown = ", ".join(w.symbols[:10]) + (", ..." if len(w.symbols) > 10 else "")
+        items.append(Item("watchlist", w.name, w.description, (f"{len(w.symbols)}: {shown}",)))
+    for a in found.automations.values():
+        details = [f"{a.when()}, once you add it with `opentrader automations add {a.name}`"]
+        details.append("anything it proposes waits in your inbox")
+        if a.playbook:
+            details.append(f"playbook {a.playbook}")
+        if a.watchlist:
+            needs = "" if a.watchlist in lists else " (not in this pack)"
+            details.append(f"reads the {a.watchlist} watchlist{needs}")
+        items.append(Item("automation", a.name, a.description, tuple(details)))
     return items
 
 
@@ -696,6 +737,11 @@ def _targets(root: Path, home: Path) -> list[tuple[Path, Path]]:
         out += [(f, home / kind / f.name) for f in _folders(root / kind)]
     out += [(f, home / "teams" / f.name) for f in _team_files(root)]
     out += [(f, home / "mcp" / f.name) for f in _mcp_files(root)]
+    for kind, suffix in EXTRA_KINDS.items():
+        d = root / kind
+        out += (
+            [(f, home / kind / f.name) for f in sorted(d.glob(f"*{suffix}"))] if d.is_dir() else []
+        )
     return out
 
 
@@ -747,16 +793,29 @@ def _team_files(root: Path) -> list[Path]:
     return [found[n] for n in sorted(found)]
 
 
-def remove_pack(name: str, home: Path) -> tuple[list[str], list[str]]:
+def remove_pack(
+    name: str, home: Path, automation: Path | None = None
+) -> tuple[list[str], list[str]]:
     """Delete what pack `name` installed (and still owns) and forget it. Returns what was
     removed and what was kept: an item whose files you changed, or added to, since the
-    install keeps those files and is yours from then on."""
+    install keeps those files and is yours from then on. The jobs its automations added to
+    `automation` (automation.toml) come out first: if they can't, nothing is removed."""
     manifest = _read_manifest(home)
     entry = manifest.pop(name, None)
     if entry is None:
         known = ", ".join(sorted(manifest)) or "none"
         raise PackError(f"no pack called {name} is installed (installed: {known})")
     removed, kept = [], []
+    if automation is not None:
+        from ..plugins.host import pack_id
+        from ..triggers.jobsfile import JobsFileError, remove_jobs
+
+        pid = pack_id(name)
+        try:
+            jobs = remove_jobs(automation, lambda j: j.plugin == pid)
+        except JobsFileError as exc:
+            raise PackError(f"its jobs are still in automation.toml: {exc}") from None
+        removed += [f"job {j} in {automation.name}" for j in jobs]
     for rel in entry.get("paths", []):
         what = _remove_item(home, rel, entry.get("files", {}))
         if what == "removed":

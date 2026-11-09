@@ -22,6 +22,7 @@ from ..governance.live import HARD_MAX_ORDER as HARD_LIVE_MAX_ORDER
 from ..runtime.engine import (
     DEFAULT_TOKEN_BUDGET,
 )
+from ..triggers.config import DAYS
 from .accounts import MCP_PRESETS, _pass_interval, _whole_number
 from .alerts import _listen_address
 from .common import DEFAULT_BROKER, DEFAULT_MODEL, REVIEWER_HELP, TEAM_HELP, automation_path
@@ -233,6 +234,22 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_on.add_argument("plugin")
     plugins_off = plugins_sub.add_parser("disable", help="take a plugin off this desk")
     plugins_off.add_argument("plugin")
+    sub.add_parser("commands", help="the /commands you can type in chat")
+    lists_cmd = sub.add_parser("watchlists", help="your watchlists, or one in full")
+    lists_cmd.add_argument("name", nargs="?")
+    autos = sub.add_parser(
+        "automations", help="scheduled jobs plugins offer, and adding one to automation.toml"
+    )
+    autos.add_argument("--config", default=str(automation_path()), help=argparse.SUPPRESS)
+    autos_sub = autos.add_subparsers(dest="automations_command")
+    autos_sub.add_parser("list", help="every automation on this desk (the default)")
+    autos_add = autos_sub.add_parser("add", help="add one as a [[jobs]] entry")
+    autos_add.add_argument("automation", help="its name, from opentrader automations")
+    autos_add.add_argument("--name", help="the job's name (default: the automation's)")
+    autos_add.add_argument("--at", help="HH:MM, New York time (default: the automation's)")
+    autos_add.add_argument("--days", choices=DAYS)
+    autos_rm = autos_sub.add_parser("remove", help="take a job an automation added back out")
+    autos_rm.add_argument("job")
 
     doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
     doctor_cmd.add_argument(

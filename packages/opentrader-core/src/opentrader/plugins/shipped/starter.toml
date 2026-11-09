@@ -3,6 +3,6 @@ manifest_version = 1
 id = "starter"
 title = "Starter playbooks"
 publisher = "opentrader"
-summary = "The swing playbook, its swing team, and skills for sizing and planning trades."
+summary = "The swing playbook and team, skills for sizing and planning trades, /brief and /review, and a Friday review."
 categories = ["playbooks"]
 library = "playbooks/library"

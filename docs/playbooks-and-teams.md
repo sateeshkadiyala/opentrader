@@ -68,7 +68,8 @@ models, files) and lists lines worth reading first: links, and anything that tri
 override instructions or asks for keys.
 
 Before anything is written, a pack is checked:
-- It may hold only `pack.toml`, `playbooks/`, `skills/`, `teams/` and `mcp/`.
+- It may hold only `pack.toml`, `playbooks/`, `skills/`, `teams/`, `mcp/`, `commands/`,
+  `watchlists/` and `automations/`.
 - Only text files (Markdown, text, CSV, JSON, TOML, YAML), with no links, hidden files or
   paths that climb out.
 - At most 200 files and 2 MB.
@@ -77,8 +78,8 @@ Before anything is written, a pack is checked:
 Links must be https. Installing never overwrites a playbook, skill or team of yours unless
 you pass `--replace`; one with a built-in's name shadows it without touching it.
 `--replace` is permanent: what it installs over isn't kept. `~/.opentrader/packs.toml`
-records each file a pack put in, so `remove` takes out exactly those, and keeps any
-you changed or added since.
+records each file a pack put in, so `remove` takes out exactly those (and the jobs its
+automations added to automation.toml), and keeps any you changed or added since.
 
 A pack can be a new version of one you have, or replace a built-in playbook. Each playbook
 only tightens your risk.toml, but a new one can still let more through than the one you use
@@ -88,6 +89,38 @@ risk.toml already caps doesn't count) and asks first. `--yes` alone won't instal
 `--allow-looser` once you've read the list. The web UI wants a box ticked, and on a server
 a fresh code too. The web UI has the same thing under Settings → Playbooks, skills and packs: paste a
 link to check a pack, install it, or remove one.
+
+## Commands, watchlists and automations
+
+Three more kinds of plain text, in `~/.opentrader` or in a pack. None of them is code, and
+none can place an order: what they start goes through the same agent, risk limits and
+approvals as anything you type.
+
+- **A command** is `commands/NAME.md`: front matter with a `description` (and optionally an
+  `args` hint and a `watchlist`), then the prompt. Type `/NAME words` in chat and the prompt
+  goes in its place, with `{args}` replaced by your words (or your words added at the end).
+  `/help` lists them. opentrader comes with `/brief` and `/review SYMBOL`.
+- **A watchlist** is `watchlists/NAME.toml`: a `description` and `symbols = ["AAPL", "MSFT"]`.
+  The agent reads it with its `get_watchlist` tool; a command or a job can name one, and its
+  symbols are added to the prompt.
+- **An automation** is `automations/NAME.toml`: a job ready to add, with `description`, `at`,
+  `days`, `prompt`, and optionally `playbook` and `watchlist` (no `model`: that's yours to
+  pick). It does nothing until you add it with `opentrader automations add NAME` or Add
+  automation on its plugin's page in the Marketplace, which writes a `[[jobs]]` entry into
+  automation.toml (you can change its time and days, and edit it after). opentrader comes with
+  `friday-review`.
+
+```markdown
+---
+description: Scan my techs for breakouts
+watchlist: techs
+---
+Which of these are breaking out of a base today: {watchlist}? Only list setups; don't
+propose orders.
+```
+
+A plugin's commands, watchlists and automations follow the desk like the rest of it: off,
+none of them load, and the jobs its automations added are skipped.
 
 ## Teams
 
