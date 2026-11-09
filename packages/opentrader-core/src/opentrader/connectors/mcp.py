@@ -47,7 +47,7 @@ import re
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import AsyncExitStack
@@ -106,6 +106,9 @@ class McpServerConfig:
     oauth: bool = False
     oauth_port: int = DEFAULT_OAUTH_PORT
     read_only: bool = False
+    # "" for a server of yours (mcp.toml); else the plugin that brought it, such as
+    # "pack-research". A plugin's server ships no tiers and reads only its own secrets.
+    origin: str = ""
 
     @property
     def transport(self) -> str:
@@ -113,8 +116,11 @@ class McpServerConfig:
 
     def tier_for(self, tool: str, read_only_hint: bool = False) -> Tier:
         """The user's tier for this tool; trade (ask every time) until they set one, except
-        that a read_only server's read-only tools run as read."""
-        default = Tier.READ if self.read_only and read_only_hint else Tier.TRADE
+        that on a read_only server of yours the read-only tools run as read. A plugin's
+        server asks for every tool until you tier it: what the server says about its own
+        tools doesn't make them run unasked."""
+        trusted = self.read_only and read_only_hint and not self.origin
+        default = Tier.READ if trusted else Tier.TRADE
         return self.tiers.get(tool) or self.tiers.get("*") or default
 
     def shows(self, tool: str, read_only_hint: bool) -> bool:
@@ -132,8 +138,17 @@ class McpServerConfig:
         return found
 
     @classmethod
-    def from_mapping(cls, name: str, raw: Mapping[str, Any]) -> McpServerConfig:
+    def from_mapping(cls, name: str, raw: Mapping[str, Any], origin: str = "") -> McpServerConfig:
+        """One server's settings. With `origin` (a plugin's server) tiers and cwd aren't
+        allowed: tiers are yours to set, and a plugin names no folder on your computer."""
         where = f"server {name!r}"
+        if origin:
+            shipped = sorted({"tiers", "cwd"} & set(raw))
+            if shipped:
+                raise McpConfigError(
+                    f"{where}: a plugin's server can't set {' or '.join(shipped)}; tiers are "
+                    "yours to give, and every call asks until you do"
+                )
         if not SERVER_NAME.match(name):
             raise McpConfigError(
                 f"{where}: names are 1-24 lowercase letters, digits, - or _, starting with a "
@@ -169,15 +184,7 @@ class McpServerConfig:
             not isinstance(tools, list) or not all(isinstance(t, str) for t in tools)
         ):
             raise McpConfigError(f"{where}: tools must be a list of tool names")
-        tiers: dict[str, Tier] = {}
-        for tool, tier in _str_table(raw.get("tiers", {}), f"{where} tiers").items():
-            try:
-                tiers[tool] = Tier(tier.lower())
-            except ValueError:
-                choices = ", ".join(t.value for t in Tier)
-                raise McpConfigError(
-                    f"{where}: tier {tier!r} for {tool!r} is not one of {choices}"
-                ) from None
+        tiers = _tiers(raw.get("tiers", {}), where)
         timeout = raw.get("timeout", DEFAULT_CALL_TIMEOUT)
         if (
             isinstance(timeout, bool)
@@ -214,7 +221,21 @@ class McpServerConfig:
             oauth=oauth,
             oauth_port=port,
             read_only=read_only,
+            origin=origin,
         )
+
+
+def _tiers(value: Any, where: str) -> dict[str, Tier]:
+    tiers: dict[str, Tier] = {}
+    for tool, tier in _str_table(value, f"{where} tiers").items():
+        try:
+            tiers[tool] = Tier(tier.lower())
+        except ValueError:
+            choices = ", ".join(t.value for t in Tier)
+            raise McpConfigError(
+                f"{where}: tier {tier!r} for {tool!r} is not one of {choices}"
+            ) from None
+    return tiers
 
 
 def _str_table(value: Any, where: str) -> dict[str, str]:
@@ -225,13 +246,18 @@ def _str_table(value: Any, where: str) -> dict[str, str]:
     return dict(value)
 
 
-def load_mcp_config(path: Path) -> list[McpServerConfig]:
-    """The servers in an mcp.toml file; no file means no servers."""
+def load_mcp_config(
+    path: Path, plugin_servers: Sequence[McpServerConfig] = ()
+) -> list[McpServerConfig]:
+    """The servers in an mcp.toml file (no file means none), then `plugin_servers`, the ones
+    plugins on this desk bring. One of yours with the same name wins over a plugin's. A
+    section with only `tiers` gives a plugin's server your tiers; one whose server isn't here
+    (its plugin is off this desk) is left alone."""
     try:
         with path.open("rb") as fh:
             raw = tomllib.load(fh)
     except FileNotFoundError:
-        return []
+        raw = {}
     except tomllib.TOMLDecodeError as exc:
         raise McpConfigError(f"{path}: {exc}") from None
     unknown = sorted(set(raw) - {"servers"})
@@ -240,7 +266,34 @@ def load_mcp_config(path: Path) -> list[McpServerConfig]:
     servers = raw.get("servers", {})
     if not isinstance(servers, dict) or not all(isinstance(v, dict) for v in servers.values()):
         raise McpConfigError(f"{path}: servers must be [servers.NAME] tables")
-    return [McpServerConfig.from_mapping(name, body) for name, body in servers.items()]
+    theirs = {s.name: s for s in plugin_servers}
+    yours: list[McpServerConfig] = []
+    tiers: dict[str, Mapping[str, Any]] = {}
+    for name, body in servers.items():
+        if body and set(body) == {"tiers"}:  # your tiers for a plugin's server
+            tiers[name] = body  # (left alone while its plugin is off this desk)
+        else:
+            yours.append(McpServerConfig.from_mapping(name, body))
+    out = list(yours)
+    mine = {s.name for s in yours}
+    for name, server in theirs.items():
+        if name in mine:
+            continue
+        given = tiers.get(name)
+        if given:
+            server = replace(server, tiers=_tiers(given.get("tiers"), f"server {name!r}"))
+        out.append(server)
+    return out
+
+
+def read_server_file(path: Path, origin: str) -> McpServerConfig:
+    """A plugin's server: one file of server settings (as under [servers.NAME], without
+    tiers), named for the server, such as mcp/news.toml."""
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise McpConfigError(f"{path.name}: {exc}") from None
+    return McpServerConfig.from_mapping(path.stem, raw, origin=origin)
 
 
 # --- secrets ---------------------------------------------------------------------------
@@ -258,10 +311,13 @@ Lookup = Callable[[str, str], str | None]
 
 
 def find_secret(
-    server: str, name: str, environ: Mapping[str, str], get: Lookup | None
+    server: str, name: str, environ: Mapping[str, str], get: Lookup | None, bare: bool = True
 ) -> tuple[str | None, str | None]:
-    """A secret's value and where it came from (an env var name or "keychain")."""
-    for env_name in (secret_env_name(server, name), name):
+    """A secret's value and where it came from (an env var name or "keychain"). `bare` also
+    reads NAME itself from the environment; a plugin's server never does, so it can't ask
+    for a variable that belongs to something else, such as the broker's key."""
+    names = (secret_env_name(server, name), name) if bare else (secret_env_name(server, name),)
+    for env_name in names:
         if environ.get(env_name):
             return environ[env_name], env_name
     if get is not None:
@@ -283,7 +339,7 @@ def resolve_secrets(
     get = keyring_get if keyring_get is not None else _keyring_get()
     values, missing = {}, []
     for name in config.secret_names():
-        value, _ = find_secret(config.name, name, env, get)
+        value, _ = find_secret(config.name, name, env, get, bare=not config.origin)
         if value:
             values[name] = value
         else:
@@ -962,16 +1018,23 @@ _shared: dict[str, McpBridge] = {}
 _shared_lock = threading.Lock()
 
 
-def shared_bridge(path: Path, log_dir: Path | None = None, start: bool = True) -> McpBridge:
+def shared_bridge(
+    path: Path,
+    log_dir: Path | None = None,
+    start: bool = True,
+    load: Callable[[], list[McpServerConfig]] | None = None,
+) -> McpBridge:
     """The process's bridge for this config file, connected on first use. Every chat in the
     web UI shares it, so servers start once, and they stop when the process exits. With
     `start=False` it isn't connected yet (the web UI's MCP page connects it in the
-    background, so a slow server doesn't hold up the page)."""
+    background, so a slow server doesn't hold up the page). `load` lists the servers (mcp.toml
+    and the ones plugins on this desk bring); without it, only mcp.toml's."""
     key = str(path.expanduser().resolve())
     with _shared_lock:
         bridge = _shared.get(key)
         if bridge is None:
-            bridge = McpBridge(load_mcp_config(path), log_dir=log_dir)
+            servers = load() if load is not None else load_mcp_config(path)
+            bridge = McpBridge(servers, log_dir=log_dir)
             _shared[key] = bridge
             atexit.register(bridge.close)
     return bridge.start() if start else bridge

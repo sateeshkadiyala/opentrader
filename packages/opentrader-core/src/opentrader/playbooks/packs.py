@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
@@ -65,7 +65,7 @@ MAX_BYTES = 2 * 1024 * 1024  # the whole pack, unpacked
 MAX_FILE = 256 * 1024
 MAX_FILES = 200
 TEXT_SUFFIXES = {".md", ".txt", ".csv", ".json", ".toml", ".yaml", ".yml"}
-KINDS = ("playbooks", "skills", "teams", "desks")
+KINDS = ("playbooks", "skills", "teams", "desks", "mcp")
 # where a pack keeps team files: packs made before teams were renamed use desks/
 TEAM_DIRS = ("desks", "teams")
 MANIFEST = "packs.toml"
@@ -243,11 +243,17 @@ def _check_member(info: zipfile.ZipInfo) -> None:
     if path.parts == ("pack.toml",):
         return
     if len(path.parts) < 2 or path.parts[0] not in KINDS:
-        raise PackError(f"{where}: a pack holds only pack.toml, playbooks/, skills/ and teams/")
+        raise PackError(
+            f"{where}: a pack holds only pack.toml, playbooks/, skills/, teams/ and mcp/"
+        )
     if path.suffix.lower() not in TEXT_SUFFIXES:
         raise PackError(f"{where}: only text files (Markdown, text, CSV, JSON, TOML, YAML)")
     if path.parts[0] in TEAM_DIRS and (len(path.parts) != 2 or path.suffix != ".toml"):
         raise PackError(f"{where}: a team is one teams/NAME.toml file")
+    if path.parts[0] == "mcp":
+        if len(path.parts) != 2 or path.suffix != ".toml" or not NAME.fullmatch(path.stem):
+            raise PackError(f"{where}: an MCP server is one mcp/NAME.toml file")
+        return
     if path.parts[0] not in TEAM_DIRS and not NAME.fullmatch(path.parts[1]):
         raise PackError(f"{where}: {path.parts[1]!r} must be lowercase letters, digits and -")
 
@@ -382,6 +388,10 @@ def _items(root: Path, library: Library, teams: Any) -> list[Item]:
         items.append(
             Item("team", team.name, team.description, tuple(notes), _replaces(installed_team))
         )
+    for server in _mcp_servers(root):
+        items.append(
+            Item("mcp server", server.name, str(server.url or server.command), _mcp_details(server))
+        )
     seen: set[tuple[str, str]] = set()
     for i in items:  # a playbook's own skills belong to it, and may share a name with others
         if i.own:
@@ -495,12 +505,22 @@ def _excerpt(text: str, match: re.Match[str], width: int = 160) -> str:
 # -- installing ----------------------------------------------------------------------------
 
 
-def looser(pack: Pack, library: Library, teams: Any, base: Any) -> list[str]:
+def looser(
+    pack: Pack,
+    library: Library,
+    teams: Any,
+    base: Any,
+    servers: Sequence[Any] = (),
+    update: bool = False,
+) -> list[str]:
     """What installing `pack` loosens next to what is in use now, in words: a playbook
     whose limits (applied to `base`, the risk.toml limits) let more through than the one it
-    replaces, or that may now use more tools, and a team role with more tools. Each is a
-    change to ask about first, even though each playbook on its own only tightens risk.toml.
-    Empty for a pack that only adds new names or tightens."""
+    replaces, or that may now use more tools, a team role with more tools, and an MCP server
+    (of `servers`, the ones on this desk) that now runs another program, connects somewhere
+    else or needs more secrets. With `update` (a new version of an installed pack) an MCP
+    server it didn't have before counts too. Each is a change to ask about first, even though
+    each playbook on its own only tightens risk.toml. Empty for a pack that only adds new
+    names or tightens."""
     from ..teams.loader import read_team
 
     if pack.root is None:
@@ -537,6 +557,24 @@ def looser(pack: Pack, library: Library, teams: Any, base: Any) -> list[str]:
             added = sorted(set(role.tools) - set(had.tools if had is not None else ()))
             if added:
                 out.append(f"team {team.name}, role {role.name}: may now use {', '.join(added)}")
+    now = {s.name: s for s in servers}
+    for server in _mcp_servers(pack.root):
+        old = now.get(server.name)
+        what = (
+            f"runs {' '.join([server.command, *server.args])}"
+            if server.command
+            else f"connects to {server.url}"
+        )
+        if old is None:
+            if update:
+                out.append(f"mcp server {server.name}: new; it {what}")
+            continue
+        same = (old.command, old.args, old.url) == (server.command, server.args, server.url)
+        if not same:
+            out.append(f"mcp server {server.name}: now {what}")
+        more = sorted(set(server.secret_names()) - set(old.secret_names()))
+        if more:
+            out.append(f"mcp server {server.name}: now needs {', '.join(more)}")
     return out
 
 
@@ -569,6 +607,13 @@ def install_pack(pack: Pack, home: Path, *, source: str, replace: bool = False) 
     version of an installed pack takes out the old version's items it no longer has."""
     if pack.root is None:
         raise PackError("the pack is closed")
+    from ..governance.usage import hosted
+
+    programs = [s.name for s in _mcp_servers(pack.root) if s.command]
+    if programs and hosted():
+        raise PackError(
+            f"its MCP server {programs[0]} runs a program, and a hosted desk runs no programs"
+        )
     targets = _targets(pack.root, home)
     for _, dest in targets:
         if dest.is_symlink():
@@ -650,7 +695,45 @@ def _targets(root: Path, home: Path) -> list[tuple[Path, Path]]:
     for kind in ("playbooks", "skills"):
         out += [(f, home / kind / f.name) for f in _folders(root / kind)]
     out += [(f, home / "teams" / f.name) for f in _team_files(root)]
+    out += [(f, home / "mcp" / f.name) for f in _mcp_files(root)]
     return out
+
+
+def _mcp_files(root: Path) -> list[Path]:
+    d = root / "mcp"
+    return sorted(d.glob("*.toml")) if d.is_dir() else []
+
+
+def _mcp_servers(root: Path, origin: str = "pack") -> list[Any]:
+    """The pack's MCP servers, read as a plugin's: no tiers, only their own secrets."""
+    from ..connectors.mcp import McpConfigError, read_server_file
+
+    out = []
+    for path in _mcp_files(root):
+        try:
+            out.append(read_server_file(path, origin))
+        except McpConfigError as exc:
+            raise PackError(f"mcp/{exc}") from None
+    return out
+
+
+def _mcp_details(server: Any) -> tuple[str, ...]:
+    out = []
+    if server.command:
+        program = " ".join([server.command, *server.args])
+        out.append(f"runs a program on this computer, with full access to it: {program}")
+    else:
+        out.append(f"connects to {server.url}" + (" (you sign in)" if server.oauth else ""))
+    from ..connectors.mcp import secret_env_name
+
+    secrets = server.secret_names()
+    if secrets:
+        names = ", ".join(secret_env_name(server.name, n) for n in secrets)
+        out.append(f"needs {', '.join(secrets)}, read only from {names} or the keychain")
+    if server.tools is not None:
+        out.append(f"tools: {', '.join(sorted(server.tools)) or 'none'}")
+    out.append("each tool call asks you first until you give it a tier")
+    return tuple(out)
 
 
 def _team_files(root: Path) -> list[Path]:

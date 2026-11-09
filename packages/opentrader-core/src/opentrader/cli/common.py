@@ -23,6 +23,9 @@ from ..connectors import (
 )
 from ..connectors.mcp import (
     McpConfigError,
+    McpServerConfig,
+    load_mcp_config,
+    read_server_file,
     shared_bridge,
 )
 from ..connectors.tools import broker_tools, market_data_tools
@@ -38,13 +41,14 @@ from ..governance import (
     trade_tools,
 )
 from ..governance.calendar import MARKET_TZ
+from ..governance.usage import hosted
 from ..journal import Journal
 from ..models.gateway import AssistantTurn, ToolCall
 from ..playbooks import Library, load_library
 from ..playbooks.loader import ENTRY_POINT_GROUP as PLAYBOOKS_GROUP
 from ..playbooks.packs import PackError, installed_packs
 from ..plugins.desk import Off, read_desk, what_is_off
-from ..plugins.host import find_packages
+from ..plugins.host import find_packages, pack_id
 from ..runtime.engine import (
     EventHandler,
     ToolRun,
@@ -79,14 +83,56 @@ def mcp_path() -> Path:
     return Path(os.environ.get("OPENTRADER_MCP") or home() / "mcp.toml").expanduser()
 
 
+PLUGIN_MCP_DIR = "mcp"  # ~/.opentrader/mcp/NAME.toml: servers packs installed
+
+
+def plugin_mcp_servers(warn: Callable[[str], None] | None = None) -> list[McpServerConfig]:
+    """The MCP servers plugins on this desk bring: each file a pack installed in
+    ~/.opentrader/mcp/. One whose pack is off this desk isn't read; one no pack installed is
+    left out (yours go in mcp.toml); a hosted desk runs no plugin's program."""
+    folder = home() / PLUGIN_MCP_DIR
+    if not folder.is_dir():
+        return []
+    say = warn or (lambda text: print(f"warning: {text}", file=sys.stderr))
+    try:
+        packs = installed_packs(home())
+    except PackError:
+        packs = {}
+    owners = {rel: pack_id(name) for name, e in packs.items() for rel in e.get("paths", [])}
+    off = desk_off()
+    out = []
+    for path in sorted(folder.glob("*.toml")):
+        owner = owners.get(f"{PLUGIN_MCP_DIR}/{path.name}")
+        if owner is None:
+            say(f"{path} isn't from a pack, so it isn't used; put your own servers in mcp.toml")
+            continue
+        if off.plugin_of(PLUGIN_MCP_DIR, path.stem) is not None:
+            continue
+        try:
+            server = read_server_file(path, owner)
+        except McpConfigError as exc:
+            say(f"MCP server from {owner} is off: {exc}")
+            continue
+        if server.command and hosted():
+            say(f"MCP server {server.name} from {owner} is off: a hosted desk runs no programs")
+            continue
+        out.append(server)
+    return out
+
+
+def mcp_servers(warn: Callable[[str], None] | None = None) -> list[McpServerConfig]:
+    """Every MCP server on this desk: yours in mcp.toml, then the ones plugins bring."""
+    return load_mcp_config(mcp_path(), plugin_mcp_servers(warn))
+
+
 def mcp_tools() -> list[Callable[..., Any]]:
-    """Tools from the servers in mcp.toml. A broken file or a server that will not start is a
-    warning, not a reason to refuse the chat: trading works without them."""
+    """Tools from the MCP servers on this desk. A broken file or a server that will not start
+    is a warning, not a reason to refuse the chat: trading works without them."""
     path = mcp_path()
-    if not path.exists():
+    if not path.exists() and not (home() / PLUGIN_MCP_DIR).is_dir():
         return []
     try:
-        bridge = shared_bridge(path, home() / "logs")
+        bridge = shared_bridge(path, home() / "logs", load=mcp_servers)
     except McpConfigError as exc:
         print(f"warning: MCP bridge off: {exc}", file=sys.stderr)
         return []

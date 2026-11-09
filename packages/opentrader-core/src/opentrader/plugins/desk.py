@@ -139,6 +139,8 @@ class Off:
                 if (p := self.pack_paths.get(f"{d}/{name}.toml")) is not None:
                     return p
             return None
+        if kind_dir == "mcp":
+            return self.pack_paths.get(f"mcp/{name}.toml")
         return self.pack_paths.get(f"{kind_dir}/{name}")
 
 

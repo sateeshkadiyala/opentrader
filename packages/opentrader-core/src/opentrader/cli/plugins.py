@@ -6,13 +6,13 @@ from __future__ import annotations
 import argparse
 import sys
 
-from ..connectors.mcp import McpConfigError, load_mcp_config
+from ..connectors.mcp import McpConfigError
 from ..core.paths import home
 from ..playbooks.packs import PackError, installed_packs
 from ..plugins import KINDS, Plugin, PluginHost, load_host
 from ..plugins.desk import desk_path, read_desk, switch, write_desk
 from ..plugins.host import YOURS
-from .common import connector_registry, library, mcp_path, team_library
+from .common import connector_registry, library, mcp_servers, team_library
 
 _FROM = {
     "shipped": "comes with opentrader",
@@ -31,7 +31,7 @@ def plugin_host() -> PluginHost:
         print(f"warning: {exc}", file=sys.stderr)
         packs = {}
     try:
-        servers = load_mcp_config(mcp_path())
+        servers = mcp_servers()
     except McpConfigError as exc:
         print(f"warning: {exc}", file=sys.stderr)
         servers = []

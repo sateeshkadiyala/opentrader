@@ -111,6 +111,7 @@ class McpPanel:
     environ: Mapping[str, str] | None = None
     keyring_get: Callable[[str, str], str | None] | None = None
     login_timeout: float = LOGIN_TIMEOUT
+    load: Callable[[], list[McpServerConfig]] | None = None  # mcp.toml and plugins' servers
     login: Login | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reconnecting: set[str] = field(default_factory=set)
@@ -122,7 +123,7 @@ class McpPanel:
         """The servers in mcp.toml, the file's digest, and what's wrong with it ("")."""
         seen = mcpfile.digest(self.path)
         try:
-            return load_mcp_config(self.path), seen, ""
+            return (self.load() if self.load is not None else load_mcp_config(self.path)), seen, ""
         except McpConfigError as exc:
             return [], seen, str(exc)
 
@@ -216,7 +217,13 @@ class McpPanel:
             oauth=config.oauth,
             signed_in=self._signed_in(config.name) if config.oauth else "",
             secrets=tuple(
-                (n, find_secret(config.name, n, self._env(), self.keyring_get)[1] or "missing")
+                (
+                    n,
+                    find_secret(
+                        config.name, n, self._env(), self.keyring_get, bare=not config.origin
+                    )[1]
+                    or "missing",
+                )
                 for n in config.secret_names()
             ),
             read_only=config.read_only,
@@ -363,7 +370,7 @@ class McpPanel:
                 )
         if old == new and tool in config.tiers:
             return change
-        mcpfile.set_tier(self.path, server, tool, new, seen)
+        mcpfile.set_tier(self.path, server, tool, new, seen, plugin=bool(config.origin))
         if state is not None and bridge is not None:
             # only this tool's tier changes in the running bridge; anything else edited in
             # the file by hand waits for a reconnect, as it would for a restart

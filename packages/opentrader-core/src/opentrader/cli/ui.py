@@ -64,6 +64,7 @@ from .common import (
     format_ticket,
     halt_path,
     mcp_path,
+    mcp_servers,
     open_connectors,
 )
 from .desk import Desk, build_desk
@@ -450,11 +451,12 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     mcp_file = mcp_path()
     mcp_panel = McpPanel(
         mcp_file,
-        bridge=lambda: shared_bridge(mcp_file, home() / "logs", start=False),
+        bridge=lambda: shared_bridge(mcp_file, home() / "logs", start=False, load=mcp_servers),
         store=KeychainOAuthStore(),
         open_browser=webbrowser.open,
         log_dir=home() / "logs",
         keychain=require_keychain,
+        load=mcp_servers,
     )
 
     from ..surfaces.connectors_ui import ConnectorsPanel
