@@ -179,7 +179,7 @@ def test_ollama_models_newest_first(ollama, monkeypatch):
 def test_the_setup_command_saves_and_every_command_then_uses_it(isolated_home, monkeypatch):
     monkeypatch.delenv("OPENTRADER_MODEL", raising=False)
     monkeypatch.setattr("opentrader.cli.doctor", lambda model, *a, **k: 0)
-    assert cli.main(["setup", "--model", "ollama:qwen3:8b"]) == 0
+    assert cli.main(["setup", "--model", "ollama:qwen3:8b", "--no-kit"]) == 0
     monkeypatch.delenv("OPENTRADER_MODEL", raising=False)  # setup set it for its own check
     seen = {}
 

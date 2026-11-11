@@ -27,6 +27,7 @@ from ..chat import (
     WebChat,
 )
 from ..connectors_ui import ConnectorsPanel
+from ..kits_ui import KitPanel
 from ..market_ui import MarketPanel
 from ..mcp_ui import McpPanel
 from ..remote import RemoteAuth
@@ -85,6 +86,7 @@ class AppBase:
         mcp: McpPanel | None = None,
         connectors: ConnectorsPanel | None = None,
         market: MarketPanel | None = None,
+        kits: KitPanel | None = None,
         key: str | None = None,
         port: int = 0,
         remote: RemoteAuth | None = None,
@@ -121,6 +123,7 @@ class AppBase:
         self.mcp = mcp  # the MCP page; None: off here
         self.connectors = connectors  # the Connectors page and its sign-ins; None: off here
         self.market = market  # the Marketplace; None: off here
+        self.kits = kits  # starter kits on Get started; None: off here
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._drafts_lock = threading.Lock()  # pages and actions read and change them side by side
         self._doctor_lock = threading.Lock()

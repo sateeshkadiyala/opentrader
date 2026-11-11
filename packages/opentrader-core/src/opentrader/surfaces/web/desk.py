@@ -75,6 +75,7 @@ from .forms import (
     _trade_form,
 )
 from .html import _page
+from .market import _code
 from .parts import (
     _REAL_MONEY,
     _RESUME_ASK,
@@ -754,6 +755,76 @@ class DeskPages(AppBase):
             "You're on the defaults" + (f" ({escape(shown)})" if shown else "") + review,
         )
 
+    def _kit_section(self) -> str:
+        """The starter kit in use and its readiness checklist, or the kits to pick from."""
+        panel = self.kits
+        if panel is None:
+            return ""
+        try:
+            found = list(panel.kits())
+            chosen = panel.chosen()
+            kit = next((k for k in found if k.name == chosen), None)
+            items = list(panel.checklist(kit)) if kit is not None else []
+        except Exception as exc:  # noqa: BLE001 - the rest of the page still works
+            return f'<p class="bad">Starter kits can\'t be read: {escape(_mask(str(exc)))}</p>'
+        out = []
+        if kit is not None:
+            needed = [i for i in items if not i.optional]
+            done = sum(1 for i in needed if i.done)
+            rows = "".join(
+                f'<li class="{"good" if i.done else ""}"><strong>{escape(i.title)}</strong>'
+                + (" <span class=muted>(optional)</span>" if i.optional and not i.done else "")
+                + (" · Done" if i.done else f": {_code(i.how)}")
+                + "</li>"
+                for i in items
+            )
+            out.append(
+                f'<div class="card"><p><strong>Starter kit: {escape(kit.title)}</strong></p>'
+                f"<p>{escape(kit.summary)}</p>"
+                f'<p class="muted">{done} of {len(needed)} ready.</p>'
+                f'<ul class="plist">{rows}</ul></div>'
+            )
+        others = [k for k in found if kit is None or k.name != kit.name]
+        if not others:
+            return "".join(out)
+        cards = []
+        for k in others:
+            button = (
+                '<form method="post" action="/start/kit">'
+                f'<input type="hidden" name="kit" value="{escape(k.name)}">'
+                '<button class="primary">Use this kit</button></form>'
+                if panel.use is not None
+                else f"<p><code>opentrader kits use {escape(k.name)}</code></p>"
+            )
+            cards.append(
+                f'<div class="card"><strong>{escape(k.title)}</strong>'
+                f"<p>{escape(k.summary)}</p>{button}</div>"
+            )
+        head = (
+            "<h2>Pick a starter kit</h2><p class=muted>A desk for one way of trading. It sets "
+            "the account, playbook and automations; it never changes your risk limits, keys "
+            "or live trading.</p>"
+            if kit is None
+            else "<details><summary>Another starter kit</summary>"
+        )
+        tail = "" if kit is None else "</details>"
+        out.append(head + f'<div class="mgrid">{"".join(cards)}</div>' + tail)
+        return "".join(out)
+
+    def _post_kit(self, form: dict[str, str]) -> tuple[str, str]:
+        if self.kits is None or self.kits.use is None:
+            return "/start", "This UI can't set up a starter kit; use opentrader kits use NAME."
+        name = form.get("kit", "")[:64]
+        try:
+            said = list(self.kits.use(name))
+        except ValueError as exc:
+            return "/start", f"Not set up: {exc}."
+        said = said[1:]  # the first line is the kit's summary, already on the page
+        return "/start", (
+            " ".join(f"{s[0].upper()}{s[1:]}." for s in said if s)
+            + " Restart opentrader ui to trade on the kit's account."
+        )
+
     def _start_page(self, query: dict[str, str]) -> tuple[str, str]:
         steps = self._onboarding(self.snapshot())
         done = sum(1 for st in steps if st.done)
@@ -774,6 +845,7 @@ class DeskPages(AppBase):
                 f'<span class="muted">· {mark}</span></p><p>{st.detail}</p>{ask}</li>'
             )
         parts = [
+            self._kit_section(),
             f'<p class="muted">{done} of {len(steps)} done. Paper money only, until you choose '
             "otherwise.</p>",
             f'<ol class="steps">{"".join(items)}</ol>',

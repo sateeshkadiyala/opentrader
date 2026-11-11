@@ -7,6 +7,9 @@ opentrader home, so every command uses it without flags:
 
     model = "ollama:qwen3:8b"
     saved_keys = ["anthropic"]   # provider keys `setup` saved to the keychain
+    kit = "swing-alpaca"         # the starter kit in use (`opentrader kits`)
+    broker = "alpaca:paper"      # the kit's account and playbook, as defaults
+    playbook = "swing"
 
 `apply_settings` runs at the start of every command. The environment always wins: a set
 OPENTRADER_MODEL or provider key is never replaced. A pasted key goes to the OS keychain (or
@@ -64,16 +67,37 @@ def load_settings(path: Path | None = None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+SETTINGS = ("model", "saved_keys", "kit", "broker", "playbook")
+# a setting and the environment variable it fills in, when that is unset
+SETTING_ENV = {
+    "model": "OPENTRADER_MODEL",
+    "broker": "OPENTRADER_BROKER",
+    "playbook": "OPENTRADER_PLAYBOOK",
+}
+
+
 def save_settings(model: str, saved_keys: list[str], path: Path | None = None) -> Path:
+    return update_settings(path, model=model, saved_keys=sorted(set(saved_keys)))
+
+
+def update_settings(path: Path | None = None, **changes: Any) -> Path:
+    """Write settings.toml with `changes` over what it holds; None takes a setting out."""
     path = path or settings_path()
+    current = {k: v for k, v in load_settings(path).items() if k in SETTINGS}
+    current.update(changes)
     path.parent.mkdir(parents=True, exist_ok=True)
-    keys = ", ".join(json.dumps(k) for k in sorted(set(saved_keys)))
-    path.write_text(
-        "# Written by `opentrader setup`. The environment wins over these.\n"
-        f"model = {json.dumps(model)}\n"
-        f"saved_keys = [{keys}]\n",
-        encoding="utf-8",
-    )
+    lines = ["# Written by `opentrader setup` and `opentrader kits`. The environment wins."]
+    for key in SETTINGS:
+        value = current.get(key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, list):
+            lines.append(f"{key} = [{', '.join(json.dumps(str(v)) for v in value)}]")
+        else:
+            lines.append(f"{key} = {json.dumps(str(value))}")
+    if "saved_keys" not in current:
+        lines.append("saved_keys = []")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
@@ -81,13 +105,14 @@ def apply_settings(
     environ: MutableMapping[str, str] | None = None, backend: Any | None = None
 ) -> None:
     """Fill in what `opentrader setup` saved, where the environment says nothing: the model,
-    and the provider keys it put in the keychain. A hosted customer's desk never reads
-    provider keys from the keychain: the operator gives them."""
+    a kit's broker and playbook, and the provider keys it put in the keychain. A hosted
+    customer's desk never reads provider keys from the keychain: the operator gives them."""
     env = os.environ if environ is None else environ
     settings = load_settings()
-    model = settings.get("model")
-    if isinstance(model, str) and model.strip() and not env.get("OPENTRADER_MODEL"):
-        env["OPENTRADER_MODEL"] = model.strip()
+    for key, var in SETTING_ENV.items():
+        value = settings.get(key)
+        if isinstance(value, str) and value.strip() and not env.get(var):
+            env[var] = value.strip()
     wanted = [
         p
         for p in settings.get("saved_keys") or []
@@ -145,6 +170,35 @@ def choices(environ: MutableMapping[str, str], local: list[str]) -> list[Choice]
 Ask = Callable[[str], str]
 
 
+@dataclass(frozen=True)
+class KitSteps:
+    """What setup needs to offer starter kits, so it doesn't load them itself."""
+
+    choices: Callable[[], list[tuple[str, str, str]]]  # (name, title, summary), first = default
+    use: Callable[[str], list[str]]  # set the kit up; what changed, in words
+    left: Callable[[str], list[str]]  # its readiness checklist items still to do
+
+
+def _pick_kit(
+    wanted: str | None, kits: KitSteps, ask: Ask, out: Callable[[str], None]
+) -> str | None:
+    found = kits.choices()
+    names = [n for n, _, _ in found]
+    if wanted:
+        if wanted not in names:
+            out(f"  no starter kit called {wanted}; the kits are {', '.join(names)}")
+            return None
+        return wanted
+    out("  A starter kit sets up a desk for one way of trading. Pick one (you can change later):")
+    for i, (_, title, summary) in enumerate(found, 1):
+        out(f"  {i}) {title}: {summary}")
+    while True:
+        answer = ask("Pick one [1]: ").strip() or "1"
+        if answer.isdigit() and 1 <= int(answer) <= len(found):
+            return names[int(answer) - 1]
+        out(f"  Type a number from 1 to {len(found)}.")
+
+
 def setup(
     model: str | None,
     *,
@@ -156,6 +210,8 @@ def setup(
     environ: MutableMapping[str, str] | None = None,
     backend: Any | None = None,
     skip_check: bool = False,
+    kits: KitSteps | None = None,
+    kit: str | None = None,
 ) -> int:
     """The guided first run. `check` runs doctor on the chosen model and returns its exit
     code. Ctrl-C or Ctrl-D at any question stops without saving."""
@@ -177,10 +233,25 @@ def setup(
     path = save_settings(model, [*previous, *saved] if saved else list(previous))
     env["OPENTRADER_MODEL"] = model
     out("")
-    out("Step 2 of 3: the account")
-    out("  Paper trading on the built-in simulator, starting with $100,000, with Yahoo Finance")
-    out("  prices. Every order shows you a ticket first, and nothing is placed without your yes.")
-    out("  For an Alpaca paper account later: opentrader connect alpaca:paper --oauth")
+    chosen = None
+    if kits is not None:
+        out("Step 2 of 3: a starter kit")
+        try:
+            chosen = _pick_kit(kit, kits, ask, out)
+        except (EOFError, KeyboardInterrupt):
+            out("\nstopped; the model is saved, no kit was set up")
+            return 1
+        if chosen is None:
+            return 1
+        for line in kits.use(chosen):
+            out(f"  {line}")
+        out("  Every order shows you a ticket first, and nothing is placed without your yes.")
+    else:
+        out("Step 2 of 3: the account")
+        out("  Paper trading on the built-in simulator, starting with $100,000, with Yahoo")
+        out("  Finance prices. Every order shows you a ticket first, and nothing is placed")
+        out("  without your yes. For an Alpaca paper account later:")
+        out("  opentrader connect alpaca:paper --oauth")
     out("")
     out("Step 3 of 3: a check")
     if skip_check:
@@ -191,6 +262,11 @@ def setup(
         failed = check(model)
     out("")
     out(f"Saved to {path}. Every command now uses {model}.")
+    left = kits.left(chosen) if kits is not None and chosen else []
+    if left:
+        out("Still to do for this kit (`opentrader kits` shows it again):")
+        for line in left:
+            out(f"  - {line}")
     if failed:
         out("Something above failed. Fix it, then run `opentrader doctor` to check again.")
     out("Try it:")
