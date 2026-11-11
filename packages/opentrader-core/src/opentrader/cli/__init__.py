@@ -176,7 +176,15 @@ def _main(argv: list[str] | None) -> int:
                 paper_state=paper_default,
             )
 
-        return setup(args.model, check=check, skip_check=args.skip_check)
+        from .kits import kit_steps
+
+        return setup(
+            args.model,
+            check=check,
+            skip_check=args.skip_check,
+            kits=None if args.no_kit else kit_steps(),
+            kit=args.kit,
+        )
     if args.command == "chat":
         paper = str(Path(args.paper_state).expanduser()) if args.paper_state else None
         journal = str(Path(args.journal).expanduser()) if args.journal else None
@@ -235,6 +243,10 @@ def _main(argv: list[str] | None) -> int:
         return list_teams()
     if args.command == "plugins":
         return plugins_command(args)
+    if args.command == "kits":
+        from .kits import kits_command
+
+        return kits_command(args)
     if args.command == "commands":
         return list_commands()
     if args.command == "watchlists":

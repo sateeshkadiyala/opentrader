@@ -150,6 +150,24 @@
           }
         },
         {
+          "kind": "playbook",
+          "id": "wheel",
+          "title": "wheel",
+          "description": "The options wheel on liquid names: cash-secured puts, assignment, then covered calls",
+          "detail": {
+            "model": null,
+            "risk": [
+              "market_hours_only",
+              "max_open_positions",
+              "max_position_pct"
+            ],
+            "skills": [
+              "position-sizing"
+            ],
+            "tools": null
+          }
+        },
+        {
           "kind": "team",
           "id": "swing-team",
           "title": "swing-team",
@@ -183,6 +201,27 @@
           }
         },
         {
+          "kind": "watchlist",
+          "id": "wheel",
+          "title": "wheel",
+          "description": "Liquid stocks and funds with active options, for the wheel",
+          "detail": {
+            "count": 10,
+            "symbols": [
+              "SPY",
+              "QQQ",
+              "IWM",
+              "AAPL",
+              "MSFT",
+              "KO",
+              "PFE",
+              "BAC",
+              "T",
+              "F"
+            ]
+          }
+        },
+        {
           "kind": "automation",
           "id": "friday-review",
           "title": "friday-review",
@@ -193,6 +232,19 @@
             "playbook": null,
             "watchlist": null,
             "when": "15:30 New York, Fridays"
+          }
+        },
+        {
+          "kind": "automation",
+          "id": "wheel-check",
+          "title": "wheel-check",
+          "description": "Every Monday morning, the next step of the wheel for each name",
+          "detail": {
+            "at": "10:15",
+            "days": "mondays",
+            "playbook": "wheel",
+            "watchlist": "wheel",
+            "when": "10:15 New York, Mondays"
           }
         }
       ]

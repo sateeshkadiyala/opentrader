@@ -1,0 +1,9 @@
+title = "Swing trader on Alpaca"
+summary = """A free Alpaca paper account with live quotes, the swing playbook, and a review of
+every open position each Friday afternoon. Alerts go wherever you add them."""
+order = 2
+broker = "alpaca:paper"
+playbook = "swing"
+plugins = ["alpaca", "starter"]
+automations = ["friday-review"]
+needs = ["notify"]

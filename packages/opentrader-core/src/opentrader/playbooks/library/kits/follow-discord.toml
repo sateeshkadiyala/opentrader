@@ -1,0 +1,10 @@
+title = "Follow a Discord channel"
+summary = """Trade calls from a Discord channel you trust become tickets in your inbox, each one
+sized and checked by the swing playbook on the paper simulator. Nothing is placed until you
+approve it."""
+order = 4
+broker = "paper"
+playbook = "swing"
+plugins = ["discord", "paper", "starter"]
+connect = ["discord:main"]
+needs = ["source:discord", "signals", "notify"]

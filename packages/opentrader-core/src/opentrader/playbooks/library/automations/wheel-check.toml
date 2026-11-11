@@ -1,0 +1,10 @@
+description = "Every Monday morning, the next step of the wheel for each name"
+at = "10:15"
+days = "mondays"
+playbook = "wheel"
+watchlist = "wheel"
+prompt = """
+It's Monday. For each name on my wheel watchlist and each position I hold, say where it is in
+the wheel: no position (sell a cash-secured put), 100 shares (sell a covered call), or an
+open option. Propose at most two orders, sized to my limits; they wait in my inbox.
+"""

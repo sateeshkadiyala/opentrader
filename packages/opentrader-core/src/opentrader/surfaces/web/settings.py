@@ -653,8 +653,8 @@ class SettingsPages(AppBase):
         )
         start = (
             '<div class="card"><a href="/start"><strong>Get started</strong></a><div '
-            'class="muted">The first steps: a paper account, a model, the checks, your risk '
-            "limits and a first trade idea.</div></div>"
+            'class="muted">Starter kits, and the first steps: a paper account, a model, the '
+            "checks, your risk limits and a first trade idea.</div></div>"
         )
         return "Settings", self._signed_in_card() + start + cards + appearance + _NOTIFY_CARD
 

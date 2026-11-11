@@ -1,0 +1,2 @@
+description = "Liquid stocks and funds with active options, for the wheel"
+symbols = ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "KO", "PFE", "BAC", "T", "F"]

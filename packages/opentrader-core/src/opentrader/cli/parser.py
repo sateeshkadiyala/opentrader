@@ -50,6 +50,10 @@ def build_parser() -> argparse.ArgumentParser:
     setup_cmd.add_argument(
         "--skip-check", action="store_true", help="don't check the model, account and data"
     )
+    setup_cmd.add_argument("--kit", help="set up this starter kit (opentrader kits lists them)")
+    setup_cmd.add_argument(
+        "--no-kit", action="store_true", help="skip the starter kit: the built-in paper account"
+    )
 
     chat_cmd = sub.add_parser("chat", help="talk to the agent in this terminal")
     chat_cmd.add_argument(
@@ -234,6 +238,15 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_on.add_argument("plugin")
     plugins_off = plugins_sub.add_parser("disable", help="take a plugin off this desk")
     plugins_off.add_argument("plugin")
+    kits_cmd = sub.add_parser(
+        "kits", help="starter kits: a desk for one way of trading, with a readiness checklist"
+    )
+    kits_sub = kits_cmd.add_subparsers(dest="kits_command")
+    kits_sub.add_parser("list", help="every kit, and the checklist of yours (the default)")
+    kits_show = kits_sub.add_parser("show", help="one kit's readiness checklist")
+    kits_show.add_argument("kit")
+    kits_use = kits_sub.add_parser("use", help="set a kit up on this desk")
+    kits_use.add_argument("kit")
     sub.add_parser("commands", help="the /commands you can type in chat")
     lists_cmd = sub.add_parser("watchlists", help="your watchlists, or one in full")
     lists_cmd.add_argument("name", nargs="?")

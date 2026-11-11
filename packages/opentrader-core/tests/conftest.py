@@ -14,8 +14,11 @@ def isolated_home(tmp_path, monkeypatch):
         "OPENTRADER_PAPER_STATE",
         "OPENTRADER_USAGE",
         "OPENTRADER_HOSTED",
+        "OPENTRADER_BROKER",  # a starter kit sets these two for its own process
+        "OPENTRADER_PLAYBOOK",
     ):
-        monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv(var, "")  # recorded, so whatever a test sets is undone after it
+        monkeypatch.delenv(var)
     return home
 
 

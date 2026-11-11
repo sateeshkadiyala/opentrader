@@ -1,0 +1,10 @@
+title = "Options wheel"
+summary = """Sell cash-secured puts on stocks you'd own, take assignment, then sell covered calls,
+on an Alpaca paper account. The wheel playbook keeps each position small, and a Monday check
+looks for the next put or call to sell."""
+order = 3
+broker = "alpaca:paper"
+playbook = "wheel"
+plugins = ["alpaca", "starter"]
+automations = ["wheel-check"]
+needs = ["options", "notify"]

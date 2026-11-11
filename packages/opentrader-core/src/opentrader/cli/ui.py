@@ -496,6 +496,17 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
             "start the signal loop on Activity so it picks it up."
         )
 
+    from ..surfaces.kits_ui import KitPanel
+    from .kits import checklist, chosen_kit, kits, use_kit
+
+    kit_panel = KitPanel(
+        lambda: list(kits().values()),
+        chosen_kit,
+        checklist,
+        # the UI keeps the account it started with; the kit's applies after a restart
+        use=None if hosted() else (lambda name: use_kit(name, set_env=False)),
+    )
+
     market_panel = MarketPanel(
         plugin_host,
         lambda: [r for r in (args.broker, args.data) if r],
@@ -534,6 +545,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         mcp=mcp_panel,
         connectors=connectors_panel,
         market=market_panel,
+        kits=kit_panel,
         remote=remote,
     )
 

@@ -442,6 +442,11 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             return _back(*self._post_desk(form))
         if path == "/marketplace/automation":
             return _back(*self._post_automation(form))
+        if path == "/start/kit":
+            return _back(*self._post_kit(form))
+        if path == "/start/kit/hide":
+            self.journal.record("kit_card_hidden", {})
+            return _back("/", "Hidden. Starter kits are still on Get started, under Settings.")
         if path == "/start/hide":
             self.journal.record("onboarding_hidden", {})
             return _back("/", "Hidden. Get started is still under Settings.")

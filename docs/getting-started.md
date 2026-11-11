@@ -21,6 +21,32 @@ which goes to the OS keychain. It then checks the model, the paper account and a
 pick is saved to `~/.opentrader/settings.toml`, so every command uses it. Variables you set in
 the environment still win.
 
+### Starter kits
+
+Setup's second step offers a starter kit: a desk for one way of trading, so you don't have to
+put the parts together yourself.
+
+| Kit | What you get |
+|---|---|
+| `learn-paper` | The built-in simulator with $100,000, the swing playbook. Nothing to sign up for. |
+| `swing-alpaca` | An Alpaca paper account, the swing playbook, a review of open positions every Friday. |
+| `options-wheel` | Alpaca paper, the wheel playbook and watchlist, a Monday check for the next put or call. |
+| `follow-discord` | Calls from a Discord channel become tickets in your inbox, checked by the swing playbook. |
+
+A kit saves its account and playbook as defaults in settings.toml, puts the plugins it uses on
+this desk, and adds its automations as jobs in automation.toml. It never writes your risk
+limits, keys, standing rules or live settings. What it still needs from you is its readiness
+checklist, each item worked out from your files and keychain, with the command that does it:
+
+```shell
+opentrader kits                     # every kit, and your kit's checklist
+opentrader kits use options-wheel   # set one up, or switch
+opentrader setup --kit swing-alpaca # or --no-kit for the built-in paper account only
+```
+
+`opentrader doctor` ends with the same checklist, and the web UI shows it on Get started, with
+a Use this kit button for each kit.
+
 To use a model without setup, export its key and name it:
 
 ```shell

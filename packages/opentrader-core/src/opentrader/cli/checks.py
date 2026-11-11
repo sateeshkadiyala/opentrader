@@ -275,6 +275,17 @@ class UiServer:
         )
 
 
+def _doctor_kit(check: Checkup) -> None:
+    """The starter kit's readiness checklist, if one is set up. What's still to do is a
+    note, never a failure: the desk works without it."""
+    from .kits import chosen_kit, kits, print_checklist
+
+    name = chosen_kit()
+    kit = kits().get(name or "")
+    if kit is not None:
+        print_checklist(kit, check.note)
+
+
 def _env_list(name: str) -> tuple[str, ...]:
     """A comma-separated environment variable, such as OPENTRADER_TRUSTED_PROXY."""
     return tuple(part.strip() for part in os.environ.get(name, "").split(",") if part.strip())
@@ -533,6 +544,7 @@ def doctor(
         _doctor_reviewer(reviewer, check, gateway, timeout=limits.reviewer_timeout_seconds)
     if automation:
         _doctor_notify(Path(automation).expanduser(), check)
+    _doctor_kit(check)
     if check.failed:
         check.note(f"{check.failed} problem{'s' if check.failed > 1 else ''} found")
         return 1
