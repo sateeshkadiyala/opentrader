@@ -73,7 +73,10 @@ class SettingsPages(AppBase):
         if path == "/settings/library/remove":
             back = "/settings/library"
             try:
-                removed, kept = remove_pack(form.get("name", "")[:64], home())
+                automation = Path(self.automation_path or home() / "automation.toml")
+                removed, kept = remove_pack(
+                    form.get("name", "")[:64], home(), automation.expanduser()
+                )
             except PackError as exc:
                 return _back(back, f"Nothing removed: {exc}.")
             said = f"Removed {len(removed)} item{'s' * (len(removed) != 1)}."

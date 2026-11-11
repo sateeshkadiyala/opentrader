@@ -12,7 +12,7 @@ from ..playbooks.packs import PackError, installed_packs
 from ..plugins import KINDS, Plugin, PluginHost, load_host
 from ..plugins.desk import desk_path, read_desk, switch, write_desk
 from ..plugins.host import YOURS
-from .common import connector_registry, library, mcp_servers, team_library
+from .common import connector_registry, extras, library, mcp_servers, team_library
 
 _FROM = {
     "shipped": "comes with opentrader",
@@ -42,6 +42,7 @@ def plugin_host() -> PluginHost:
         home=where,
         packs=packs,
         mcp_servers=servers,
+        extras=extras(),
         on=read_desk(where).has,
     )
     for err in host.errors:

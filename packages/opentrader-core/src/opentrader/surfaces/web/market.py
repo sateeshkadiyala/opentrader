@@ -13,7 +13,9 @@ from html import escape
 from urllib.parse import urlencode
 
 from ...plugins import KINDS
+from ...plugins.kinds import Part
 from ...plugins.market import CATEGORIES, Listing, Tone, connect_hint, listings
+from ...triggers.config import DAYS, days_words
 from .base import AppBase
 from .parts import _empty
 
@@ -258,6 +260,20 @@ class MarketPages(AppBase):
                 "<code>opentrader chat --playbook NAME</code> and <code>--team NAME</code>. "
                 'Manage them on <a href="/settings/library">Playbooks, skills and packs</a>.</p>'
             )
+        if "command" in kinds:
+            names = ", ".join(
+                f"<code>/{escape(p.id)}</code>" for p in item.parts if p.kind == "command"
+            )
+            out.append(f"<p>Type {names} in the chat; <code>/help</code> lists every command.</p>")
+        if "watchlist" in kinds:
+            out.append(
+                "<p>The agent reads its watchlists when you ask about them; a command or an "
+                "automation can name one. <code>opentrader watchlists</code> lists them.</p>"
+            )
+        for part in item.parts:
+            if part.kind == "automation":
+                on = item.plugin is None or item.plugin.on
+                out.append(self._automation_form(part, on))
         if "mcp_server" in kinds:
             out.append(
                 '<p>Manage servers and their tool tiers on <a href="/settings/mcp">MCP '
@@ -275,6 +291,46 @@ class MarketPages(AppBase):
         if len(out) == 1:
             out.append("<p>Nothing to set up: it's ready to use.</p>")
         return "".join(out)
+
+    def _automation_form(self, part: Part, on: bool) -> str:
+        """Add an automation as a job in automation.toml, at the time and days you pick."""
+        at = str(part.detail.get("at", ""))
+        days = str(part.detail.get("days", "market"))
+        command = f"opentrader automations add {part.id}"
+        head = f"<h4>Automation {escape(part.id)}</h4><p>{escape(part.description)}</p>"
+        if not on:
+            return head + "<p>Add the plugin to this desk first.</p>"
+        if self.market is None or self.market.add_automation is None:
+            return head + f"<p>Add it from a terminal: <code>{escape(command)}</code></p>"
+        choices = "".join(
+            f'<option value="{d}"{" selected" if d == days else ""}>{days_words(d)}</option>'
+            for d in DAYS
+        )
+        return (
+            head + '<form method="post" action="/marketplace/automation" class="grid">'
+            f'<input type="hidden" name="automation" value="{escape(part.id)}">'
+            f'<label>Job name <input name="name" value="{escape(part.id)}" maxlength="64">'
+            "</label>"
+            f'<label>At (New York) <input name="at" value="{escape(at)}" maxlength="5" '
+            'placeholder="HH:MM"></label>'
+            f'<label>Days <select name="days">{choices}</select></label>'
+            '<button class="primary">Add automation</button></form>'
+            '<p class="muted">It writes a <code>[[jobs]]</code> entry into automation.toml. It '
+            "never places an order itself: anything the agent proposes waits in your inbox.</p>"
+        )
+
+    def _post_automation(self, form: dict[str, str]) -> tuple[str, str]:
+        if self.market is None or self.market.add_automation is None:
+            return "/marketplace", "This UI can't add automations."
+        name = form.get("automation", "")[:64]
+        said = self.market.add_automation(
+            name, form.get("name", "")[:64], form.get("at", "")[:5], form.get("days", "")[:10]
+        )
+        found = self._listings() or []
+        owner = next(
+            (i for i in found for p in i.parts if p.kind == "automation" and p.id == name), None
+        )
+        return (_href(owner.id) if owner is not None else "/settings/automation"), said
 
     def _accounts_for(self, connector_ids: set[str]) -> str:
         if self.connectors is None or not connector_ids:

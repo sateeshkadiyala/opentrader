@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ..playbooks.extras import SUFFIX as FILE_KINDS
 from .host import (
     SHIPPED_DIR,
     YOURS,
@@ -141,6 +142,8 @@ class Off:
             return None
         if kind_dir == "mcp":
             return self.pack_paths.get(f"mcp/{name}.toml")
+        if kind_dir in FILE_KINDS:  # commands/NAME.md, watchlists/NAME.toml, ...
+            return self.pack_paths.get(f"{kind_dir}/{name}{FILE_KINDS[kind_dir]}")
         return self.pack_paths.get(f"{kind_dir}/{name}")
 
 

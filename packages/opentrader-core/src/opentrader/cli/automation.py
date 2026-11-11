@@ -54,6 +54,7 @@ from .common import (
     _path,
     _stamp,
     ask_ticket,
+    desk_jobs,
     format_ticket,
     halt_path,
     open_connectors,
@@ -476,6 +477,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     config = _load_automation(path)
     if config is None:
         return 2
+    config = desk_jobs(config)  # skips jobs whose plugin is off, adds their watchlists
     inbox = Inbox(journal, ttl=config.inbox_ttl)
 
     def make_agent(playbook: str | None, model: str | None, origin: str, budget: int) -> Agent:

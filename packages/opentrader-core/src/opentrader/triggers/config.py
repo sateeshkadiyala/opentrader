@@ -41,9 +41,12 @@ brief = "08:30"
 [[jobs]]
 name = "morning-review"
 at = "09:45"                # New York time
-days = "market"             # market (trading days), weekdays or daily
+days = "market"             # market (trading days), weekdays, daily, or fridays and the like
 playbook = "swing"
 prompt = "Review my open positions against their plans. Propose exits where a plan broke."
+watchlist = "techs"         # optional: its symbols are added to the prompt
+# plugin = "starter" and automation = "..." mark a job `opentrader automations add` wrote;
+# the job is skipped while that plugin is off this desk
 ```
 
 A single `[notify]` table, as older files have, still works: it is one destination, and with
@@ -64,11 +67,21 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 
-Days = Literal["market", "weekdays", "daily"]
+# market (trading days), weekdays, daily, or one weekday's trading days, such as fridays
+Days = str
+WEEKLY = ("mondays", "tuesdays", "wednesdays", "thursdays", "fridays")
+DAYS = ("market", "weekdays", "daily", *WEEKLY)
+
+
+def days_words(days: str) -> str:
+    """`days` in words: "market days", or "Fridays" for a weekly job."""
+    return days.capitalize() if days in WEEKLY else f"{days} days"
+
+
 LATE_START = timedelta(minutes=30)  # how late a job may still start
 
 
@@ -80,6 +93,9 @@ class Job:
     days: Days = "market"
     playbook: str | None = None
     model: str | None = None
+    watchlist: str | None = None  # its symbols are added to the prompt when it runs
+    plugin: str | None = None  # the plugin whose automation added it (`automations add`)
+    automation: str | None = None  # that automation's name
 
     def scheduled_for(self, now: datetime, calendar: MarketCalendar) -> datetime | None:
         """Today's run time in New York, or None when the job does not run today."""
@@ -87,7 +103,9 @@ class Job:
         day = local.date()
         if self.days == "weekdays" and day.weekday() >= 5:
             return None
-        if self.days == "market" and calendar.closure(day):
+        if self.days in WEEKLY and day.weekday() != WEEKLY.index(self.days):
+            return None
+        if self.days in ("market", *WEEKLY) and calendar.closure(day):
             return None
         return datetime.combine(day, self.at, MARKET_TZ)
 
@@ -266,7 +284,8 @@ def _number(value: Any, name: str) -> float:
 def _job(raw: Any) -> Job:
     if not isinstance(raw, Mapping):
         raise ValueError("each [[jobs]] entry must be a table")
-    allowed = {"name", "at", "prompt", "days", "playbook", "model"}
+    allowed = {"name", "at", "prompt", "days", "playbook", "model", "watchlist"}
+    allowed |= {"plugin", "automation"}  # written by `opentrader automations add`
     unknown = set(raw) - allowed
     if unknown:
         raise ValueError(f"unknown job settings: {', '.join(sorted(unknown))}")
@@ -281,9 +300,21 @@ def _job(raw: Any) -> Job:
     except ValueError:
         raise ValueError(f"job {name}: at must be HH:MM, New York time") from None
     days = raw.get("days", "market")
-    if days not in ("market", "weekdays", "daily"):
-        raise ValueError(f"job {name}: days must be market, weekdays or daily")
-    return Job(name.strip(), at, prompt.strip(), days, _text(raw, "playbook"), _text(raw, "model"))
+    if days not in DAYS:
+        raise ValueError(
+            f"job {name}: days must be market, weekdays, daily, or a weekday such as fridays"
+        )
+    return Job(
+        name.strip(),
+        at,
+        prompt.strip(),
+        days,
+        _text(raw, "playbook"),
+        _text(raw, "model"),
+        _text(raw, "watchlist"),
+        _text(raw, "plugin"),
+        _text(raw, "automation"),
+    )
 
 
 def _source(raw: Any) -> Source:

@@ -32,7 +32,7 @@ from ..triggers import (
     parse_call,
 )
 from ..triggers.alerts import describe_alerts, destination_id, safe_error, send_safely
-from ..triggers.config import ALERT_KINDS, Notify
+from ..triggers.config import ALERT_KINDS, Notify, days_words
 from ..triggers.tradingview import WEBHOOK_PATH
 from .common import (
     _load_automation,
@@ -82,7 +82,11 @@ def list_jobs(config_path: str, journal_path: str | None) -> int:
         last = automation.last_run(job) if automation else None
         ran = f", last ran {last.astimezone():%Y-%m-%d %H:%M}" if last else ""
         playbook = f", {job.playbook} playbook" if job.playbook else ""
-        print(f"  {job.name}: {job.at:%H:%M} New York, {job.days} days{playbook}{ran}")
+        if job.watchlist:
+            playbook += f", {job.watchlist} watchlist"
+        if job.plugin:
+            playbook += f", from {job.plugin}'s {job.automation or 'automation'}"
+        print(f"  {job.name}: {job.at:%H:%M} New York, {days_words(job.days)}{playbook}{ran}")
     return 0
 
 

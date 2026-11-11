@@ -144,7 +144,11 @@ def test_a_pack_that_replaces_a_built_in_says_so_and_never_touches_it(isolated_h
         ({}, ("skills/a/SKILL.md",), "no links"),
         ({"skills/a/run.py": "import os"}, (), "only text files"),
         ({"skills/a/SKILL.md": b"\xff\xfe binary"}, (), "not a UTF-8 text file"),
-        ({"plugins/x/a.md": "x"}, (), "only pack.toml, playbooks/, skills/, teams/ and mcp/"),
+        (
+            {"plugins/x/a.md": "x"},
+            (),
+            "only pack.toml, playbooks/, skills/, teams/, mcp/, commands/",
+        ),
         ({"README.md": "x"}, (), "only pack.toml"),
         ({"skills/Bad_Name/SKILL.md": SKILL}, (), "lowercase letters"),
         ({"teams/sub/x.toml": DESK}, (), "one teams/NAME.toml file"),

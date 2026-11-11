@@ -25,6 +25,9 @@
 | `opentrader teams` | Lists installed teams with their roles, models and tools |
 | `opentrader plugins [info ID]` | Lists every plugin (what ships with opentrader, connector packages, packs, your own files), what each brings and what it can do |
 | `opentrader plugins enable ID` / `disable ID` | Puts a plugin on this desk or takes it off (see below) |
+| `opentrader commands` | Lists the `/commands` you can type in chat |
+| `opentrader watchlists [NAME]` | Lists your watchlists, or one with its symbols |
+| `opentrader automations` | Lists the automations on this desk; `add NAME [--at HH:MM] [--days D] [--name JOB]` writes one into automation.toml as a job, `remove JOB` takes it out |
 | `opentrader pack` | Share playbooks, skills and teams: `export`, `show`, `install`, `list`, `remove` |
 | `opentrader report` | Closed trades, win rate, P&L and average R, by playbook; `--days`, `--account`, `--playbook` |
 | `opentrader challenge` | Paper challenges: `start NAME`, `status`, `stop NAME`, `list` |

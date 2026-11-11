@@ -16,3 +16,5 @@ class MarketPanel:
     refs: Callable[[], Sequence[str]] = lambda: ()  # this desk's broker and data refs
     # (plugin id, on) -> (worked, what happened); None: the page can't change the desk
     switch: Callable[[str, bool], tuple[bool, str]] | None = None
+    # (automation, job name, at, days) -> what happened; None: the page can't add jobs
+    add_automation: Callable[[str, str, str, str], str] | None = None

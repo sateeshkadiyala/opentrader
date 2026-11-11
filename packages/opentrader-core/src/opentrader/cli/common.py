@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, tzinfo
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -45,10 +46,20 @@ from ..governance.usage import hosted
 from ..journal import Journal
 from ..models.gateway import AssistantTurn, ToolCall
 from ..playbooks import Library, load_library
+from ..playbooks.extras import BUILTIN_PLUGIN, Extras, load_extras
+from ..playbooks.extras import SUFFIX as EXTRA_SUFFIX
 from ..playbooks.loader import ENTRY_POINT_GROUP as PLAYBOOKS_GROUP
 from ..playbooks.packs import PackError, installed_packs
 from ..plugins.desk import Off, read_desk, what_is_off
-from ..plugins.host import find_packages, pack_id
+from ..plugins.host import (
+    SHIPPED_DIR,
+    YOURS,
+    find_packages,
+    pack_id,
+    package_manifest,
+    synthesized_id,
+)
+from ..plugins.manifest import ManifestError, read_manifest
 from ..runtime.engine import (
     EventHandler,
     ToolRun,
@@ -408,6 +419,95 @@ def library() -> Library:
     for err in lib.errors:
         print(f"warning: {err}", file=sys.stderr)
     return lib
+
+
+def extras() -> Extras:
+    """The commands, watchlists and automations on this desk: none from a plugin that is off."""
+    off = desk_off()
+    try:
+        packs = installed_packs(home())
+    except PackError:
+        packs = {}
+    owners = {
+        str(rel): pack_id(name) for name, entry in packs.items() for rel in entry.get("paths", [])
+    }
+    ids = {s.distribution: _package_id(s) for s in find_packages()}
+
+    def pack_of(kind_dir: str, name: str) -> str | None:
+        return owners.get(f"{kind_dir}/{name}{EXTRA_SUFFIX[kind_dir]}")
+
+    def plugin_of(ep: Any) -> str | None:
+        dist = getattr(ep, "dist", None)
+        return ids.get(dist.name) if dist is not None else None
+
+    found = load_extras(
+        home(),
+        eps=_plugin_eps(off),
+        builtin=None if off.builtin_library else BUILTIN_PLUGIN,
+        plugin_of=plugin_of,
+        pack_of=pack_of,
+    )
+    found.drop(off.plugin_of)
+    for err in found.errors:
+        print(f"warning: {err}", file=sys.stderr)
+    return found
+
+
+def _package_id(source: Any) -> str:
+    manifest = package_manifest(source)
+    return manifest.id if manifest is not None else synthesized_id(source.distribution)
+
+
+def plugin_ids() -> set[str]:
+    """Every plugin installed here, on this desk or not, from manifests alone."""
+    found = {YOURS, BUILTIN_PLUGIN}
+    for path in SHIPPED_DIR.glob("*.toml"):
+        try:
+            found.add(read_manifest(path).id)
+        except ManifestError:
+            continue
+    found.update(_package_id(s) for s in find_packages())
+    try:
+        found.update(pack_id(name) for name in installed_packs(home()))
+    except PackError:
+        pass
+    return found
+
+
+def desk_jobs(config: AutomationConfig, extra: Extras | None = None) -> AutomationConfig:
+    """The jobs that run on this desk: one an automation added is skipped while its plugin is
+    off or gone, and a job's watchlist is added to its prompt."""
+    desk = read_desk(home())
+    known = plugin_ids()
+    extra = extra if extra is not None else extras()
+    jobs = []
+    for job in config.jobs:
+        if job.plugin and job.plugin not in known:
+            print(
+                f"warning: job {job.name} skipped: its plugin {job.plugin} isn't installed; "
+                f"take it out with `opentrader automations remove {job.name}`",
+                file=sys.stderr,
+            )
+            continue
+        if job.plugin and not desk.has(job.plugin):
+            print(
+                f"warning: job {job.name} skipped: its plugin {job.plugin} is off this desk "
+                f"(`opentrader plugins enable {job.plugin}`)",
+                file=sys.stderr,
+            )
+            continue
+        if job.watchlist:
+            listed = extra.watchlists.get(job.watchlist)
+            if listed is None:
+                print(
+                    f"warning: job {job.name} skipped: it needs the {job.watchlist} watchlist, "
+                    "which isn't on this desk",
+                    file=sys.stderr,
+                )
+                continue
+            job = replace(job, prompt=f"{job.prompt}\n\n{listed.line()}")
+        jobs.append(job)
+    return replace(config, jobs=tuple(jobs))
 
 
 def team_library() -> TeamLibrary:

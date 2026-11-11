@@ -37,6 +37,7 @@ from typing import Literal
 from ..connectors.registry import ENTRY_POINT_GROUP as CONNECTORS_GROUP
 from ..connectors.registry import ConnectorRegistry
 from ..core.ports import PORT_VERSIONS, Port, port_contract
+from ..playbooks.extras import SUFFIX as FILE_KINDS
 from ..playbooks.loader import ENTRY_POINT_GROUP as PLAYBOOKS_GROUP
 from ..playbooks.loader import Library
 from .catalog import Catalog, CatalogEntry, load_catalog, manifest_hash
@@ -201,6 +202,7 @@ def load_host(
     home: Path | None = None,
     packs: Mapping[str, Mapping[str, object]] | None = None,
     mcp_servers: Sequence[object] = (),
+    extras: object | None = None,
     packages: Sequence[PackageSource] | None = None,
     version: str | None = None,
     shipped_dir: Path = SHIPPED_DIR,
@@ -224,7 +226,8 @@ def load_host(
             id=YOURS,
             title="Yours",
             publisher="you",
-            summary="Your own skills, playbooks, teams and MCP servers",
+            summary="Your own skills, playbooks, teams, MCP servers, commands, watchlists "
+            "and automations",
         ),
         "yours",
         root=home,
@@ -234,7 +237,7 @@ def load_host(
     for plugin in host.plugins:
         plugin.on = on is None or on(plugin.id)
     _attach_connectors(host, connectors)
-    _attach_library(host, library, teams, packs or {})
+    _attach_library(host, library, teams, packs or {}, extras)
     for plugin in host.plugins:
         if not plugin.on and not plugin.parts:
             plugin.parts.extend(_described_parts(host, plugin))
@@ -445,6 +448,7 @@ def _attach_library(
     library: Library,
     teams: object | None,
     packs: Mapping[str, Mapping[str, object]],
+    extras: object | None = None,
 ) -> None:
     """Give each skill, playbook and team to the plugin whose folder holds it: a plugin's
     library folder, else the pack that installed it (packs.toml), else Yours."""
@@ -459,14 +463,17 @@ def _attach_library(
         if plugin is not None and isinstance(paths, list):
             by_pack.update({str(path): plugin for path in paths})
 
+    def filename(kind_dir: str, name: str) -> str:  # its name in its folder
+        if kind_dir in TEAM_DIRS:
+            return f"{name}.toml"
+        return name + FILE_KINDS.get(kind_dir, "")
+
     def overrides(winner: Plugin, kind_dir: str, name: str) -> str | None:
         for plugin, root in roots:
             if plugin is winner:
                 return None
             dirs = TEAM_DIRS if kind_dir in TEAM_DIRS else (kind_dir,)
-            if any(
-                (root / d / (f"{name}.toml" if d in TEAM_DIRS else name)).exists() for d in dirs
-            ):
+            if any((root / d / filename(d, name)).exists() for d in dirs):
                 return plugin.id
         return None
 
@@ -474,8 +481,7 @@ def _attach_library(
         resolved = path.resolve()
         winner = next((p for p, root in roots if resolved.is_relative_to(root)), None)
         if winner is None:
-            key = f"{kind_dir}/{name}.toml" if kind_dir in TEAM_DIRS else f"{kind_dir}/{name}"
-            winner = by_pack.get(key, yours)
+            winner = by_pack.get(f"{kind_dir}/{filename(kind_dir, name)}", yours)
         return winner, overrides(winner, kind_dir, name)
 
     for skill in sorted(library.skills.values(), key=lambda s: s.name):
@@ -501,6 +507,42 @@ def _attach_library(
         plugin.parts.append(
             Part("team", team.name, team.name, team.description, detail, overrides=over)
         )
+    for kind, kind_dir, attr in (
+        ("command", "commands", "commands"),
+        ("watchlist", "watchlists", "watchlists"),
+        ("automation", "automations", "automations"),
+    ):
+        found: Mapping[str, object] = getattr(extras, attr, None) or {}
+        for name in sorted(found):
+            part = found[name]
+            plugin, over = owner(Path(str(getattr(part, "path", ""))), kind_dir, name)
+            plugin.parts.append(
+                Part(
+                    kind,
+                    name,
+                    f"/{name}" if kind == "command" else name,
+                    str(getattr(part, "description", "")),
+                    _extra_detail(part),
+                    overrides=over,
+                )
+            )
+
+
+def _extra_detail(part: object) -> dict[str, object]:
+    symbols = getattr(part, "symbols", None)
+    if symbols is not None:
+        return {"count": len(symbols), "symbols": tuple(symbols)[:12]}
+    when = getattr(part, "when", None)
+    if callable(when):
+        at = getattr(part, "at", None)
+        return {
+            "when": when(),
+            "at": f"{at:%H:%M}" if at is not None else "",
+            "days": getattr(part, "days", "market"),
+            "playbook": getattr(part, "playbook", None),
+            "watchlist": getattr(part, "watchlist", None),
+        }
+    return {"args": getattr(part, "args", ""), "watchlist": getattr(part, "watchlist", None)}
 
 
 def _mcp_part(server: object) -> Part:

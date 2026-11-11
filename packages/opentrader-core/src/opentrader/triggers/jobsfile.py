@@ -1,0 +1,137 @@
+"""Adding and taking out the `[[jobs]]` entries an automation writes into automation.toml.
+
+The file is yours, so it is edited as text: a new entry is added at the end, and taking one
+out removes only its own lines. Your comments and layout stay. Each change is checked by
+reading the whole file back as the loop would, and written only if it still reads.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+import tomllib
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from .config import AutomationConfig, Job
+
+_JOBS = re.compile(r"^[ \t]*\[\[[ \t]*jobs[ \t]*\]\]")
+_HEADER = re.compile(r"^[ \t]*\[")
+_FILLER = re.compile(r"^[ \t]*(#.*)?$")
+
+
+class JobsFileError(ValueError):
+    pass
+
+
+def add_job(path: Path, job: Job) -> None:
+    """Add `job` at the end of automation.toml (made if missing). Refuses a name in use."""
+    text = _read(path)
+    current = _parse(text, path)
+    if any(j.name == job.name for j in current.jobs):
+        raise JobsFileError(
+            f"a job called {job.name} is already in {path}; pick another name with --name"
+        )
+    lines = ["[[jobs]]", *(f"{k} = {_toml(v)}" for k, v in _fields(job).items())]
+    if job.plugin:
+        lines.insert(0, f"# added from the {job.plugin} plugin's {job.automation} automation")
+    if not text or text.endswith("\n\n"):
+        sep = ""
+    else:
+        sep = "\n" if text.endswith("\n") else "\n\n"
+    new = text + sep + "\n".join(lines) + "\n"
+    after = _parse(new, path, f"adding {job.name} would make the file unreadable")
+    if [j.name for j in after.jobs] != [*(j.name for j in current.jobs), job.name]:
+        raise JobsFileError(f"couldn't add {job.name} to {path}: add it by hand")
+    _write(path, new)
+
+
+def remove_jobs(path: Path, which: Callable[[Job], bool]) -> list[str]:
+    """Take the jobs `which` picks out of automation.toml; returns their names."""
+    if not path.exists():
+        return []
+    text = _read(path)
+    current = _parse(text, path)
+    drop = [i for i, j in enumerate(current.jobs) if which(j)]
+    if not drop:
+        return []
+    lines = text.splitlines(keepends=True)
+    starts = [n for n, line in enumerate(lines) if _JOBS.match(line)]
+    if len(starts) != len(current.jobs):
+        names = ", ".join(current.jobs[i].name for i in drop)
+        raise JobsFileError(f"{path} lists its jobs in a way opentrader can't edit: remove {names}")
+    gone: set[int] = set()
+    for i in drop:
+        start = starts[i]
+        end = next((n for n in range(start + 1, len(lines)) if _HEADER.match(lines[n])), len(lines))
+        while end > start + 1 and _FILLER.match(lines[end - 1]):
+            end -= 1  # comments just before the next table belong to it
+        while start > 0 and lines[start - 1].startswith("# added from the "):
+            start -= 1  # the note `automations add` wrote
+        gone.update(range(start, end))
+    new = "".join(line for n, line in enumerate(lines) if n not in gone)
+    new = re.sub(r"\n{3,}", "\n\n", new)
+    new = new.rstrip("\n") + "\n" if new.strip() else ""
+    after = _parse(new, path, "taking the job out would make the file unreadable")
+    kept = [j.name for j in current.jobs if not which(j)]
+    if [j.name for j in after.jobs] != kept:
+        raise JobsFileError(f"couldn't take the jobs out of {path}: edit it by hand")
+    _write(path, new)
+    return [current.jobs[i].name for i in drop]
+
+
+def _fields(job: Job) -> Mapping[str, Any]:
+    out: dict[str, Any] = {"name": job.name, "at": f"{job.at:%H:%M}", "days": job.days}
+    out["prompt"] = job.prompt
+    for key in ("playbook", "model", "watchlist", "plugin", "automation"):
+        value = getattr(job, key)
+        if value:
+            out[key] = value
+    return out
+
+
+def _toml(value: str) -> str:
+    out = []
+    for c in value:
+        if c in '"\\':
+            out.append("\\" + c)
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\t":
+            out.append("\\t")
+        elif ord(c) < 0x20 or ord(c) == 0x7F:
+            out.append(f"\\u{ord(c):04x}")
+        else:
+            out.append(c)
+    return '"' + "".join(out) + '"'
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        raise JobsFileError(f"can't read {path}: {exc}") from None
+
+
+def _parse(text: str, path: Path, why: str = "") -> AutomationConfig:
+    try:
+        return AutomationConfig.from_mapping(tomllib.loads(text))
+    except (tomllib.TOMLDecodeError, ValueError) as exc:
+        lead = f"{why}: " if why else f"{path} doesn't read, so nothing changed: "
+        raise JobsFileError(f"{lead}{exc}") from None
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".automation-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise

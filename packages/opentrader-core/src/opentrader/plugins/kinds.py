@@ -122,6 +122,25 @@ def _mcp_server(part: Part) -> list[Permission]:
     return out
 
 
+def _command(part: Part) -> list[Permission]:
+    return [Permission("command", f"Adds /{part.id} to chat; it sends a prompt you can read")]
+
+
+def _watchlist(part: Part) -> list[Permission]:
+    n = part.detail.get("count", 0)
+    return [Permission("watchlist", f"Adds a watchlist of {n} symbol{'s' if n != 1 else ''}")]
+
+
+def _automation(part: Part) -> list[Permission]:
+    when = part.detail.get("when", "on a schedule")
+    return [
+        Permission(
+            "schedule",
+            f"Runs the agent {when}, once you add it; anything it proposes waits in your inbox",
+        )
+    ]
+
+
 KINDS: dict[str, PartKind] = {}
 
 
@@ -137,6 +156,9 @@ for _kind in (
     PartKind("skill", "Skill", "skills", False, _skill),
     PartKind("team", "Team", "teams", False, _team),
     PartKind("mcp_server", "MCP server", "MCP servers", True, _mcp_server),
+    PartKind("command", "Command", "commands", False, _command),
+    PartKind("watchlist", "Watchlist", "watchlists", False, _watchlist),
+    PartKind("automation", "Automation", "automations", False, _automation),
 ):
     register_kind(_kind)
 
