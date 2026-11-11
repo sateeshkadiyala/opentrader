@@ -6,8 +6,10 @@ from decimal import Decimal
 import pytest
 
 from opentrader.builtin import CsvMarketData, PaperBroker
+from opentrader.builtin.csvdata import CsvConnector
+from opentrader.builtin.paper import PaperConnector
 from opentrader.core import Quote
-from opentrader.testing import BrokerContract, MarketDataContract
+from opentrader.testing import BrokerContract, ConnectorContract, MarketDataContract
 
 NOW = datetime(2026, 10, 15, 16, 0, tzinfo=UTC)
 
@@ -55,3 +57,13 @@ class TestCsvMarketData(MarketDataContract):
 
     def window(self):
         return datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 15, tzinfo=UTC)
+
+
+class TestPaperConnector(ConnectorContract):
+    def make_connector(self):
+        return PaperConnector()
+
+
+class TestCsvConnector(ConnectorContract):
+    def make_connector(self):
+        return CsvConnector()

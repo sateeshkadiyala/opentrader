@@ -16,4 +16,4 @@ paper trade.
 | [MCP servers](mcp.md) | Tools from MCP servers, Robinhood |
 | [Running it on a server](self-hosting.md) | Your own server, monthly model caps, hosting for several customers |
 | [Other commands and choosing a model](reference.md) | Everything else on the command line, agent evals |
-| [Writing a connector](writing-a-connector.md) | Adding a broker, data feed or signal source |
+| [Writing a plugin](writing-a-plugin.md) | `opentrader plugins new`, `check` and `pack`: a broker, data feed, signal source or notifier, or a pack of playbooks and commands |

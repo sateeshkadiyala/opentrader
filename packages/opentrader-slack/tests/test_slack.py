@@ -6,6 +6,7 @@ from opentrader_slack import SlackConnector, SlackError, webhook_problem
 
 from opentrader.connectors import check_ports
 from opentrader.core import Notification
+from opentrader.testing import ConnectorContract, NotifierContract
 
 URL = "https://hooks.slack.com/services/T000/B000/XXXXXXXXXXXXXXXXXXXXXXXX"
 
@@ -91,3 +92,20 @@ def test_validate_checks_the_form_without_posting():
     result = connector.validate({"webhook_url": URL}, "paper")
     assert result.ok and "not posted to" in result.identity and URL not in result.identity
     assert api.posts == []
+
+
+class TestSlackConnectorContract(ConnectorContract):
+    def make_connector(self):
+        return SlackConnector(transport=httpx.MockTransport(FakeSlack()))
+
+
+class TestSlackNotifierContract(NotifierContract):
+    def make_notifier(self):
+        self.api = FakeSlack()
+        return webhook(self.api)[1]
+
+    def sent(self, notifier):
+        return [post["text"] for post in self.api.posts]
+
+    def break_it(self, notifier):
+        self.api.status, self.api.body = 404, "no_service"

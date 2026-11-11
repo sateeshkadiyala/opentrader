@@ -62,7 +62,7 @@ Your paper account starts with $100,000 on the built-in simulator. Connect an
 [Playbooks and teams](docs/playbooks-and-teams.md) · [Signals](docs/signals.md) ·
 [Web UI](docs/web-ui.md) · [Challenges and backtests](docs/results.md) ·
 [MCP servers](docs/mcp.md) · [Running it on a server](docs/self-hosting.md) ·
-[Other commands](docs/reference.md) · [Writing a connector](docs/writing-a-connector.md)
+[Other commands](docs/reference.md) · [Writing a plugin](docs/writing-a-plugin.md)
 
 ## Contributing
 

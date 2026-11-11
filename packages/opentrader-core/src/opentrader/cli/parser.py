@@ -238,6 +238,35 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_on.add_argument("plugin")
     plugins_off = plugins_sub.add_parser("disable", help="take a plugin off this desk")
     plugins_off.add_argument("plugin")
+    plugins_new = plugins_sub.add_parser(
+        "new", help="start a plugin: a connector package that already passes its tests, or a pack"
+    )
+    plugins_new.add_argument("name", help="lowercase letters, digits and dashes")
+    plugins_new.add_argument(
+        "--kind",
+        choices=["connector", "pack"],
+        default="connector",
+        help="connector: Python code for a broker, data feed, signal source or notifier; "
+        "pack: playbooks, skills, commands and the like, text only (default connector)",
+    )
+    plugins_new.add_argument(
+        "--ports",
+        default="market_data",
+        help="a connector's ports, comma-separated: broker, market_data, signals, notifier "
+        "(default market_data)",
+    )
+    plugins_new.add_argument("--dir", default=".", help="where to make its folder (default here)")
+    plugins_check = plugins_sub.add_parser(
+        "check", help="check a plugin you're writing the way opentrader will read it"
+    )
+    plugins_check.add_argument("path", nargs="?", default=".", help="its folder (default here)")
+    plugins_check.add_argument("--no-tests", action="store_true", help="don't run its tests")
+    plugins_pack = plugins_sub.add_parser(
+        "pack", help="check a plugin, then make its .zip (a pack) or wheel (a package)"
+    )
+    plugins_pack.add_argument("path", nargs="?", default=".", help="its folder (default here)")
+    plugins_pack.add_argument("--out", help="where to write it (default dist/ in the folder)")
+    plugins_pack.add_argument("--no-tests", action="store_true", help="don't run its tests")
     kits_cmd = sub.add_parser(
         "kits", help="starter kits: a desk for one way of trading, with a readiness checklist"
     )
