@@ -253,6 +253,7 @@ class DeskPages(AppBase):
                     '<a class="btn" href="/start">Continue</a>'
                     '<form method="post" action="/start/hide"><button>Hide</button></form></div>'
                 )
+        parts.append(self._kit_card())
         if snap.account is None:
             parts.append(f'<p class="bad">No account: {escape(snap.error or "no broker")}</p>')
         else:
@@ -753,6 +754,42 @@ class DeskPages(AppBase):
             "Set your risk limits",
             False,
             "You're on the defaults" + (f" ({escape(shown)})" if shown else "") + review,
+        )
+
+    def _kit_card(self) -> str:
+        """The Desk's starter kit line, whatever became of the Get started card: pick one, or
+        what's left for yours. Gone once the kit is ready or the card is hidden."""
+        panel = self.kits
+        if panel is None or self.journal.count("kit_card_hidden"):
+            return ""
+        try:
+            found = list(panel.kits())
+            chosen = panel.chosen()
+            kit = next((k for k in found if k.name == chosen), None)
+            items = [i for i in panel.checklist(kit) if not i.optional] if kit else []
+        except Exception:  # noqa: BLE001 - Get started says what's wrong
+            return ""
+        if not found:
+            return ""
+        if kit is None:
+            text = (
+                f"<strong>Starter kits</strong> <span class=muted>{len(found)} ready-made desks: "
+                f"{escape(', '.join(k.title for k in found))}.</span> "
+                '<a class="btn" href="/start">Pick one</a>'
+            )
+        else:
+            done = sum(1 for i in items if i.done)
+            if done == len(items):
+                return ""
+            todo = next(i.title for i in items if not i.done)
+            text = (
+                f"<strong>Starter kit: {escape(kit.title)}</strong> <span class=muted>{done} of "
+                f"{len(items)} ready. Next: {escape(todo)}.</span> "
+                '<a class="btn" href="/start">Continue</a>'
+            )
+        return (
+            f'<div class="card started">{text}<form method="post" action="/start/kit/hide">'
+            "<button>Hide</button></form></div>"
         )
 
     def _kit_section(self) -> str:

@@ -193,3 +193,15 @@ def test_get_started_picks_a_kit_and_shows_its_checklist(isolated_home, tmp_path
     assert "<code>opentrader connect discord:main</code>" in html
     assert "<summary>Another starter kit</summary>" in html
     assert "<code>opentrader kits use learn-paper</code>" in html  # this UI can't set one up
+
+
+def test_the_desk_points_at_the_kits_even_after_get_started_is_gone(isolated_home, tmp_path):
+    app = web(tmp_path)
+    app.journal.record("onboarding_done", {})
+    html = app.handle("GET", "/", HOST).body
+    assert "<strong>Starter kits</strong>" in html and 'href="/start">Pick one</a>' in html
+    html = web(tmp_path, chosen="options-wheel").handle("GET", "/", HOST).body
+    assert "Starter kit: Options wheel</strong>" in html
+    assert "ready. Next: " in html
+    app.handle("POST", "/start/kit/hide", HOST, b"")
+    assert "Starter kit" not in app.handle("GET", "/", HOST).body
