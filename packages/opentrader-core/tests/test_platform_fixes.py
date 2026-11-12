@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import threading
+import time
 from importlib.metadata import entry_points as real_entry_points
 from types import SimpleNamespace
 
@@ -113,6 +115,38 @@ def test_desk_writes_dont_collide_or_undo_each_other(isolated_home):
     ]
     [t.start() for t in threads]
     [t.join() for t in threads]
+    assert read_desk(isolated_home).plugins == {"paper", "starter"}
+
+
+def test_two_processes_switching_plugins_dont_undo_each_other(isolated_home, tmp_path):
+    """The CLI and the web UI are separate processes: the desk lock holds across them."""
+    import subprocess
+    import sys
+
+    from opentrader.plugins.desk import desk_lock
+
+    write_desk(isolated_home, DeskFile(frozenset(SHIPPED)), [])
+    script = tmp_path / "switch.py"
+    script.write_text(
+        "import sys\n"
+        "from opentrader.cli.plugins import plugin_host, switch_plugin\n"
+        "host = plugin_host()\n"
+        "print('ready', flush=True)\n"
+        "ok, words = switch_plugin(host, sys.argv[1], False)\n"
+        "sys.exit(0 if ok else words)\n"
+    )
+    env = {**os.environ, "OPENTRADER_HOME": str(isolated_home)}
+    with desk_lock(isolated_home):  # both start, then both wait on this desk at once
+        runs = [
+            subprocess.Popen(
+                [sys.executable, str(script), p], env=env, stdout=subprocess.PIPE, text=True
+            )
+            for p in ("csv", "email")
+        ]
+        assert [r.stdout.readline() for r in runs] == ["ready\n", "ready\n"]  # type: ignore[union-attr]
+        time.sleep(0.5)  # wall clock only paces the child processes, never what's checked
+        assert all(r.poll() is None for r in runs)  # waiting on the lock
+    assert [r.wait(timeout=60) for r in runs] == [0, 0]
     assert read_desk(isolated_home).plugins == {"paper", "starter"}
 
 

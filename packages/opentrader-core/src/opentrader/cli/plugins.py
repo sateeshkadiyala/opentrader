@@ -11,8 +11,7 @@ from ..connectors.mcp import McpConfigError
 from ..core.paths import home
 from ..playbooks.packs import PackError, installed_packs
 from ..plugins import KINDS, Plugin, PluginHost, load_host
-from ..plugins.desk import LOCK as DESK_LOCK
-from ..plugins.desk import desk_path, read_desk, switch, write_desk
+from ..plugins.desk import desk_lock, desk_path, read_desk, switch, write_desk
 from ..plugins.host import YOURS
 from .common import connector_registry, extras, library, mcp_servers, team_library
 
@@ -132,7 +131,7 @@ def switch_plugin(host: PluginHost, plugin_id: str, on: bool) -> tuple[bool, str
     if plugin.on == on:
         return True, f"{title} is already {'on' if on else 'off'} this desk."
     where = home()
-    with DESK_LOCK:  # read, change and write as one, so two switches can't undo each other
+    with desk_lock(where):  # read, change and write as one, so two switches can't undo each other
         desk = switch(read_desk(where), plugin.id, on, [p.id for p in host.plugins])
         write_desk(where, desk, [])
     if not on:

@@ -27,10 +27,11 @@ import os
 import tempfile
 import threading
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import IO, Any
 
 from ..playbooks.extras import SUFFIX as FILE_KINDS
 from .host import (
@@ -50,7 +51,48 @@ HEADER = (
 )
 
 
-LOCK = threading.Lock()  # one change to desk.toml at a time (the web UI serves in threads)
+_THREADS = threading.Lock()  # the web UI serves in threads, and flock is per process
+LOCK_FILE = ".desk.lock"
+
+
+@contextmanager
+def desk_lock(home: Path) -> Iterator[None]:
+    """Hold this desk for one read, change and write of desk.toml, against other threads and
+    other opentrader processes (the CLI and the web UI at once), so two switches can't undo
+    each other. A sidecar file is locked, since desk.toml itself is replaced on every write."""
+    with _THREADS:
+        home.mkdir(parents=True, exist_ok=True)
+        with open(home / LOCK_FILE, "a+", encoding="utf-8") as fh:
+            _lock(fh)
+            try:
+                yield
+            finally:
+                _unlock(fh)
+
+
+def _lock(fh: IO[str]) -> None:
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        import msvcrt
+
+        fh.seek(0)  # every process locks the same first byte
+        # LK_LOCK retries for about 10 seconds, then raises OSError
+        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+        return
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+
+
+def _unlock(fh: IO[str]) -> None:
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        return
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 class DeskFileError(Exception):
