@@ -198,10 +198,11 @@ def test_a_community_package_is_listed_with_its_publisher(tmp_path):
 
 
 def test_saying_publisher_opentrader_does_not_make_it_official(tmp_path):
-    plugin = fake_host(tmp_path, manifest(id="alpaca", publisher="opentrader")).get("alpaca")
+    host = fake_host(tmp_path, manifest(id="alpaca", publisher="opentrader"))
+    plugin = host.get("alpaca-package")  # the catalog gives alpaca to opentrader-alpaca
     assert not plugin.official
     assert plugin.publisher == "unverified"
-    assert "not the Official alpaca plugin" in plugin.problems[0]
+    assert any("not the Official alpaca plugin" in p for p in plugin.problems)
 
 
 def test_an_official_package_with_a_changed_manifest_is_not_official(tmp_path):
@@ -292,7 +293,7 @@ def test_two_plugins_with_one_id_are_both_listed_and_the_clash_reported(tmp_path
         ],
     )
     assert {"acme", "acme-package"} <= {p.id for p in host.plugins}
-    assert "same id" in host.errors[0]
+    assert "belongs to another plugin" in host.get("acme-package").problems[0]
 
 
 # --- Yours and packs ------------------------------------------------------------------------

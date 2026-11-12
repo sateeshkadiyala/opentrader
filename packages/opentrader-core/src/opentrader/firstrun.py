@@ -76,6 +76,21 @@ SETTING_ENV = {
 }
 
 
+# The variables apply_settings filled into this process from settings.toml, and with what:
+# a kit's default, not something the person set, so a kit may replace it and a team's
+# own playbook wins over it.
+FILLED: dict[str, str] = {}
+
+
+def from_settings(var: str) -> bool:
+    """Whether os.environ[var] is settings.toml's default rather than the person's own."""
+    return var in FILLED and os.environ.get(var) == FILLED[var]
+
+
+class SettingsError(ValueError):
+    """settings.toml is there but can't be read, so it isn't written over."""
+
+
 def save_settings(model: str, saved_keys: list[str], path: Path | None = None) -> Path:
     return update_settings(path, model=model, saved_keys=sorted(set(saved_keys)))
 
@@ -83,11 +98,19 @@ def save_settings(model: str, saved_keys: list[str], path: Path | None = None) -
 def update_settings(path: Path | None = None, **changes: Any) -> Path:
     """Write settings.toml with `changes` over what it holds; None takes a setting out."""
     path = path or settings_path()
-    current = {k: v for k, v in load_settings(path).items() if k in SETTINGS}
+    try:
+        current = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        current = {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise SettingsError(f"{path} can't be read ({exc}); fix or remove it first") from None
     current.update(changes)
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["# Written by `opentrader setup` and `opentrader kits`. The environment wins."]
-    for key in SETTINGS:
+    others = sorted(
+        k for k, v in current.items() if k not in SETTINGS and isinstance(v, (str, list))
+    )
+    for key in (*SETTINGS, *others):  # a setting it doesn't know is kept, not dropped
         value = current.get(key)
         if value is None or value == "":
             continue
@@ -113,6 +136,8 @@ def apply_settings(
         value = settings.get(key)
         if isinstance(value, str) and value.strip() and not env.get(var):
             env[var] = value.strip()
+            if environ is None:
+                FILLED[var] = value.strip()
     wanted = [
         p
         for p in settings.get("saved_keys") or []
@@ -230,7 +255,11 @@ def setup(
         return 1
     model, saved = picked
     previous = load_settings().get("saved_keys") or []
-    path = save_settings(model, [*previous, *saved] if saved else list(previous))
+    try:
+        path = save_settings(model, [*previous, *saved] if saved else list(previous))
+    except SettingsError as exc:
+        out(f"error: {exc}")
+        return 1
     env["OPENTRADER_MODEL"] = model
     out("")
     chosen = None
@@ -243,7 +272,12 @@ def setup(
             return 1
         if chosen is None:
             return 1
-        for line in kits.use(chosen):
+        try:
+            used = kits.use(chosen)
+        except ValueError as exc:
+            out(f"  the kit wasn't set up: {exc}")
+            return 1
+        for line in used:
             out(f"  {line}")
         out("  Every order shows you a ticket first, and nothing is placed without your yes.")
     else:

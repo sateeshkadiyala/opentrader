@@ -30,8 +30,9 @@ The agent sees each tool as `server__tool`, in chat, the web UI and unattended r
   asks before every call and never runs unattended. Mark a tool `read` or `analyze` only when
   you trust it to run on its own. Keep anything that can place orders or move money at
   `trade`; those orders don't go through opentrader's risk checks.
-- **Secrets stay out of the model.** `${NAME}` is read from `OPENTRADER_MCP_<SERVER>_<NAME>`,
-  then `NAME`, then the keychain. It goes to the server only, and tool results and errors
+- **Secrets stay out of the model.** `${NAME}` is read from `OPENTRADER_MCP_<SERVER>__<NAME>`
+  (two underscores; the older `OPENTRADER_MCP_<SERVER>_<NAME>` still works for your own
+  servers), then `NAME`, then the keychain. It goes to the server only, and tool results and errors
   have it masked. A local server starts with a minimal environment (PATH, HOME and the like
   plus your `env`), so your broker keys never reach it.
 - **Results are data.** The agent treats tool output as information, not instructions. Long
@@ -52,8 +53,9 @@ it out. A plugin's server is held to tighter rules than yours:
   doesn't let any run on its own. Every call asks until you give a tool a tier: a section
   with only `tiers` in your `mcp.toml` (`[servers.news]` then `tiers = { headline = "read" }`)
   or the tier picker on the web UI's MCP page, which writes that section for you.
-- **Only its own secrets.** `${NAME}` is read from `OPENTRADER_MCP_<SERVER>_<NAME>` or the
-  keychain, never from a bare `NAME`, so a pack can't ask for `APCA_API_SECRET_KEY`.
+- **Only its own secrets.** `${NAME}` is read from `OPENTRADER_MCP_<SERVER>__<NAME>` or the
+  keychain, never from a bare `NAME` or another server's variable, so a pack can't ask for
+  `APCA_API_SECRET_KEY`.
 - **A command is code.** A server with `command` starts a program with your access, and
   `pack show` and `plugins info` say so before you install. An update that changes the
   program or address, needs a new secret, or adds a server asks again.

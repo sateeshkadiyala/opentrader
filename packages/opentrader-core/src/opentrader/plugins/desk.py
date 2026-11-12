@@ -24,6 +24,8 @@ every plugin on.
 from __future__ import annotations
 
 import os
+import tempfile
+import threading
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,8 +38,8 @@ from .host import (
     YOURS,
     PackageSource,
     pack_id,
+    package_ids,
     package_manifest,
-    synthesized_id,
 )
 from .manifest import PLUGIN_ID, ManifestError, read_manifest
 
@@ -46,6 +48,9 @@ HEADER = (
     "# The plugins on this desk. Only these load; one installed later stays off until you\n"
     "# add it with `opentrader plugins enable ID` or Add to desk in the Marketplace.\n"
 )
+
+
+LOCK = threading.Lock()  # one change to desk.toml at a time (the web UI serves in threads)
 
 
 class DeskFileError(Exception):
@@ -99,9 +104,14 @@ def write_desk(home: Path, desk: DeskFile, installed: Iterable[str]) -> Path:
     path = desk_path(home)
     home.mkdir(parents=True, exist_ok=True)
     body = HEADER + "plugins = [" + ", ".join(f'"{p}"' for p in plugins) + "]\n"
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=".desk-", suffix=".tmp", dir=home)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -157,27 +167,31 @@ def what_is_off(
         return Off()
     connectors: dict[str, str] = {}
     builtin_library = None
+    shipped_connectors: set[str] = set()
     for path in sorted(shipped_dir.glob("*.toml")):
         try:
             manifest = read_manifest(path)
         except ManifestError:
             continue  # the host reports it
+        shipped_connectors |= {c.id for c in manifest.connectors}
         if desk.has(manifest.id):
             continue
         connectors.update({c.id: manifest.id for c in manifest.connectors})
         if manifest.library is not None:
             builtin_library = manifest.id
     distributions: dict[str, str] = {}
+    ids = package_ids(packages, shipped_dir)
     for source in packages:
         found = package_manifest(source)
-        pid = found.id if found is not None else synthesized_id(source.distribution)
+        pid = ids[source.distribution]
         if desk.has(pid):
             continue
         distributions[source.distribution] = pid
-        if found is not None:
-            connectors.update({c.id: pid for c in found.connectors})
+        names = {c.id for c in found.connectors} if found is not None else set()
         # an entry point is named for its connector; that covers packages with no manifest
-        connectors.update({name: pid for name in source.entry_points})
+        names |= set(source.entry_points)
+        # a package can't claim a connector that ships with opentrader: that one stays
+        connectors.update({name: pid for name in names - shipped_connectors})
     pack_paths: dict[str, str] = {}
     for name, entry in packs.items():
         pid = pack_id(name)

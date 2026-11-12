@@ -17,7 +17,7 @@ from ...plugins.kinds import Part
 from ...plugins.market import CATEGORIES, Listing, Tone, connect_hint, listings
 from ...triggers.config import DAYS, days_words
 from .base import AppBase
-from .parts import _empty
+from .parts import _ADD_PLUGIN, _empty
 
 _LEDE = (
     '<p class="muted">Brokers, market data, signal sources, notifications and playbooks for '
@@ -218,8 +218,8 @@ class MarketPages(AppBase):
         out.append(
             '<form method="post" action="/marketplace/desk">'
             f'<input type="hidden" name="id" value="{escape(plugin.id)}">'
-            f'<input type="hidden" name="on" value="{"0" if on else "1"}">'
-            f"<button{'' if on else ' class=primary'}>{label}</button></form>"
+            + ('<input type="hidden" name="on" value="0">' if on else _ADD_PLUGIN)
+            + f"<button{'' if on else ' class=primary'}>{label}</button></form>"
             '<p class="muted">It applies to chats and sessions started after; restart '
             "<code>opentrader ui</code> for the accounts it has open.</p>"
         )

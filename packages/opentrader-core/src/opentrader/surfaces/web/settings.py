@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ...connectors.descriptor import AuthField
+from ...connectors.mcp import tier_overlays
 from ...core.paths import home
 from ...governance import riskfile
 from ...governance.live import LiveAccounts
@@ -32,6 +33,7 @@ from ...playbooks.packs import (
     install_pack,
     looser,
     read_pack,
+    refuse_programs_when_hosted,
     remove_pack,
 )
 from ...teams.loader import TeamLibrary, load_teams
@@ -577,7 +579,8 @@ class SettingsPages(AppBase):
         """What installing `pack` loosens (see `packs.looser`), on this desk's MCP servers."""
         servers = self.mcp.read()[0] if self.mcp is not None else []
         update = pack.name in installed_packs_safe(where)
-        return looser(pack, lib, teams, self._base_limits(), servers, update)
+        overlays = tier_overlays(self.mcp.path) if self.mcp is not None else set()
+        return looser(pack, lib, teams, self._base_limits(), servers, update, overlays)
 
     def _base_limits(self) -> RiskLimits:
         """risk.toml's limits, which a pack's playbooks are compared on."""
@@ -596,10 +599,11 @@ class SettingsPages(AppBase):
                 if pack.sha256 != form.get("sha256", ""):
                     return _back(back, "The pack changed since you checked it. Check it again.")
                 lib, teams = load_library(where), load_teams(where)
+                refuse_programs_when_hosted(pack)  # before asking about it
                 if self._looser(pack, lib, teams, where) and form.get("confirm") != "1":
                     return _back(
                         back,
-                        "Not installed: it loosens a playbook or team you use now. Tick "
+                        "Not installed: it loosens what you use now, or adds a program. Tick "
                         '"Install it with these looser settings" once you\'ve read what.',
                     )
                 paths = install_pack(pack, where, source=url, replace=form.get("replace") == "1")

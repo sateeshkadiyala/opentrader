@@ -114,7 +114,7 @@ class Extras:
                     continue
                 try:
                     part = read(path, source)
-                except (ExtraError, OSError, UnicodeDecodeError) as exc:
+                except (ExtraError, OSError, UnicodeDecodeError, TypeError, ValueError) as exc:
                     self.errors.append(str(exc))
                     continue
                 if isinstance(part, Automation):
@@ -131,13 +131,28 @@ class Extras:
             for name in [n for n in found if off(kind, n)]:
                 del found[name]
 
+    def help(self) -> str:
+        """Every command on this desk, one per line, for /help."""
+        if not self.commands:
+            return (
+                "No commands on this desk; a pack can bring some, or add "
+                "~/.opentrader/commands/NAME.md"
+            )
+        width = max(len(c.usage()) for c in self.commands.values())
+        lines = [
+            f"  {c.usage():<{width}}  {c.description}" for _, c in sorted(self.commands.items())
+        ]
+        return "commands:\n" + "\n".join(lines)
+
     def expand(self, text: str) -> str | None:
         """The prompt for chat text that starts with /NAME, or None when it isn't a command.
         Raises ExtraError, with what to type instead, for a command that doesn't fit."""
         if not text.startswith("/"):
             return None
-        word, _, rest = text[1:].partition(" ")
-        name, args = word.strip().lower(), rest.strip()
+        if text.strip().lower() in HELP_WORDS:
+            raise CommandHelp(self.help())
+        word, *rest = text[1:].split(maxsplit=1) or [""]
+        name, args = word.lower(), (rest[0].strip() if rest else "")
         command = self.commands.get(name)
         if command is None:
             known = ", ".join(f"/{n}" for n in sorted(self.commands)) or "none"
@@ -188,12 +203,22 @@ def load_extras(
     return extras
 
 
+HELP_WORDS = ("/", "/help", "/commands")
+RESERVED_COMMANDS = ("help", "commands")
+
+
+class CommandHelp(ExtraError):
+    """Not an error: /help, whose text is the list of commands."""
+
+
 def read_command(path: Path, source: str = "builtin") -> Command:
     try:
         meta, body = split_front_matter(path.read_text(encoding="utf-8"), path)
     except PlaybookError as exc:
         raise ExtraError(str(exc)) from None
     _keys(meta, COMMAND_KEYS, path)
+    if path.stem in RESERVED_COMMANDS:
+        raise ExtraError(f"{path}: /{path.stem} is opentrader's own; name the file something else")
     args = _opt_text(meta, "args", path) or ""
     if not body:
         raise ExtraError(f"{path}: the prompt after the front matter is empty")
@@ -287,7 +312,7 @@ def _file_name(path: Path) -> str:
 def _keys(meta: Mapping[str, Any], allowed: set[str], path: Path) -> None:
     unknown = set(meta) - allowed
     if unknown:
-        raise ExtraError(f"{path}: unknown settings {', '.join(sorted(unknown))}")
+        raise ExtraError(f"{path}: unknown settings {', '.join(sorted(map(str, unknown)))}")
 
 
 def _desc(meta: Mapping[str, Any], path: Path) -> str:

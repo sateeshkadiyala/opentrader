@@ -19,6 +19,9 @@ def isolated_home(tmp_path, monkeypatch):
     ):
         monkeypatch.setenv(var, "")  # recorded, so whatever a test sets is undone after it
         monkeypatch.delenv(var)
+    from opentrader.firstrun import FILLED
+
+    FILLED.clear()  # what settings.toml filled in for an earlier test
     return home
 
 

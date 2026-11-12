@@ -119,7 +119,7 @@ def build_desk(
             team = team_library().get(team_name)
         except TeamError as exc:
             raise SetupError(str(exc)) from None
-        playbook_name = playbook_name or team.playbook
+        playbook_name = team_playbook(playbook_name, team.playbook)
     lib = library()
     playbook: Playbook | None = None
     try:
@@ -236,14 +236,20 @@ def build_desk(
     return Desk(engine, session, gate, model, playbook, data, broker, standing, team)
 
 
+def team_playbook(asked: str | None, teams: str | None) -> str | None:
+    """The playbook a team's session runs: the one asked for (--playbook, or
+    OPENTRADER_PLAYBOOK the person set), else the team's own. A kit's default playbook, which
+    settings.toml put in OPENTRADER_PLAYBOOK, gives way to the team's."""
+    from ..firstrun import from_settings
+
+    if asked and teams and from_settings("OPENTRADER_PLAYBOOK"):
+        if asked == os.environ.get("OPENTRADER_PLAYBOOK"):
+            return teams
+    return asked or teams
+
+
 def commands_help(found: Extras) -> str:
-    if not found.commands:
-        return (
-            "no commands on this desk; a pack can bring some, or add ~/.opentrader/commands/NAME.md"
-        )
-    width = max(len(c.usage()) for c in found.commands.values())
-    lines = [f"  {c.usage():<{width}}  {c.description}" for _, c in sorted(found.commands.items())]
-    return "commands:\n" + "\n".join(lines)
+    return found.help()
 
 
 def chat(

@@ -553,15 +553,18 @@ def looser(
     base: Any,
     servers: Sequence[Any] = (),
     update: bool = False,
+    overlays: Iterable[str] = (),
 ) -> list[str]:
     """What installing `pack` loosens next to what is in use now, in words: a playbook
     whose limits (applied to `base`, the risk.toml limits) let more through than the one it
     replaces, or that may now use more tools, a team role with more tools, and an MCP server
     (of `servers`, the ones on this desk) that now runs another program, connects somewhere
-    else or needs more secrets. With `update` (a new version of an installed pack) an MCP
-    server it didn't have before counts too. Each is a change to ask about first, even though
-    each playbook on its own only tightens risk.toml. Empty for a pack that only adds new
-    names or tightens."""
+    else, needs more secrets, gets other settings in its environment or headers, is no longer
+    read only, or offers more tools. A new server that runs a program always counts (it is
+    code), and with `update` (a new version of an installed pack) a new URL server too; so
+    does a new one your tiers in mcp.toml would apply to (`overlays`: the names mcp.toml
+    gives only tiers). Each is a change to ask about first, even though each playbook on its
+    own only tightens risk.toml. Empty for a pack that only adds new names or tightens."""
     from ..teams.loader import read_team
 
     if pack.root is None:
@@ -606,16 +609,33 @@ def looser(
             if server.command
             else f"connects to {server.url}"
         )
+        name = f"mcp server {server.name}"
         if old is None:
-            if update:
-                out.append(f"mcp server {server.name}: new; it {what}")
+            if server.command or update:
+                out.append(f"{name}: new; it {what}")
+            if server.name in set(overlays):
+                out.append(f"{name}: your tiers for {server.name} in mcp.toml would apply to it")
             continue
         same = (old.command, old.args, old.url) == (server.command, server.args, server.url)
         if not same:
-            out.append(f"mcp server {server.name}: now {what}")
+            out.append(f"{name}: now {what}")
         more = sorted(set(server.secret_names()) - set(old.secret_names()))
         if more:
-            out.append(f"mcp server {server.name}: now needs {', '.join(more)}")
+            out.append(f"{name}: now needs {', '.join(more)}")
+        changed = dict(old.env) != dict(server.env) or dict(old.headers) != dict(server.headers)
+        if changed and not more:  # a new secret is said above
+            out.append(f"{name}: changes the settings it starts with (env or headers)")
+        if old.read_only and not server.read_only:
+            out.append(f"{name}: no longer read only, so it may offer tools that act")
+        if old.tools is not None and (server.tools is None or server.tools - old.tools):
+            offers = (
+                "every tool it has"
+                if server.tools is None
+                else ", ".join(sorted(server.tools - old.tools))
+            )
+            out.append(f"{name}: now offers {offers}")
+        if old.oauth != server.oauth:
+            out.append(f"{name}: {'now' if server.oauth else 'no longer'} signs in with OAuth")
     return out
 
 
@@ -638,6 +658,19 @@ def conflicts(pack: Pack, home: Path) -> list[str]:
     return taken
 
 
+def refuse_programs_when_hosted(pack: Pack) -> None:
+    """A hosted desk runs no programs: refuse a pack whose MCP server starts one."""
+    from ..governance.usage import hosted
+
+    if pack.root is None:
+        raise PackError("the pack is closed")
+    programs = [s.name for s in _mcp_servers(pack.root) if s.command]
+    if programs and hosted():
+        raise PackError(
+            f"its MCP server {programs[0]} runs a program, and a hosted desk runs no programs"
+        )
+
+
 def install_pack(pack: Pack, home: Path, *, source: str, replace: bool = False) -> list[str]:
     """Copy the pack's items into `home` and record them. Refuses to overwrite one of yours
     (from this pack or not), or a pack of the same name, unless `replace`; a built-in one is
@@ -648,13 +681,7 @@ def install_pack(pack: Pack, home: Path, *, source: str, replace: bool = False) 
     version of an installed pack takes out the old version's items it no longer has."""
     if pack.root is None:
         raise PackError("the pack is closed")
-    from ..governance.usage import hosted
-
-    programs = [s.name for s in _mcp_servers(pack.root) if s.command]
-    if programs and hosted():
-        raise PackError(
-            f"its MCP server {programs[0]} runs a program, and a hosted desk runs no programs"
-        )
+    refuse_programs_when_hosted(pack)
     targets = _targets(pack.root, home)
     for _, dest in targets:
         if dest.is_symlink():
