@@ -26,7 +26,7 @@ nav:
   - MCP servers: mcp.md
   - Running it on a server: self-hosting.md
   - Other commands and choosing a model: reference.md
-  - Writing a connector: writing-a-connector.md
+  - Writing a plugin: writing-a-plugin.md
 
 theme:
   name: material

@@ -25,6 +25,7 @@
 | `opentrader teams` | Lists installed teams with their roles, models and tools |
 | `opentrader plugins [info ID]` | Lists every plugin (what ships with opentrader, connector packages, packs, your own files), what each brings and what it can do |
 | `opentrader plugins enable ID` / `disable ID` | Puts a plugin on this desk or takes it off (see below) |
+| `opentrader plugins new NAME` / `check [PATH]` / `pack [PATH]` | The plugin kit, for writing your own: see [Writing a plugin](writing-a-plugin.md) |
 | `opentrader kits` | Starter kits and your kit's readiness checklist; `show NAME`, `use NAME` sets one up |
 | `opentrader commands` | Lists the `/commands` you can type in chat |
 | `opentrader watchlists [NAME]` | Lists your watchlists, or one with its symbols |

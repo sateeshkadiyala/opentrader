@@ -11,9 +11,11 @@ Subclass a contract in your plugin's tests and fill in the hooks:
         def resting_limit_price(self, broker, symbol):
             return Decimal("1.00")          # a buy limit far below the market, so it rests
 
-pytest then runs every `test_` method of the contract against your adapter. To build the
-adapter from other fixtures (such as `tmp_path`), override the `broker` or `data` fixture
-instead of `make_broker` or `make_market_data`. The contracts
+pytest then runs every `test_` method of the contract against your adapter. There is one
+contract per port (`BrokerContract`, `MarketDataContract`, `SignalSourceContract`,
+`NotifierContract`) and `ConnectorContract` for the connector class itself. To build the
+adapter from other fixtures (such as `tmp_path`), override the `broker`, `data`, `source`,
+`notifier` or `connector` fixture instead of its `make_` hook. The contracts
 describe behaviour the rest of opentrader relies on (the order gate, the journal, the
 generated tools), not any one vendor's quirks. They need pytest installed.
 """
@@ -29,6 +31,7 @@ import pytest
 from ..core.approval import Approval, ApprovedOrder, issue, new_client_id
 from ..core.models import (
     Bar,
+    ChatMessage,
     Instrument,
     Order,
     OrderIntent,
@@ -39,7 +42,16 @@ from ..core.models import (
     Timeframe,
     TimeInForce,
 )
-from ..core.ports import BrokerPort, FindsOrders, MarketDataPort
+from ..core.ports import (
+    PORT_PROTOCOLS,
+    BrokerPort,
+    FindsOrders,
+    MarketDataPort,
+    Notification,
+    Notifier,
+    SendResult,
+    SignalSource,
+)
 
 
 def contract_approval(intent: OrderIntent) -> ApprovedOrder:
@@ -222,3 +234,123 @@ class MarketDataContract:
             pytest.skip("no unknown symbol configured for this feed")
         with pytest.raises(LookupError):
             data.quote(Instrument(self.unknown_symbol))
+
+
+class ConnectorContract:
+    """Behaviour every connector class (what the `opentrader.connectors` entry point names)
+    must have: a descriptor the setup screens can render, and a `validate` that answers
+    rather than raises when the keys are missing or wrong, without repeating them."""
+
+    # settings `validate` is tried with: wrong on purpose, so no real account is reached
+    bad_credentials: dict[str, str] = {}
+
+    def make_connector(self) -> Any:
+        raise NotImplementedError
+
+    @pytest.fixture
+    def connector(self) -> Any:
+        return self.make_connector()
+
+    def test_has_a_descriptor_the_setup_screens_can_show(self, connector):
+        from ..connectors import Connector, ConnectorDescriptor
+
+        assert isinstance(connector, Connector)
+        desc = connector.descriptor
+        assert isinstance(desc, ConnectorDescriptor) and desc.title.strip()
+        keys = [f.key for f in desc.auth_fields]
+        assert len(keys) == len(set(keys)), "two settings share a key"
+        for port in desc.ports:
+            assert port in PORT_PROTOCOLS or port.value in ("research", "charting")
+
+    def test_validate_answers_bad_keys_without_repeating_them(self, connector):
+        from ..connectors import ValidationResult
+
+        desc = connector.descriptor
+        creds = {
+            f.key: self.bad_credentials.get(f.key, "not-a-real-key-0000") for f in desc.auth_fields
+        }
+        mode = "paper" if "paper" in desc.modes else sorted(desc.modes)[0]
+        result = connector.validate(creds, mode, account="contract")
+        assert isinstance(result, ValidationResult)
+        if not desc.auth_fields:
+            return
+        said = " ".join(str(x) for x in (result.error, result.identity, result.details))
+        for f in desc.auth_fields:
+            if f.secret:
+                assert creds[f.key] not in said, f"validate repeated the {f.key} it was given"
+
+
+class SignalSourceContract:
+    """Behaviour every `SignalSource` (the signals port) must have. `post` puts a message in
+    the chat the source reads; for a real app, point it at a test channel."""
+
+    def make_source(self) -> SignalSource:
+        raise NotImplementedError
+
+    def post(self, source: SignalSource, text: str) -> None:
+        """Put a message with `text` in the chat `source` reads."""
+        raise NotImplementedError
+
+    @pytest.fixture
+    def source(self) -> SignalSource:
+        return self.make_source()
+
+    def test_implements_the_port(self, source):
+        assert isinstance(source, SignalSource)
+
+    def test_a_new_message_comes_back_once(self, source):
+        source.poll()  # whatever was there before
+        self.post(source, "BUY AAPL 190 stop 185")
+        got = source.poll()
+        assert all(isinstance(m, ChatMessage) for m in got)
+        mine = [m for m in got if "BUY AAPL 190" in m.text]
+        assert len(mine) == 1, "the message should come back exactly once"
+        m = mine[0]
+        assert m.source and m.chat_id and m.message_id
+        assert m.ts.tzinfo is not None
+        assert all("BUY AAPL 190" not in x.text for x in source.poll()), "polled again"
+
+    def test_messages_come_oldest_first(self, source):
+        source.poll()
+        self.post(source, "first")
+        self.post(source, "second")
+        got = [m for m in source.poll() if m.text in ("first", "second")]
+        assert [m.text for m in got] == ["first", "second"]
+        assert [m.ts for m in got] == sorted(m.ts for m in got)
+
+
+class NotifierContract:
+    """Behaviour every `Notifier` (the notifier port) must have. `sent` returns what
+    reached the chat, as text; for a real app, point it at a test channel."""
+
+    def make_notifier(self) -> Notifier:
+        raise NotImplementedError
+
+    def sent(self, notifier: Notifier) -> list[str]:
+        """The text of each message that reached the chat so far, oldest first."""
+        raise NotImplementedError
+
+    @pytest.fixture
+    def notifier(self) -> Notifier:
+        return self.make_notifier()
+
+    def test_implements_the_port(self, notifier):
+        assert isinstance(notifier, Notifier)
+
+    def test_a_notification_arrives_with_its_title_and_body(self, notifier):
+        result = notifier.send(Notification("Ticket waiting", "BUY 3 AAPL at 190"))
+        assert isinstance(result, SendResult) and result.ok, result.error
+        text = self.sent(notifier)[-1]
+        assert "Ticket waiting" in text and "AAPL" in text
+
+    def test_a_failed_send_says_why_instead_of_raising(self, notifier):
+        """Override `break_it` to make the next send fail (a revoked token, say)."""
+        try:
+            self.break_it(notifier)
+        except NotImplementedError:
+            pytest.skip("no way to make this notifier fail")
+        result = notifier.send(Notification("t", "b"))
+        assert isinstance(result, SendResult) and not result.ok and result.error
+
+    def break_it(self, notifier: Notifier) -> None:
+        raise NotImplementedError

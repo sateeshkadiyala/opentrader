@@ -1,5 +1,6 @@
 """`opentrader plugins`: what is installed, which plugin brought it, what it can do, and
-which are on this desk (`enable` and `disable`)."""
+which are on this desk (`enable` and `disable`); and, for people writing one, the plugin kit
+(`new`, `check`, `pack`)."""
 
 from __future__ import annotations
 
@@ -51,13 +52,62 @@ def plugin_host() -> PluginHost:
 
 
 def plugins_command(args: argparse.Namespace) -> int:
-    host = plugin_host()
     what = getattr(args, "plugins_command", None)
+    if what in ("new", "check", "pack"):
+        return plugin_kit_command(args)
+    host = plugin_host()
     if what == "info":
         return plugin_info(host, args.plugin)
     if what in ("enable", "disable"):
         return set_on_desk(host, args.plugin, what == "enable")
     return list_plugins(host)
+
+
+def plugin_kit_command(args: argparse.Namespace) -> int:
+    """`opentrader plugins new|check|pack`: for people writing a plugin."""
+    from pathlib import Path
+
+    from ..plugins.kit import KitError, build_plugin, check_plugin, new_plugin
+
+    what = args.plugins_command
+    try:
+        if what == "new":
+            ports = [p.strip() for p in args.ports.split(",") if p.strip()]
+            folder = new_plugin(args.name, args.kind, Path(args.dir), ports)
+            print(f"made {folder}")
+            if args.kind == "pack":
+                print("  edit its files, then: opentrader plugins check " + str(folder))
+            else:
+                print(f"  {', '.join(ports)}: an adapter that works in memory, and the contract")
+                print("  tests for each port; replace its methods with the real service's calls")
+                print(
+                    f"  next: cd {folder} && pip install -e '.[test]' && opentrader plugins check"
+                )
+            return 0
+        report = check_plugin(
+            Path(args.path), library=library(), teams=team_library(), run_tests=not args.no_tests
+        )
+        print(f"{report.name} ({'a pack' if report.shape == 'pack' else 'a connector package'})")
+        for kind, words in report.lines:
+            mark = {"ok": "ok  ", "problem": "fix ", "note": "    "}[kind]
+            print(f"  {mark} {words}")
+        if report.problems:
+            n = len(report.problems)
+            print(f"{n} thing{'s' if n != 1 else ''} to fix", file=sys.stderr)
+            return 1
+        if what == "pack":
+            built = build_plugin(
+                Path(args.path), Path(args.out) if args.out else None, report=report
+            )
+            print(f"wrote {built}")
+            how = "opentrader pack install" if report.shape == "pack" else "pip install"
+            print(f"  people install it with: {how} {built.name}")
+        else:
+            print("ready: opentrader plugins pack makes the file to share")
+        return 0
+    except KitError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def set_on_desk(host: PluginHost, plugin_id: str, on: bool) -> int:
