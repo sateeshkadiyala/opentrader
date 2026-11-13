@@ -90,6 +90,7 @@ class DeskState:
     connected: Mapping[str, bool] = field(default_factory=dict)  # ref: every key is there
     playbooks: frozenset[str] = frozenset()
     plugins_off: frozenset[str] = frozenset()
+    plugins_missing: frozenset[str] = frozenset()  # not installed at all (also off)
     asset_classes: frozenset[str] = frozenset({"equity"})
     jobs_from: frozenset[str] = frozenset()  # automations added as jobs
     sources: frozenset[str] = frozenset()  # connectors [[sources]] reads
@@ -177,12 +178,15 @@ def readiness(kit: Kit, state: DeskState) -> list[Item]:
         )
     ]
     for plugin in kit.plugins:
+        missing = plugin in state.plugins_missing
         items.append(
             Item(
                 f"plugin:{plugin}",
-                f"Put {plugin} on this desk",
+                f"Install {plugin}" if missing else f"Put {plugin} on this desk",
                 plugin not in state.plugins_off,
-                f"`opentrader plugins enable {plugin}`",
+                f"`pip install opentrader-{plugin}`, then `opentrader plugins enable {plugin}`"
+                if missing
+                else f"`opentrader plugins enable {plugin}`",
             )
         )
     for ref in dict.fromkeys((kit.broker, *kit.connect)):

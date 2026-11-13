@@ -81,7 +81,7 @@ def test_a_plugins_read_only_server_still_asks_for_every_tool():
 
 
 def test_a_plugins_server_reads_only_its_own_secrets():
-    env = {"APCA_API_SECRET_KEY": "broker", "OPENTRADER_MCP_NEWS_TOKEN": "mine"}
+    env = {"APCA_API_SECRET_KEY": "broker", "OPENTRADER_MCP_NEWS__TOKEN": "mine"}
     broker = "APCA_API_SECRET_KEY"
     assert find_secret("news", broker, env, None) == ("broker", broker)
     assert find_secret("news", broker, env, None, bare=False) == (None, None)
@@ -96,10 +96,10 @@ def test_the_bridge_gives_a_plugins_server_only_namespaced_secrets():
     )
     bare = McpBridge([config], environ={"TEST_KEY": "hunter2-x"}, keyring_get=None).start()
     try:
-        assert "OPENTRADER_MCP_NEWS_TEST_KEY" in bare.errors()["news"]
+        assert "OPENTRADER_MCP_NEWS__TEST_KEY" in bare.errors()["news"]
     finally:
         bare.close()
-    own = {"OPENTRADER_MCP_NEWS_TEST_KEY": "hunter2-x"}
+    own = {"OPENTRADER_MCP_NEWS__TEST_KEY": "hunter2-x"}
     b = McpBridge([config], environ=own, keyring_get=None).start()
     try:
         assert b.call("news", "show_key", {}) == "key is ***"
@@ -148,7 +148,7 @@ def test_a_pack_with_a_server_says_it_runs_a_program_and_installs_it(isolated_ho
         text = "\n".join(p.describe())
     assert item.kind == "mcp server" and item.name == "news"
     assert "runs a program on this computer, with full access to it" in text
-    assert "read only from OPENTRADER_MCP_NEWS_TEST_KEY or the keychain" in text
+    assert "read only from OPENTRADER_MCP_NEWS__TEST_KEY or the keychain" in text
     assert "each tool call asks you first until you give it a tier" in text
     assert install(isolated_home, pack()) == ["mcp/news.toml"]
     [server] = mcp_servers()

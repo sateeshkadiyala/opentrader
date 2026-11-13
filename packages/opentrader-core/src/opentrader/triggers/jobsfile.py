@@ -36,7 +36,7 @@ def add_job(path: Path, job: Job) -> None:
         )
     lines = ["[[jobs]]", *(f"{k} = {_toml(v)}" for k, v in _fields(job).items())]
     if job.plugin:
-        lines.insert(0, f"# added from the {job.plugin} plugin's {job.automation} automation")
+        lines.insert(0, _note(job))
     if not text or text.endswith("\n\n"):
         sep = ""
     else:
@@ -46,6 +46,11 @@ def add_job(path: Path, job: Job) -> None:
     if [j.name for j in after.jobs] != [*(j.name for j in current.jobs), job.name]:
         raise JobsFileError(f"couldn't add {job.name} to {path}: add it by hand")
     _write(path, new)
+
+
+def _note(job: Job) -> str:
+    """The comment `add_job` writes above a job it adds from a plugin."""
+    return f"# added from the {job.plugin} plugin's {job.automation} automation"
 
 
 def remove_jobs(path: Path, which: Callable[[Job], bool]) -> list[str]:
@@ -68,15 +73,24 @@ def remove_jobs(path: Path, which: Callable[[Job], bool]) -> list[str]:
         end = next((n for n in range(start + 1, len(lines)) if _HEADER.match(lines[n])), len(lines))
         while end > start + 1 and _FILLER.match(lines[end - 1]):
             end -= 1  # comments just before the next table belong to it
-        while start > 0 and lines[start - 1].startswith("# added from the "):
-            start -= 1  # the note `automations add` wrote
+        job = current.jobs[i]
+        if job.plugin and start > 0 and lines[start - 1].rstrip("\r\n") == _note(job):
+            start -= 1  # the note `automations add` wrote for it, and nothing else
+        while (
+            end < len(lines)
+            and not lines[end].strip()
+            and (start == 0 or not lines[start - 1].strip())
+        ):
+            end += 1  # the blank line it leaves behind, where one is already above it
         gone.update(range(start, end))
     new = "".join(line for n, line in enumerate(lines) if n not in gone)
-    new = re.sub(r"\n{3,}", "\n\n", new)
     new = new.rstrip("\n") + "\n" if new.strip() else ""
-    after = _parse(new, path, "taking the job out would make the file unreadable")
-    kept = [j.name for j in current.jobs if not which(j)]
-    if [j.name for j in after.jobs] != kept:
+    _parse(new, path, "taking the job out would make the file unreadable")
+    before = tomllib.loads(text)
+    before["jobs"] = [j for n, j in enumerate(before.get("jobs", [])) if n not in drop]
+    if not before["jobs"]:
+        del before["jobs"]
+    if tomllib.loads(new) != before:  # everything else exactly as it was
         raise JobsFileError(f"couldn't take the jobs out of {path}: edit it by hand")
     _write(path, new)
     return [current.jobs[i].name for i in drop]

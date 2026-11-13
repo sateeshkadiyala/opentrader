@@ -28,6 +28,7 @@ from ..core.options import underlying_of
 from ..core.spreads import analyze, describe_intent, describe_legs, limit_words
 from ..governance import GATE_APPROVED, Review, StandingRule, Ticket, sync_note
 from ..models.gateway import ToolCall
+from ..playbooks.extras import CommandHelp
 from ..runtime.engine import ToolRun
 from ..teams import Consult
 from ..tools import ToolSpec
@@ -547,6 +548,8 @@ class WebChat:
         if text.startswith("/") and self._expand is not None:
             try:
                 prompt = self._expand(text) or text
+            except CommandHelp as shown:
+                return str(shown)
             except ValueError as exc:
                 return f"{str(exc)[0].upper()}{str(exc)[1:]}."
         with self._lock:

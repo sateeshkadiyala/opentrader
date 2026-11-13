@@ -244,7 +244,7 @@ def test_a_pack_brings_all_three_and_takes_its_jobs_when_it_goes(isolated_home, 
         text = "\n".join(p.describe())
     assert "command scan: Scan a watchlist" in text and "type /scan in chat" in text
     assert "watchlist techs: Big tech" in text and "3: AAPL, MSFT, BRK.B" in text
-    assert "09:40 New York, weekdays days, once you add it" in text
+    assert "09:40 New York, weekdays, once you add it" in text
     assert install(isolated_home) == [
         "commands/scan.md",
         "watchlists/techs.toml",

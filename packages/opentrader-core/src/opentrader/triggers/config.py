@@ -79,7 +79,9 @@ DAYS = ("market", "weekdays", "daily", *WEEKLY)
 
 def days_words(days: str) -> str:
     """`days` in words: "market days", or "Fridays" for a weekly job."""
-    return days.capitalize() if days in WEEKLY else f"{days} days"
+    if days in WEEKLY:
+        return days.capitalize()
+    return {"market": "market days", "weekdays": "weekdays", "daily": "every day"}.get(days, days)
 
 
 LATE_START = timedelta(minutes=30)  # how late a job may still start

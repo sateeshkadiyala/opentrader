@@ -905,6 +905,7 @@ _LOOSEN_BOX = (
 )
 
 
+_ADD_PLUGIN = '<input type="hidden" name="on" value="1">'  # Add to this desk: may run code
 _TRUST_BOX = (
     '<label class="check"><input type="checkbox" name="confirm" value="1"> '
     "Let it run without asking</label>"

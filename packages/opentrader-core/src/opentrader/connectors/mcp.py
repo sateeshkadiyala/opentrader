@@ -22,7 +22,7 @@ read_only = true                    # only tools the server marks read-only
 ```
 
 A tool the user has not given a tier is a trade-tier tool: it asks before every call and
-never runs unattended. A secret `${NAME}` is read from `OPENTRADER_MCP_<SERVER>_<NAME>`, then
+never runs unattended. A secret `${NAME}` is read from `OPENTRADER_MCP_<SERVER>__<NAME>`, then
 `NAME` in the environment, then the OS keychain (`opentrader mcp secret <server> <NAME>`). It
 goes to the server process or its HTTP headers only; tool results and errors have it masked.
 
@@ -55,6 +55,7 @@ from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import IO, Any
+from urllib.parse import urlsplit
 
 from ..tools.registry import Tier
 from ..tools.registry import tool as mark_tier
@@ -170,6 +171,14 @@ class McpServerConfig:
             not isinstance(url, str) or not url.startswith(("https://", "http://"))
         ):
             raise McpConfigError(f"{where}: url must start with https:// or http://")
+        if url is not None:
+            try:
+                parts = urlsplit(url)
+                parts.port  # noqa: B018 - raises for a port out of range
+            except ValueError as exc:
+                raise McpConfigError(f"{where}: url can't be read ({exc})") from None
+            if not parts.hostname:
+                raise McpConfigError(f"{where}: url has no host")
         args = raw.get("args", [])
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             raise McpConfigError(f"{where}: args must be a list of strings")
@@ -286,6 +295,20 @@ def load_mcp_config(
     return out
 
 
+def tier_overlays(path: Path) -> set[str]:
+    """The servers mcp.toml gives tiers to and nothing else: your tiers for a plugin's
+    server, which apply to any plugin server of that name. Empty when the file is missing
+    or can't be read (loading it says why)."""
+    try:
+        with path.open("rb") as fh:
+            servers = tomllib.load(fh).get("servers", {})
+    except (OSError, tomllib.TOMLDecodeError):
+        return set()
+    if not isinstance(servers, dict):
+        return set()
+    return {n for n, b in servers.items() if isinstance(b, dict) and b and set(b) == {"tiers"}}
+
+
 def read_server_file(path: Path, origin: str) -> McpServerConfig:
     """A plugin's server: one file of server settings (as under [servers.NAME], without
     tiers), named for the server, such as mcp/news.toml."""
@@ -304,6 +327,18 @@ def secret_keychain_user(server: str, name: str) -> str:
 
 
 def secret_env_name(server: str, name: str) -> str:
+    """OPENTRADER_MCP_<SERVER>__<NAME>: two underscores between them, which neither can
+    hold, so server `news` asking for PRO_TOKEN never reads `news-pro`'s TOKEN."""
+
+    def part(text: str) -> str:
+        return re.sub(r"_+", "_", re.sub(r"[^A-Z0-9]+", "_", text.upper())).strip("_")
+
+    return f"OPENTRADER_MCP_{part(server)}__{part(name)}"
+
+
+def legacy_env_name(server: str, name: str) -> str:
+    """The single-underscore name your own servers were read from before; still read for
+    them (never for a plugin's server, where it could name another server's secret)."""
     return "OPENTRADER_MCP_" + re.sub(r"[^A-Z0-9]+", "_", f"{server}_{name}".upper())
 
 
@@ -316,7 +351,9 @@ def find_secret(
     """A secret's value and where it came from (an env var name or "keychain"). `bare` also
     reads NAME itself from the environment; a plugin's server never does, so it can't ask
     for a variable that belongs to something else, such as the broker's key."""
-    names = (secret_env_name(server, name), name) if bare else (secret_env_name(server, name),)
+    names: tuple[str, ...] = (secret_env_name(server, name),)
+    if bare:
+        names += (legacy_env_name(server, name), name)
     for env_name in names:
         if environ.get(env_name):
             return environ[env_name], env_name
@@ -491,7 +528,7 @@ class _Callback:
             ) from None
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        from urllib.parse import parse_qs, urlsplit
+        from urllib.parse import parse_qs
 
         try:
             line = (await asyncio.wait_for(reader.readline(), 10)).decode("latin-1")

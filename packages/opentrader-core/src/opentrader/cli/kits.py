@@ -11,7 +11,7 @@ from pathlib import Path
 from ..connectors import ConnectorRef
 from ..connectors.credentials import credential_sources
 from ..core.paths import home
-from ..firstrun import KitSteps, load_settings, update_settings
+from ..firstrun import FILLED, KitSteps, from_settings, load_settings, update_settings
 from ..governance.risk import RiskLimits
 from ..governance.usage import hosted
 from ..kits import DeskState, Item, Kit, KitError, load_kits, readiness, ready
@@ -26,6 +26,7 @@ from .common import (
     connector_registry,
     extras,
     library,
+    plugin_ids,
 )
 from .extras import automation_job
 
@@ -63,7 +64,9 @@ def desk_state(found: Iterable[Kit] = ()) -> DeskState:
         rows = credential_sources(desc, parsed.account)
         connected[ref] = all(source for f, source in rows if f.required)
     desk = read_desk(home())
-    off = {p for k in found for p in k.plugins if not desk.has(p)}
+    installed = plugin_ids()
+    missing = {p for k in found for p in k.plugins if p not in installed}
+    off = {p for k in found for p in k.plugins if not desk.has(p)} | missing
     risk = os.environ.get("OPENTRADER_RISK") or str(home() / "risk.toml")
     try:
         classes = {str(a) for a in RiskLimits.load(Path(risk)).asset_classes}
@@ -80,6 +83,7 @@ def desk_state(found: Iterable[Kit] = ()) -> DeskState:
         connected=connected,
         playbooks=frozenset(library().playbooks),
         plugins_off=frozenset(off),
+        plugins_missing=frozenset(missing),
         asset_classes=frozenset(classes),
         jobs_from=frozenset(j.automation for j in config.jobs if j.automation),
         sources=frozenset(s.ref.split(":", 1)[0] for s in config.sources),
@@ -105,7 +109,14 @@ def use_kit(name: str, set_env: bool = True) -> list[str]:
     if kit is None:
         raise KitError(f"no starter kit called {name}; the kits are {', '.join(found)}")
     said: list[str] = [f"{kit.title}: {kit.summary}"]
-    off = desk_state([kit]).plugins_off
+    try:  # first, so a settings.toml that can't be read stops it before anything changes
+        update_settings(kit=kit.name, broker=kit.broker, playbook=kit.playbook)
+    except ValueError as exc:  # it isn't written over
+        raise KitError(str(exc)) from None
+    state = desk_state([kit])
+    off = state.plugins_off - state.plugins_missing
+    if state.plugins_missing:
+        said.append(f"install {', '.join(sorted(state.plugins_missing))} first; see the checklist")
     if off and hosted():
         said.append(f"its plugins {', '.join(sorted(off))} are off; the operator adds them")
     elif off:
@@ -114,14 +125,18 @@ def use_kit(name: str, set_env: bool = True) -> list[str]:
         for plugin in sorted(off):
             ok, words = switch_plugin(plugin_host(), plugin, True)
             said.append(words if ok else f"couldn't add {plugin}: {words}")
-    update_settings(kit=kit.name, broker=kit.broker, playbook=kit.playbook)
     said.append(f"account {kit.broker}" + (f", {kit.playbook} playbook" if kit.playbook else ""))
     for var, value in (("OPENTRADER_BROKER", kit.broker), ("OPENTRADER_PLAYBOOK", kit.playbook)):
         current = os.environ.get(var)
+        if current and from_settings(var):
+            current = None  # an earlier kit's default, from settings.toml: this one replaces it
+            os.environ.pop(var, None)
+            FILLED.pop(var, None)
         if current and value and _ref(current) != _ref(value):
             said.append(f"{var} is set to {current}, which still wins over the kit")
         elif value and not current and set_env:
             os.environ[var] = value  # this process too, so setup's check uses it
+            FILLED[var] = value
     state = desk_state([kit])
     for auto in kit.automations:
         if auto in state.jobs_from:

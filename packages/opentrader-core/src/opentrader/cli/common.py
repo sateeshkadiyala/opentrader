@@ -56,8 +56,7 @@ from ..plugins.host import (
     YOURS,
     find_packages,
     pack_id,
-    package_manifest,
-    synthesized_id,
+    package_ids,
 )
 from ..plugins.manifest import ManifestError, read_manifest
 from ..runtime.engine import (
@@ -431,7 +430,7 @@ def extras() -> Extras:
     owners = {
         str(rel): pack_id(name) for name, entry in packs.items() for rel in entry.get("paths", [])
     }
-    ids = {s.distribution: _package_id(s) for s in find_packages()}
+    ids = package_ids(find_packages())
 
     def pack_of(kind_dir: str, name: str) -> str | None:
         return owners.get(f"{kind_dir}/{name}{EXTRA_SUFFIX[kind_dir]}")
@@ -453,11 +452,6 @@ def extras() -> Extras:
     return found
 
 
-def _package_id(source: Any) -> str:
-    manifest = package_manifest(source)
-    return manifest.id if manifest is not None else synthesized_id(source.distribution)
-
-
 def plugin_ids() -> set[str]:
     """Every plugin installed here, on this desk or not, from manifests alone."""
     found = {YOURS, BUILTIN_PLUGIN}
@@ -466,7 +460,7 @@ def plugin_ids() -> set[str]:
             found.add(read_manifest(path).id)
         except ManifestError:
             continue
-    found.update(_package_id(s) for s in find_packages())
+    found.update(package_ids(find_packages()).values())
     try:
         found.update(pack_id(name) for name in installed_packs(home()))
     except PackError:

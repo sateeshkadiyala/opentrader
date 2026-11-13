@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from ..connectors.mcp import McpConfigError
+from ..connectors.mcp import McpConfigError, tier_overlays
 from ..core.paths import home
 from ..governance.risk import RiskLimits
 from ..playbooks import Library
@@ -23,7 +23,7 @@ from ..playbooks.packs import (
     remove_pack,
 )
 from ..triggers.alerts import safe_error
-from .common import _confirm, automation_path, library, mcp_servers, team_library
+from .common import _confirm, automation_path, library, mcp_path, mcp_servers, team_library
 
 
 def list_playbooks() -> int:
@@ -102,7 +102,8 @@ def pack_command(args: argparse.Namespace) -> int:
             except McpConfigError:
                 servers = []  # `opentrader mcp list` says what's wrong with mcp.toml
             update = pack.name in installed_packs(where)
-            loosens = looser(pack, library(), team_library(), base, servers, update)
+            overlays = tier_overlays(mcp_path())
+            loosens = looser(pack, library(), team_library(), base, servers, update, overlays)
             if loosens:
                 print(f"{pack.name} loosens what you use now (your risk.toml still applies):")
                 print("\n".join(printable(f"  {line}") for line in loosens))

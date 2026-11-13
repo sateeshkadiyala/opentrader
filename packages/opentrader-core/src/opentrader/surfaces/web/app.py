@@ -51,7 +51,7 @@ from .html import (
     _side,
     _sign_in_form,
 )
-from .market import MarketPages
+from .market import MarketPages, _href
 from .parts import _order_text, _quote_inner, _quote_price
 from .results import ResultPages
 from .settings import SettingsPages
@@ -225,8 +225,9 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
         """In remote mode, a fresh code for: a live approval (any form with Real money
         ticked: the inbox, the order ticket, Close, the chat), a tool call the chat asks
         about (an MCP tool, which may trade outside the order gate), a looser risk limit
-        or MCP tier, lifting the kill switch, and cancelling a live order (it may be a
-        position's stop). None when none is needed or the code is good."""
+        or MCP tier, lifting the kill switch, adding a plugin to the desk (its code may run),
+        and cancelling a live order (it may be a position's stop). None when none is needed
+        or the code is good."""
         assert self.remote is not None
         if form.get("real_money") == "1":
             what = "live approval"
@@ -236,6 +237,8 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             what = "tool approval"
         elif path == "/resume":
             what = "resume trading"
+        elif path == "/marketplace/desk" and form.get("on") == "1":
+            what = "add plugin"  # its code runs, with full access to this computer
         elif path == "/orders/cancel" and self._live_order(form.get("order", "")[:100]):
             what = "live cancel"
         else:
@@ -251,6 +254,8 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             return _back(f"/settings/risk?review={token}", text)
         if path == "/settings/mcp/tier":
             return _back("/settings/mcp", text)
+        if path == "/marketplace/desk":
+            return _back(_href(form.get("id", "")[:80]) if form.get("id") else "/marketplace", text)
         if path == "/inbox/approve":
             return _back("/inbox", text)
         if path == "/positions/close":

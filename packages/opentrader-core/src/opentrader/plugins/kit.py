@@ -38,7 +38,6 @@ from ..core.ports import Port, port_contract
 from .kinds import Part
 from .manifest import (
     MANIFEST_FILE,
-    PLUGIN_ID,
     ConnectorEntry,
     ManifestError,
     read_manifest,
@@ -60,6 +59,22 @@ _STAMP = (
 
 class KitError(ValueError):
     pass
+
+
+NEW_NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?")  # a Python class and PyPI name
+_DIST_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")  # PEP 508
+
+
+def _taken_names() -> set[str]:
+    """opentrader's own plugins and packages, which a new one mustn't be mistaken for."""
+    from .catalog import load_catalog
+    from .host import SHIPPED_DIR
+
+    names = {"core", "evals", "hosted", "yours", "plugin", "plugins"}
+    names |= {e.id for e in load_catalog().entries}
+    for path in SHIPPED_DIR.glob("*.toml"):
+        names.add(path.stem)
+    return names
 
 
 @dataclass
@@ -92,8 +107,13 @@ def new_plugin(
 ) -> Path:
     """Write a new plugin called `name` in a new folder under `where`; returns the folder.
     A connector package gets an adapter for `ports` that works in memory."""
-    if not PLUGIN_ID.fullmatch(name):
-        raise KitError(f"{name!r}: a plugin's name is lowercase letters, digits and dashes")
+    if not NEW_NAME.fullmatch(name):
+        raise KitError(
+            f"{name!r}: a plugin's name is lowercase letters, digits and dashes, starting "
+            "with a letter and not ending with a dash"
+        )
+    if name in _taken_names():
+        raise KitError(f"{name!r} is the name of a plugin that comes with opentrader; pick another")
     if shape == "pack":
         folder = where / name
         files = _pack_files(name)
@@ -544,6 +564,9 @@ def zip_folder(folder: Path) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         names = [folder / "pack.toml"] if (folder / "pack.toml").is_file() else []
+        for d in ("pack.toml", *PACK_DIRS, "desks"):
+            if (folder / d).is_symlink():
+                raise KitError(f"{d} is a link; a pack holds plain files and folders only")
         for d in PACK_DIRS + ("desks",):
             if (folder / d).is_dir():
                 names += sorted(p for p in (folder / d).rglob("*") if p.is_file() or p.is_symlink())
@@ -630,6 +653,11 @@ def _check_package(
         report.problem(str(exc))
         return report
     report.name = str(project.get("name") or folder.name)
+    if not _DIST_NAME.fullmatch(report.name):
+        report.problem(
+            f"pyproject.toml: name {report.name!r} isn't a valid package name (letters, digits, "
+            "-, _ and ., starting and ending with a letter or digit)"
+        )
     eps = project.get("entry-points", {})
     connectors: dict[str, str] = dict(eps.get("opentrader.connectors", {}))
     playbooks: dict[str, str] = dict(eps.get("opentrader.playbooks", {}))

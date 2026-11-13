@@ -297,6 +297,7 @@ def _add_shipped(host: PluginHost, folder: Path) -> None:
 def _add_packages(
     host: PluginHost, packages: Sequence[PackageSource], connectors: ConnectorRegistry
 ) -> None:
+    ids = package_ids(packages, catalog=host.catalog)
     for source in packages:
         path = source.root / MANIFEST_FILE if source.root else None
         problems: list[str] = []
@@ -310,6 +311,14 @@ def _add_packages(
         if manifest is None:
             manifest = _synthesize(source, connectors)
         manifest = replace(manifest, version=manifest.version or source.version)
+        claimed = manifest.id
+        pid = ids.get(source.distribution, manifest.id)
+        if pid != manifest.id:
+            problems.append(
+                f"its manifest claims the id {manifest.id!r}, which belongs to another "
+                f"plugin; it is listed as {pid}"
+            )
+            manifest = replace(manifest, id=pid)
         entry = host.catalog.get(manifest.id)
         same_package = entry is not None and entry.distribution == source.distribution
         official = (
@@ -327,10 +336,15 @@ def _add_packages(
                     f"{manifest.id}, so it isn't counted as Official"
                 )
             else:
+                theirs = host.catalog.get(claimed)
                 problems.append(
                     "says it is published by opentrader, but it is not the Official "
-                    f"{manifest.id} plugin"
-                    + (f" (that is the {entry.distribution} package)" if entry else "")
+                    f"{claimed} plugin"
+                    + (
+                        f" (that is the {theirs.distribution} package)"
+                        if theirs and theirs.distribution
+                        else ""
+                    )
                 )
         _add(
             host,
@@ -344,6 +358,52 @@ def _add_packages(
                 problems=problems,
             ),
         )
+
+
+def package_ids(
+    packages: Sequence[PackageSource],
+    shipped_dir: Path = SHIPPED_DIR,
+    catalog: Catalog | None = None,
+) -> dict[str, str]:
+    """Each package's plugin id (distribution: id), the one the host lists it under and the
+    desk turns on or off. A package keeps the id its manifest claims unless that id is
+    taken: Yours, a pack's, a shipped plugin's, or one the catalog gives another
+    distribution. Then it is listed as `ID-package`, so a lookalike never takes the place,
+    or the on switch, of the plugin it copies. Reads manifests only; imports nothing."""
+    catalog = load_catalog() if catalog is None else catalog
+    taken = {YOURS}
+    for path in sorted(shipped_dir.glob("*.toml")):
+        try:
+            taken.add(read_manifest(path).id)
+        except ManifestError:
+            continue
+    claims = {}
+    for source in packages:
+        found = package_manifest(source)
+        claims[source.distribution] = (
+            found.id if found is not None else synthesized_id(source.distribution)
+        )
+
+    def owns(dist: str) -> bool:  # the catalog gives this id to this distribution
+        entry = catalog.get(claims[dist])
+        return entry is not None and entry.distribution == dist
+
+    out: dict[str, str] = {}
+    for source in sorted(packages, key=lambda s: (not owns(s.distribution), s.distribution)):
+        pid = claims[source.distribution]
+        entry = catalog.get(pid)
+        if (
+            pid in taken
+            or pid.startswith("pack-")
+            or (entry is not None and not owns(source.distribution))
+        ):
+            base, n = f"{pid[:50]}-package", 2
+            pid = base
+            while pid in taken:
+                pid, n = f"{base}-{n}", n + 1
+        taken.add(pid)
+        out[source.distribution] = pid
+    return out
 
 
 def synthesized_id(distribution: str) -> str:
