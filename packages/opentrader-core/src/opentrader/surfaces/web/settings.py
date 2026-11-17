@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from ...connectors.descriptor import AuthField
 from ...connectors.mcp import tier_overlays
-from ...core.paths import home
+from ...core.paths import home, strategy_home, strategy_names
 from ...governance import riskfile
 from ...governance.live import LiveAccounts
 from ...governance.risk import RiskLimits
@@ -75,10 +75,11 @@ class SettingsPages(AppBase):
         if path == "/settings/library/remove":
             back = "/settings/library"
             try:
-                automation = Path(self.automation_path or home() / "automation.toml")
-                removed, kept = remove_pack(
-                    form.get("name", "")[:64], home(), automation.expanduser()
-                )
+                if self.automation_path:
+                    automation = [Path(self.automation_path).expanduser()]
+                else:  # its jobs come out of every strategy's schedule
+                    automation = [strategy_home(n) / "automation.toml" for n in strategy_names()]
+                removed, kept = remove_pack(form.get("name", "")[:64], home(), automation)
             except PackError as exc:
                 return _back(back, f"Nothing removed: {exc}.")
             said = f"Removed {len(removed)} item{'s' * (len(removed) != 1)}."
@@ -805,7 +806,7 @@ stays on record in the journal.</p>"""
         return "Standing rules", "\n".join(parts)
 
     def _automation_page(self, query: dict[str, str]) -> tuple[str, str]:
-        where = self.automation_path or str(home() / "automation.toml")
+        where = self.automation_path or str(strategy_home() / "automation.toml")
         path = Path(where).expanduser()
         parts = [_settings_tabs("/settings/automation")]
         how = (
@@ -900,7 +901,7 @@ stays on record in the journal.</p>"""
         return "Signal sources and jobs", "\n".join(parts)
 
     def _notify_page(self, query: dict[str, str]) -> tuple[str, str]:
-        where = self.automation_path or str(home() / "automation.toml")
+        where = self.automation_path or str(strategy_home() / "automation.toml")
         parts = [_settings_tabs("/settings/notify")]
         parts.append(
             f'<div class="card hint"><p>Read from the <code>[[notify]]</code> entries in '

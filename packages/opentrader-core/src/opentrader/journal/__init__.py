@@ -10,12 +10,13 @@ from .results import (
     summarize,
     trade_results,
 )
-from .sqlite import Journal, JournalEvent
+from .sqlite import Journal, JournalEvent, scoped
 from .tools import results_tools
 
 __all__ = [
     "Journal",
     "JournalEvent",
+    "scoped",
     "OpenLot",
     "Results",
     "ReviewSummary",

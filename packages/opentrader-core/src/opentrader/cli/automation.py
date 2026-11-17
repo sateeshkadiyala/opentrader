@@ -17,6 +17,7 @@ from typing import Any
 
 from ..core.models import Side
 from ..core.options import describe_contract
+from ..core.paths import MAIN, STRATEGY_ENV, strategy, strategy_names
 from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from ..governance import (
     MarketCalendar,
@@ -380,12 +381,15 @@ def progress(kind: str, data: Any) -> None:
 
 
 def run_lock(journal_path: str) -> Any:
-    """Hold the lock that lets one signal loop work a journal at a time, so two loops don't
-    hand the same signal to the agent twice. Returns the open lock file, to keep open while
-    the loop runs, or None when another loop holds it. Released when the process ends."""
+    """Hold the lock that lets one signal loop work a strategy's part of a journal at a
+    time, so two loops don't hand the same signal to the agent twice. Returns the open lock
+    file, to keep open while the loop runs, or None when another loop holds it. Released
+    when the process ends."""
     if journal_path in ("", ":memory:"):
         return True  # a journal no other process can see
-    path = Path(f"{journal_path}.run.lock")
+    # one loop per strategy: main's lock keeps the name it always had
+    name = strategy()
+    path = Path(f"{journal_path}.run.lock" if name == MAIN else f"{journal_path}.run.{name}.lock")
     try:
         f = open(path, "a+", encoding="utf-8")  # noqa: SIM115 (held for the life of the loop)
     except OSError:
@@ -440,9 +444,113 @@ def exit_on_sigterm() -> Callable[[], None]:
 def run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     restore = exit_on_sigterm()
     try:
-        return _run_automation(args, journal_path)
+        names = strategy_names()
+        if os.environ.get(STRATEGY_ENV) or len(names) == 1:
+            return _run_automation(args, journal_path)
+        return run_every_strategy(names, getattr(args, "raw_argv", None) or [])
     finally:
         restore()
+
+
+# flags that belong to one strategy, so they can't be given to all of them at once
+ONE_STRATEGY_FLAGS = ("--config", "--broker", "--paper-state", "--data", "--data-dir")
+
+
+def _run_words(raw: list[str]) -> list[str]:
+    """What follows `run` in the command line."""
+    skip = False
+    for i, word in enumerate(raw):
+        if skip:
+            skip = False
+        elif word == "--strategy":
+            skip = True
+        elif word == "run":
+            return raw[i + 1 :]
+    return []
+
+
+def run_every_strategy(names: list[str], raw: list[str]) -> int:
+    """`opentrader run` with more than one strategy and none picked: one loop for each, as
+    its own process, as if `opentrader --strategy NAME run` were typed for every NAME. Their
+    lines come out here, each with its strategy's name; Ctrl-C stops them all. A TradingView
+    webhook (--webhook) is main's alone, since only one process can listen on its port."""
+    import subprocess
+
+    from ..firstrun import FILLED
+
+    words = _run_words(raw)
+    given = [f for f in ONE_STRATEGY_FLAGS for w in words if w == f or w.startswith(f + "=")]
+    if given:
+        print(
+            f"error: {given[0]} sets one strategy's loop, and every strategy's would start; "
+            "add --strategy NAME (`opentrader strategy list` shows them)",
+            file=sys.stderr,
+        )
+        return 2
+    others = list(words)
+    for i, word in enumerate(others):  # main keeps the webhook
+        if word == "--webhook":
+            del others[i : i + 2]
+            break
+        if word.startswith("--webhook="):
+            del others[i]
+            break
+    # the defaults this process took from its strategy's settings are not the others'
+    env = {k: v for k, v in os.environ.items() if not (k in FILLED and v == FILLED[k])}
+    width = max(len(n) for n in names)
+    procs: list[tuple[str, subprocess.Popen[str]]] = []
+    printing = threading.Lock()
+
+    def relay(name: str, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            with printing:
+                print(f"[{name:<{width}}] {line.rstrip()}", flush=True)
+
+    readers = []
+    try:
+        for name in names:
+            command = [sys.executable, "-m", "opentrader", "run"]
+            command += words if name == MAIN else others
+            proc = subprocess.Popen(
+                command,
+                env={**env, STRATEGY_ENV: name, "PYTHONUNBUFFERED": "1"},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            procs.append((name, proc))
+            reader = threading.Thread(target=relay, args=(name, proc), daemon=True)
+            reader.start()
+            readers.append(reader)
+        print(f"opentrader run · {len(names)} strategies: {', '.join(names)}", flush=True)
+        codes = []
+        for name, proc in procs:
+            code = proc.wait()
+            codes.append(code)
+            if code:
+                with printing:
+                    print(f"[{name:<{width}}] stopped (exit {code})", flush=True)
+        for reader in readers:
+            reader.join(5)
+        return max(codes, default=0)
+    except KeyboardInterrupt:  # each loop got Ctrl-C too, and stops on its own
+        for _name, proc in procs:
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+        return 0
+    finally:
+        for _name, proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
 
 def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:

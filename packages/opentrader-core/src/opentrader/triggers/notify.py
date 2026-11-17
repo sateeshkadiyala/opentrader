@@ -22,7 +22,7 @@ from ..core.ports import Action, Notification, Notifier, Reply, ReplyChannel
 from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import is_live_ref
-from ..journal import Journal
+from ..journal import Journal, scoped
 from ..journal.results import trade_results
 from .inbox import Inbox, InboxItem
 
@@ -123,7 +123,7 @@ class Approvals:
         buttons: bool = True,
         clock: Callable[[], datetime],
     ) -> None:
-        self.journal = journal
+        self.journal = scoped(journal)  # this strategy's events only
         self.inbox = inbox
         self.notifier = notifier
         self.ref = ref

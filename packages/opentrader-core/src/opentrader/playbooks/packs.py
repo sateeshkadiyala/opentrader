@@ -821,28 +821,32 @@ def _team_files(root: Path) -> list[Path]:
 
 
 def remove_pack(
-    name: str, home: Path, automation: Path | None = None
+    name: str, home: Path, automation: Path | Sequence[Path] | None = None
 ) -> tuple[list[str], list[str]]:
     """Delete what pack `name` installed (and still owns) and forget it. Returns what was
     removed and what was kept: an item whose files you changed, or added to, since the
     install keeps those files and is yours from then on. The jobs its automations added to
-    `automation` (automation.toml) come out first: if they can't, nothing is removed."""
+    `automation` (automation.toml, or every strategy's) come out first: if a file can't be
+    edited, the pack stays installed and nothing of it is removed."""
     manifest = _read_manifest(home)
     entry = manifest.pop(name, None)
     if entry is None:
         known = ", ".join(sorted(manifest)) or "none"
         raise PackError(f"no pack called {name} is installed (installed: {known})")
     removed, kept = [], []
-    if automation is not None:
+    files = [automation] if isinstance(automation, Path) else list(automation or [])
+    if files:
         from ..plugins.host import pack_id
         from ..triggers.jobsfile import JobsFileError, remove_jobs
 
         pid = pack_id(name)
-        try:
-            jobs = remove_jobs(automation, lambda j: j.plugin == pid)
-        except JobsFileError as exc:
-            raise PackError(f"its jobs are still in automation.toml: {exc}") from None
-        removed += [f"job {j} in {automation.name}" for j in jobs]
+        for path in files:
+            try:
+                jobs = remove_jobs(path, lambda j: j.plugin == pid)
+            except JobsFileError as exc:
+                raise PackError(f"its jobs are still in {path}: {exc}") from None
+            where = path.name if len(files) == 1 else str(path)
+            removed += [f"job {j} in {where}" for j in jobs]
     for rel in entry.get("paths", []):
         what = _remove_item(home, rel, entry.get("files", {}))
         if what == "removed":

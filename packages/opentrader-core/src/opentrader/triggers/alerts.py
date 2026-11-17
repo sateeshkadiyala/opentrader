@@ -34,7 +34,7 @@ from ..core.serialize import intent_from_json
 from ..core.spreads import describe_intent
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from ..governance.live import is_live_ref
-from ..journal import Journal, JournalEvent
+from ..journal import Journal, JournalEvent, scoped
 from .config import ALERT_KINDS, Notify
 from .inbox import Inbox
 from .notify import ticket_alert
@@ -135,7 +135,7 @@ class Outbox:
         ui_url: str | None = None,
         per_minute: int = PER_MINUTE,
     ) -> None:
-        self.journal = journal
+        self.journal = scoped(journal)  # this strategy's events only
         self.inbox = inbox
         self.destinations = [Destination(n, notifier) for n, notifier in destinations]
         self.ui_url = ui_url

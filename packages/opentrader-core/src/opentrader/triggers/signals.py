@@ -19,7 +19,7 @@ from ..core.crypto import is_crypto_symbol
 from ..core.models import AssetClass, Instrument, Side, Signal
 from ..core.options import describe_contract, is_option_symbol, parse_occ, resolve_instrument
 from ..core.serialize import instrument_from_json
-from ..journal import Journal, JournalEvent
+from ..journal import Journal, JournalEvent, scoped
 
 MAX_RAW_TEXT = 2000  # a chat message is short; anything longer is cut, not passed whole
 STOCK_SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
@@ -28,7 +28,7 @@ MAX_SYMBOL = 21  # the longest OCC option symbol
 
 class SignalQueue:
     def __init__(self, journal: Journal) -> None:
-        self.journal = journal
+        self.journal = scoped(journal)  # this strategy's events only
 
     def submit(self, signal: Signal) -> bool:
         """Record a new signal. Returns False when the same id was already received."""

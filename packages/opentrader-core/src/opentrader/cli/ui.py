@@ -31,7 +31,7 @@ from ..connectors.mcp import (
 )
 from ..core.models import OrderIntent, OrderStatus, Side
 from ..core.options import resolve_instrument
-from ..core.paths import MODES_APPLY, home
+from ..core.paths import MODES_APPLY, STRATEGY_ENV, home, strategy, strategy_home
 from ..core.ports import BrokerPort, MarketDataPort
 from ..governance import (
     OrderGate,
@@ -332,7 +332,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
                 closes[symbol] = seen = (clock.monotonic(), day, prev)
         return SymbolData(quote, (), prev_close=seen[2])
 
-    store = ChatStore(home() / "chats")
+    store = ChatStore(strategy_home() / "chats")
     models = [m for m in (args.model, os.environ.get("OPENTRADER_MODEL"), DEFAULT_MODEL) if m]
     models += [summary.model for summary in store.list() if summary.model]
     lib = load_library(home())
@@ -368,7 +368,8 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
             if value is not None:
                 command += [flag, str(value)]
         command += ["--every", str(args.every)]
-        runner = SignalRunner(command)
+        # the loop of the strategy this UI shows, not every strategy's
+        runner = SignalRunner(command, env={STRATEGY_ENV: strategy()})
     backtests = BacktestStore(home() / "backtests")
 
     def backtest(req: BacktestRequest) -> str:

@@ -30,7 +30,7 @@ from ..connectors.mcp import (
     shared_bridge,
 )
 from ..connectors.tools import broker_tools, market_data_tools
-from ..core.paths import home
+from ..core.paths import home, strategy_home, strategy_names
 from ..core.ports import BrokerPort, MarketDataPort, Port
 from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from ..governance import (
@@ -173,7 +173,7 @@ def build_registry(
 def desk_off() -> Off:
     """What this desk turns off (desk.toml). An unreadable desk file raises DeskFileError,
     which stops the command rather than turning every plugin on."""
-    desk = read_desk(home())
+    desk = read_desk(strategy_home())
     if desk.plugins is None:
         return Off()
     try:
@@ -471,7 +471,7 @@ def plugin_ids() -> set[str]:
 def desk_jobs(config: AutomationConfig, extra: Extras | None = None) -> AutomationConfig:
     """The jobs that run on this desk: one an automation added is skipped while its plugin is
     off or gone, and a job's watchlist is added to its prompt."""
-    desk = read_desk(home())
+    desk = read_desk(strategy_home())
     known = plugin_ids()
     extra = extra if extra is not None else extras()
     jobs = []
@@ -520,7 +520,16 @@ class SetupError(Exception):
 
 
 def automation_path() -> Path:
-    return Path(os.environ.get("OPENTRADER_AUTOMATION") or home() / "automation.toml")
+    """This strategy's schedule, sources and alerts (env OPENTRADER_AUTOMATION)."""
+    return Path(os.environ.get("OPENTRADER_AUTOMATION") or strategy_home() / "automation.toml")
+
+
+def every_automation_path() -> list[Path]:
+    """Every strategy's automation.toml (just OPENTRADER_AUTOMATION's, when that is set),
+    for what spans strategies, such as taking out a removed pack's jobs."""
+    if os.environ.get("OPENTRADER_AUTOMATION"):
+        return [automation_path()]
+    return [strategy_home(name) / "automation.toml" for name in strategy_names()]
 
 
 def _load_automation(path: Path) -> AutomationConfig | None:

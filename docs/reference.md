@@ -26,6 +26,7 @@
 | `opentrader plugins [info ID]` | Lists every plugin (what ships with opentrader, connector packages, packs, your own files), what each brings and what it can do |
 | `opentrader plugins enable ID` / `disable ID` | Puts a plugin on this desk or takes it off (see below) |
 | `opentrader plugins new NAME` / `check [PATH]` / `pack [PATH]` | The plugin kit, for writing your own: see [Writing a plugin](writing-a-plugin.md) |
+| `opentrader strategy` | Your strategies; `new NAME [--template KIT]`, `use NAME`, `show [NAME]` (see [Strategies](#strategies)) |
 | `opentrader kits` | Starter kits and your kit's readiness checklist; `show NAME`, `use NAME` sets one up |
 | `opentrader commands` | Lists the `/commands` you can type in chat |
 | `opentrader watchlists [NAME]` | Lists your watchlists, or one with its symbols |
@@ -53,6 +54,27 @@ results for the last 30 days
   P&L +$0.00 · average win +$100.00 · average loss -$100.00 · profit factor 1.00
   average +2.00R over 1 trade with a stop-loss
 ```
+
+### Strategies
+
+A strategy is one way you trade: its own account, playbook, plugins on, schedule
+(`automation.toml`) and chats. The one you have is `main`, which is the opentrader home
+itself, so nothing moves on disk. Each new one is a folder:
+
+```bash
+opentrader strategy new wheel --template options-wheel   # starts on paper money
+opentrader strategy use wheel     # commands work on it from now on
+opentrader --strategy main inbox  # or pick one for a single command (env OPENTRADER_STRATEGY)
+opentrader strategy list
+```
+
+Every strategy shares your keys, `risk.toml` and its caps, installed plugins and packs, your
+playbooks and watchlists, and one journal, where each entry carries its strategy. A
+strategy's inbox, signals, jobs and alerts are its own; risk checks count every strategy's
+orders. `opentrader run` runs one loop per strategy, each line marked with its name (a
+`--webhook` is main's); `--strategy NAME run` runs just one. `opentrader ui` shows the strategy
+commands work on. A chat source (a Telegram or Discord channel) belongs in one strategy's
+`automation.toml`.
 
 ### Plugins on this desk
 

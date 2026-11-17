@@ -23,7 +23,7 @@ from ..playbooks.packs import (
     remove_pack,
 )
 from ..triggers.alerts import safe_error
-from .common import _confirm, automation_path, library, mcp_path, mcp_servers, team_library
+from .common import _confirm, every_automation_path, library, mcp_path, mcp_servers, team_library
 
 
 def list_playbooks() -> int:
@@ -61,7 +61,7 @@ def pack_command(args: argparse.Namespace) -> int:
         if what == "list":
             return list_packs(where)
         if what == "remove":
-            removed, kept = remove_pack(args.name, where, automation_path())
+            removed, kept = remove_pack(args.name, where, every_automation_path())
             print(f"removed {args.name}: " + (", ".join(removed) or "nothing was left to remove"))
             if kept:
                 print(

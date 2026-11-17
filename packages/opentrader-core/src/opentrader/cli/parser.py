@@ -40,6 +40,12 @@ def defaults() -> tuple[Path, str, str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="opentrader")
     parser.add_argument("--version", action="version", version=f"opentrader {__version__}")
+    parser.add_argument(
+        "--strategy",
+        dest="strategy_name",
+        metavar="NAME",
+        help="work on this strategy (env OPENTRADER_STRATEGY; `opentrader strategy` lists them)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     state, risk_default, journal_default = defaults()
 
@@ -267,6 +273,20 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_pack.add_argument("path", nargs="?", default=".", help="its folder (default here)")
     plugins_pack.add_argument("--out", help="where to write it (default dist/ in the folder)")
     plugins_pack.add_argument("--no-tests", action="store_true", help="don't run its tests")
+    strat_cmd = sub.add_parser(
+        "strategy",
+        help="your strategies: each its own account, playbook, plugins and schedule",
+    )
+    strat_sub = strat_cmd.add_subparsers(dest="strategy_command")
+    strat_sub.add_parser("list", help="every strategy, and which one commands work on")
+    strat_new = strat_sub.add_parser("new", help="make a strategy, on paper money")
+    strat_new.add_argument("name", help="lower case letters, digits and dashes")
+    strat_new.add_argument("--template", help="set it up from a starter kit (opentrader kits)")
+    strat_new.add_argument("--use", action="store_true", help="and work on it from now on")
+    strat_use = strat_sub.add_parser("use", help="pick the strategy commands work on")
+    strat_use.add_argument("name", help="a strategy, or main")
+    strat_show = strat_sub.add_parser("show", help="one strategy's account, plugins and jobs")
+    strat_show.add_argument("name", nargs="?", help="default: the one commands work on")
     kits_cmd = sub.add_parser(
         "kits", help="starter kits: a desk for one way of trading, with a readiness checklist"
     )
