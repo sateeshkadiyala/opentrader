@@ -121,7 +121,7 @@ def test_brief_send_goes_to_every_destination_with_a_brief(setup, capsys, tmp_pa
     assert "email:me" not in out  # it has no brief
     for ref in ("telegram:main", "slack:desk"):
         [brief] = fakes[ref].sent
-        assert brief.title.startswith("Morning brief, ")
+        assert brief.title.startswith("Main · PAPER · Morning brief, ")
     sent = Journal(journal).events(kind="brief_sent")
     assert [e.payload["ref"] for e in sent] == ["telegram:main", "slack:desk"]
 
@@ -293,11 +293,12 @@ def test_run_sends_alerts_to_each_destination(monkeypatch, capsys, tmp_path):
     out = capsys.readouterr().out
     [item] = Inbox(Journal(journal)).pending(datetime.now(UTC))
     assert "alerts to slack:desk (the webhook's channel): tickets, exits" in out
-    assert f"slack:desk: sent Ticket {item.ticket_id} waiting" in out
+    assert "slack:desk: sent Main · PAPER · Buy 4 ABC, about $44. Approve?" in out
     [note] = slack.sent
-    assert note.link == "http://127.0.0.1:8711/inbox" and note.actions == ()
-    assert "web UI inbox (http://127.0.0.1:8711/inbox)" in note.body
-    assert [n.title for n in chat.sent] == [f"Ticket {item.ticket_id}"]  # the one with buttons
+    assert note.link == "http://127.0.0.1:8711/signals" and note.actions == ()
+    assert "in Signals in the web UI (http://127.0.0.1:8711/signals)" in note.body
+    [telegram] = chat.sent  # Telegram's own copy: the same question
+    assert telegram.title == note.title
     assert cli.main(run) == 0
     assert len(slack.sent) == 1  # once
 

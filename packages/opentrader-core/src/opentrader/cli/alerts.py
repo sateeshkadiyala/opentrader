@@ -269,6 +269,7 @@ def build_brief(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Any
         positions=positions,
         quotes=quotes,
         halted=halt_path().exists(),
+        account_ref=args.broker,
     )
 
 

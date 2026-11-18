@@ -449,10 +449,10 @@ def _settings_tabs(here: str) -> str:
 
 # the opt-in for browser notifications: the script shows the button where it can work
 _NOTIFY_CARD = (
-    '<div class="card notify"><strong>Ticket notifications</strong><div class="muted">The tab\'s '
-    "title counts the tickets waiting, as (2) Desk. A browser notification for each new ticket "
+    '<div class="card notify"><strong>Notifications</strong><div class="muted">The tab\'s '
+    "title counts what waits for you, as (2) Signals. A browser notification for each new one "
     "too, while a page of this UI is open (a ticket expires if nobody approves it):</div>"
-    '<p><button type="button" class="small" data-notify hidden>Notify me of new tickets'
+    '<p><button type="button" class="small" data-notify hidden>Notify me of new signals'
     '</button><span class="muted" data-notify-off> Needs JavaScript and a browser that '
     "shows notifications.</span></p></div>"
 )

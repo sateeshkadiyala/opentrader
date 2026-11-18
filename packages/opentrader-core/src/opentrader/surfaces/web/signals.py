@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from html import escape
+from typing import Any
 from urllib.parse import quote
 
 from ...core.models import (
     AssetClass,
     Instrument,
+    OrderIntent,
     Side,
 )
 from ...core.paths import strategy_home
-from ...core.serialize import instrument_from_json
 from ...governance.calendar import MARKET_TZ
 from ...governance.live import is_live_ref
+from ...triggers.fates import Idea, ideas
 from ...triggers.inbox import InboxItem
 from ...triggers.signals import manual_signal, refused_kind, signal_instrument
 from ..chat import (
@@ -31,14 +34,13 @@ from .common import (
     Response,
     _back,
     _clipped,
-    _link_ticket,
     _price,
     _when,
     _wrong_side,
 )
-from .forms import _card_body, _review_card
+from .forms import _card_body, _coins, _review_card, _shares
 from .html import _NO_SIGNALS, _ORDERS_ELSEWHERE
-from .parts import _NOTIFY_CARD, _REAL_MONEY, _back_field, _empty, _order_text, _symbol_link, _table
+from .parts import _NOTIFY_CARD, _REAL_MONEY, _back_field, _empty, _symbol_link, _table
 
 
 class SignalPages(AppBase):
@@ -54,7 +56,7 @@ class SignalPages(AppBase):
         what = f"{signal.side.value if signal.side else 'idea'} {signal.instrument.symbol}"
         text = f"Queued {what} again. The signal loop hands it to the agent on its next pass."
         if self.runner is not None and not self.runner.state().running:
-            text += " The loop isn't running: start it on Activity."
+            text += " The loop isn't running: start it on Sources and loop."
         return _back("/signals", text)
 
     def _new_signal(self, form: dict[str, str]) -> Response:
@@ -105,7 +107,8 @@ class SignalPages(AppBase):
         if self.runner is None:
             return "Sources and loop", (
                 '<div class="empty">The signal loop is off in this UI (--no-signals). Run '
-                "<code>opentrader run</code> in a terminal to turn signals into inbox tickets. "
+                "<code>opentrader run</code> in a terminal to turn signals into orders for you "
+                "to approve. "
                 f"{_ORDERS_ELSEWHERE}</div>"
             )
         state = self.runner.state()
@@ -124,7 +127,7 @@ class SignalPages(AppBase):
             head = (
                 f'<div class="bar"><span><span class="dot {dot}"></span>The signal loop is '
                 f"running (since {since} New York time). It reads your signal sources, hands "
-                f"each signal to the agent and puts its orders in the inbox.{last}</span>"
+                f"each signal to the agent and puts its orders in Signals for you.{last}</span>"
                 '<form method="post" action="/signals/stop" class="switch">'
                 "<button>Stop the loop</button></form></div>"
             )
@@ -153,7 +156,7 @@ class SignalPages(AppBase):
             # nothing logged yet: what this page is for
             return "Sources and loop", head + (
                 '<div class="empty">This is the signal loop\'s log: each pass reads your signal '
-                "sources and puts the agent's orders in the inbox. Nothing logged yet. "
+                "sources and puts the agent's orders in Signals for you. Nothing logged yet. "
                 f"{_ORDERS_ELSEWHERE}</div>"
             ) + hint
         lines = "\n".join(state.lines[-200:])
@@ -163,54 +166,132 @@ class SignalPages(AppBase):
             head + hint + zone + f'<pre class="console">{escape(lines)}</pre>',
         )
 
-    def _inbox(self, query: dict[str, str]) -> tuple[str, str]:
+    def _signals(self, query: dict[str, str]) -> tuple[str, str]:
+        """Every idea that came into this strategy, in one list: what waits for you on top
+        (tickets to approve, change or reject, and order-ticket reviews), then what became of
+        the rest, each with its fate in one sentence. `show`: today (the default), all, or
+        skipped."""
         now = datetime.now(UTC)
-        items = self.inbox.items(now)
-        pending = [i for i in items if i.status == "pending"]
-        parts = [
-            "<p>Approving checks every risk limit again on fresh prices, and refuses when the "
-            "price moved more than 2% since the ticket.</p>"
-        ]
+        show = query.get("show", "")
+        show = show if show in ("all", "skipped") else ""
+        found = ideas(self.journal, now)
         reviews = self.open_reviews(now) if self.trading is not None else []
-        if reviews:
-            parts.append("<h2>From the order ticket</h2>")
-            parts.extend(_review_card(token, d, "/inbox", now) for token, d in reviews)
+        pending = [(idea, t) for idea in found for t in idea.waiting]
+        # real money first, then the soonest to expire: each approved on its own
+        pending.sort(key=lambda p: (not is_live_ref(p[1].intent.account_ref), p[1].expires_at))
+        today = now.astimezone(MARKET_TZ).date()
+        earlier = [i for i in found if not i.waiting and i.at.astimezone(MARKET_TZ).date() == today]
+        skipped = [i for i in found if i.fate == "skipped"]
+        n = len(pending) + len(reviews)
+        chips = (
+            ("", f"Waiting for you {n}"),
+            ("all", f"Everything {len(found)}"),
+            ("skipped", f"Skipped {len(skipped)}"),
+        )
+        parts = [
+            '<nav class="chips" aria-label="Show">'
+            + "".join(
+                f'<a href="/signals{"?show=" + key if key else ""}"'
+                f"{' aria-current=page' if key == show else ''}>{escape(label)}</a>"
+                for key, label in chips
+            )
+            + "</nav>"
+        ]
+        if show != "skipped":
+            if reviews:
+                parts.append("<h2>From the order ticket</h2>")
+                parts.extend(_review_card(token, d, "/signals", now) for token, d in reviews)
+                if pending:
+                    parts.append("<h2>From signals and jobs</h2>")
+            parts.extend(self._ticket_card(t, now, idea) for idea, t in pending)
+            if not pending and not reviews:
+                parts.append(
+                    _empty(
+                        "Nothing waits for you. When a signal or a job's agent proposes an "
+                        "order, it waits here for you to approve, change or reject it. Orders "
+                        "you review on a symbol's order ticket wait here too, for 15 minutes."
+                    )
+                )
             if pending:
-                parts.append("<h2>From signals and jobs</h2>")
-        if not pending and not reviews:
-            parts.append(
-                _empty(
-                    "Nothing waiting. Tickets from signals and jobs show up here, and so do "
-                    "orders you review on a symbol's order ticket, for 15 minutes, until you "
-                    "approve or discard them."
+                parts.append(
+                    '<p class="muted">Approving checks every guardrail again on fresh prices, '
+                    "and refuses when the price moved more than 2% since the ticket. There is "
+                    "no Approve all: each one is approved on its own.</p>"
                 )
-            )
-        for item in pending:
-            parts.append(self._ticket_card(item, now))
+        working = [i for i in found if i.fate == "working"]
+        if working and show != "skipped":
+            parts.append("<h2>With the agent</h2>")
+            parts.append(self._idea_table(working, now))
+        listed, head = {
+            "": ([i for i in earlier if i.fate != "working"], "Earlier today"),
+            "all": ([i for i in found if i.fate != "working"], "Everything"),
+            "skipped": (skipped, "Skipped"),
+        }[show]
+        if listed:
+            parts.append(f"<h2>{head}</h2>")
+            parts.append(self._idea_table(listed, now))
+        elif show == "skipped":
+            parts.append(_empty("Nothing skipped. Every idea the agent passed on shows here."))
+        elif not found and not reviews:
+            parts.append(_NO_SIGNALS)
+        parts.append(self._idea_form())
         parts.append(_NOTIFY_CARD)
-        done = [i for i in items if i.status != "pending"][-20:]
-        if done:
-            parts.append("<h2>Recent</h2>")
-            parts.append(
-                _table(
-                    ["Ticket", "Order", "From", "Status"],
-                    [
-                        [
-                            _link_ticket(i.ticket_id),
-                            escape(_order_text(i)),
-                            escape(i.origin),
-                            escape(i.status + (f": {i.note}" if i.note else "")),
-                        ]
-                        for i in reversed(done)
-                    ],
-                )
-            )
-        return "Waiting for you", "\n".join(parts)
+        return "Signals", "\n".join(parts)
 
-    def _ticket_card(self, item: InboxItem, now: datetime) -> str:
-        """An inbox ticket as the chat shows tickets: price, cost, what it risks (also as a
-        share of the equity last recorded) and the risk checks it passed, then Approve and
-        Decline. Read from the journal only, so a slow broker can't hold up the inbox."""
+    def _idea_table(self, listed: Sequence[Idea], now: datetime) -> str:
+        """Ideas as rows: when, where from, what it said, and its fate."""
+        rows = []
+        for idea in listed:
+            retry = ""
+            if idea.retry:
+                retry = (
+                    '<form method="post" action="/signals/retry" class="inline">'
+                    f'<input type="hidden" name="signal" value="{escape(idea.signal_id or "")}">'
+                    '<button class="small" title="Hand it to the agent again">Retry</button>'
+                    "</form>"
+                )
+            reason = idea.reason
+            if idea.fate == "working":
+                inst = idea.instrument
+                refused = self._refused_kind(inst) if inst is not None else None
+                if refused:
+                    reason += f" {refused}."
+                if self.runner is not None and not self.runner.state().running:
+                    reason += " The signal loop isn't running: start it on Sources and loop."
+            fate = (
+                f'<span class="fate {idea.fate}">{escape(idea.words)}</span> '
+                f"{_clipped(reason, 120)}"
+            )
+            call = escape(idea.call)
+            if idea.instrument is not None:
+                symbol = escape(idea.instrument.symbol)
+                call = call.replace(symbol, _symbol_link(idea.instrument.symbol), 1)
+            who = f" · {escape(idea.author)}" if idea.author else ""
+            rows.append([_when(idea.at), escape(idea.source) + who, call, fate, retry])
+        return _table(["When", "From", "Idea", "What happened", ""], rows)
+
+    def _idea_form(self) -> str:
+        return """
+<details class="idea"><summary>Hand the agent a trade idea</summary>
+<form method="post" action="/signals/new" class="grid">
+  <label>Symbol <input name="symbol" required maxlength="21"
+    placeholder="AAPL or BTC/USD"
+    title="A stock, a coin pair such as BTC/USD, or an option such as AAPL261120C00190000"></label>
+  <label>Side <select name="side"><option>buy</option><option>sell</option></select></label>
+  <label>Entry <input name="entry" inputmode="decimal"></label>
+  <label>Stop <input name="stop" inputmode="decimal"></label>
+  <label>Targets <input name="targets" placeholder="230 240"></label>
+  <label>Note <input name="note" maxlength="500"></label>
+  <button>Hand it over</button>
+</form>
+<p class="muted">The agent looks at it like any signal: what it proposes waits here for you.</p>
+</details>"""
+
+    def _ticket_card(self, item: InboxItem, now: datetime, idea: Idea | None = None) -> str:
+        """A ticket waiting for you, as the chat shows tickets: price, cost, what it risks
+        (also as a share of the equity last recorded) and the risk checks it passed; where
+        it came from; then Approve, Change and Reject. Read from the journal only, so a slow
+        broker can't hold up the page."""
         i = item.intent
         live = is_live_ref(i.account_ref)
         checks = self.journal.events(kind="risk_check", ticket_id=item.ticket_id, limit=1)
@@ -234,84 +315,34 @@ class SignalPages(AppBase):
             playbook=item.playbook,
             review=item.review,
         )
-        left = int((item.expires_at - now).total_seconds() // 60)
+        left = max(int((item.expires_at - now).total_seconds() // 60), 0)
         expires = f"{left // 60}h {left % 60:02d}m" if left >= 60 else f"{left}m"
         ticket = escape(item.ticket_id)
         banner = (
             f'<div class="live">LIVE: real money in {escape(i.account_ref)}</div>' if live else ""
         )
+        source = escape(idea.source if idea is not None else item.origin)
+        if idea is not None and idea.author:
+            source += f" · {escape(idea.author)}"
+        said = ""
+        if idea is not None and idea.signal_id:
+            text = idea.text or idea.call
+            said = f' · <span class="said">"{escape(shorten(text, 120))}"</span>'
+        when = _when(idea.at if idea is not None else item.created_at)
         return f"""
-<div class="tk inboxcard">{banner}{_card_body(card)}
-  <div class="muted from">From {escape(item.origin)} · expires in {expires}</div>
+<div class="tk inboxcard{" live-card" if live else ""}">{banner}
+  <div class="muted from">{when} · {source}{said} · expires in {expires}</div>
+  {_card_body(card)}
   <div class="acts">
   <form method="post" action="/inbox/approve" class="inline">
     <input type="hidden" name="ticket" value="{ticket}">{_REAL_MONEY if live else ""}
     <button class="primary">Approve</button>
   </form>
+  {_change_form(item)}
   <form method="post" action="/inbox/decline" class="inline">
-    <input type="hidden" name="ticket" value="{ticket}"><button>Decline</button>
+    <input type="hidden" name="ticket" value="{ticket}"><button>Reject</button>
   </form></div>
 </div>"""
-
-    def _signals(self, query: dict[str, str]) -> tuple[str, str]:
-        handled = self.signals.handled()
-        retryable = self.signals.retryable()
-        retried = {e.payload["signal_id"] for e in self.journal.events(kind="signal_retry")}
-        rows = []
-        for e in self.journal.events(kind="signal", newest_first=True, limit=50):
-            s = e.payload["signal"]
-            done = handled.get(s["signal_id"])
-            plan = " ".join(f"{k} {s[k]}" for k in ("entry", "stop") if s.get(k) is not None) + (
-                f" targets {', '.join(map(str, s['targets']))}" if s.get("targets") else ""
-            )
-            sid = s["signal_id"]
-            outcome = "waiting for the signal loop" + (" (retried)" if sid in retried else "")
-            retry = ""
-            if done:
-                tickets = ", ".join(done.get("tickets") or [])
-                outcome = f"tickets {tickets}" if tickets else str(done.get("outcome", ""))
-                if sid in retryable:
-                    outcome = f"Failed: {outcome}"
-                    retry = (
-                        '<form method="post" action="/signals/retry" class="inline">'
-                        f'<input type="hidden" name="signal" value="{escape(sid)}">'
-                        '<button class="small" title="Hand it to the agent again">Retry</button>'
-                        "</form>"
-                    )
-            inst = instrument_from_json(s["instrument"])
-            if not done:
-                refused = self._refused_kind(inst)
-                outcome += f". {refused}" if refused else ""
-            rows.append(
-                [
-                    _when(e.ts),
-                    escape(s.get("source", "")),
-                    f"{escape(s.get('side') or 'idea')} {_symbol_link(inst.symbol)}",
-                    escape(plan),
-                    escape(s.get("author") or ""),
-                    _clipped(outcome, 120),
-                    retry,
-                ]
-            )
-        form = """
-<h2>Hand the agent a trade idea</h2>
-<form method="post" action="/signals/new" class="grid">
-  <label>Symbol <input name="symbol" required maxlength="21"
-    placeholder="AAPL or BTC/USD"
-    title="A stock, a coin pair such as BTC/USD, or an option such as AAPL261120C00190000"></label>
-  <label>Side <select name="side"><option>buy</option><option>sell</option></select></label>
-  <label>Entry <input name="entry" inputmode="decimal"></label>
-  <label>Stop <input name="stop" inputmode="decimal"></label>
-  <label>Targets <input name="targets" placeholder="230 240"></label>
-  <label>Note <input name="note" maxlength="500"></label>
-  <button>Queue signal</button>
-</form>"""
-        table = (
-            _table(["When", "Source", "Call", "Plan", "Author", "Outcome", ""], rows)
-            if rows
-            else _NO_SIGNALS
-        )
-        return "All signals", form + "<h2>Recent signals</h2>" + table
 
     def _chats(self, query: dict[str, str]) -> tuple[str, str]:
         if self.chat is None:
@@ -379,3 +410,71 @@ class SignalPages(AppBase):
                 )
             )
         return "Chats", "\n".join(parts)
+
+
+def _change_form(item: InboxItem) -> str:
+    """Change on a waiting ticket: its quantity, its limit price and its stop-loss, as far as
+    it has them. The changed order is checked again and waits as a new ticket."""
+    i = item.intent
+    if i.legs:
+        return ""  # a spread changes as a whole, on the symbol page's order ticket
+    step = (
+        'inputmode="decimal"'
+        if i.instrument.asset_class is AssetClass.CRYPTO
+        else ('inputmode="numeric"')
+    )
+    fields = [
+        f'<label>Quantity <input name="qty" value="{i.quantity.normalize():f}" {step} '
+        'required maxlength="12"></label>'
+    ]
+    if i.limit_price is not None:
+        fields.append(
+            f'<label>Limit <input name="limit" value="{i.limit_price}" inputmode="decimal" '
+            'required maxlength="12"></label>'
+        )
+    if i.side is Side.BUY and i.instrument.asset_class is not AssetClass.OPTION:
+        stop = "" if i.stop_loss is None else f"{i.stop_loss}"
+        fields.append(
+            f'<label>Stop-loss <input name="stop" value="{stop}" inputmode="decimal" '
+            'maxlength="12"></label>'
+        )
+    return (
+        '<details class="change"><summary>Change</summary>'
+        '<form method="post" action="/inbox/change" class="changes">'
+        f'<input type="hidden" name="ticket" value="{escape(item.ticket_id)}">'
+        f"{''.join(fields)}<button>Check the change</button></form>"
+        '<p class="muted">The changed order goes through every check again and waits here '
+        "as a new ticket for you to approve.</p></details>"
+    )
+
+
+def changed_intent(item: InboxItem, form: dict[str, str]) -> OrderIntent:
+    """The ticket's order with the Change form's quantity, limit and stop-loss. Raises
+    ValueError saying what is wrong."""
+    i = item.intent
+    if i.legs:
+        raise ValueError("A spread can't be changed here.")
+    if i.instrument.asset_class is AssetClass.CRYPTO:
+        qty = _coins(form.get("qty"))
+    else:
+        qty = _shares(form.get("qty"), "Quantity")
+    if qty is None:
+        raise ValueError("Give a quantity.")
+    changes: dict[str, Any] = {"quantity": qty}
+    if i.limit_price is not None:
+        limit = _price(form.get("limit"))
+        if limit is None:
+            raise ValueError("Give a limit price.")
+        changes["limit_price"] = limit
+    if i.side is Side.BUY and i.instrument.asset_class is not AssetClass.OPTION:
+        stop = _price(form.get("stop"))
+        price = changes.get("limit_price") or item.est_price
+        if stop is not None and price is not None and stop >= price:
+            raise ValueError(f"A buy's stop-loss goes below its price ({price}).")
+        changes["stop_loss"] = stop
+        if stop is None and i.stop_loss is not None:
+            raise ValueError("Keep a stop-loss: a buy without one isn't changed here.")
+    changed = replace(i, **changes)
+    if changed == i:
+        raise ValueError("Nothing changed.")
+    return changed

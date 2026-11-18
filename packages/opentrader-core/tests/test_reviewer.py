@@ -819,7 +819,7 @@ def test_the_inbox_card_shows_the_verdict(tmp_path):
         reviewer=Reviewer(fake),
     )
     gate.propose(buy(source="job:scan"))
-    page = get(web, "/inbox").body
+    page = get(web, "/signals").body
     assert '<p class="reviewer bad" role="note"><strong>REJECT</strong>' in page
     assert "‹b›wrong‹/b› side" in page and "<b>wrong" not in page
     assert "Advise mode: you can still approve it." in page
@@ -875,7 +875,7 @@ def test_web_review_card_shows_the_verdict_and_approve_asks_once(
     page = get(web, f"/symbol?s=ABC&review={token}").body
     assert '<p class="reviewer warn" role="note"><strong>CONCERN</strong>' in page
     assert "Stop is very tight" in page and 'action="/trade/confirm"' in page
-    assert "Stop is very tight" in get(web, "/inbox").body  # open reviews show there too
+    assert "Stop is very tight" in get(web, "/signals").body  # open reviews show there too
     resp = post(web, "/trade/confirm", f"review={token}")
     assert "Bought 4 ABC" in location(resp), location(resp)
     assert len(fake.calls) == 1

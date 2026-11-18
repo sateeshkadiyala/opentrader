@@ -593,7 +593,7 @@ def test_every_form_that_posts_carries_the_csrf_token(tmp_path):
     web, _, clock, _ = remote_app(tmp_path)
     sid = sid_of(sign_in(web, clock))
     token = csrf_of(web, sid)
-    for path in ("/", "/settings", "/inbox", "/signals", "/settings/rules"):
+    for path in ("/", "/settings", "/signals", "/settings/rules"):
         page = req(web, "GET", path, sid).body
         forms = re.findall(r'<form method="post"[^>]*>(<input[^>]*>)?', page)
         assert forms and all(f'name="_csrf" value="{token}"' in f for f in forms), path
@@ -650,7 +650,7 @@ def test_a_live_approval_needs_a_fresh_code_from_a_remote_browser(tmp_path):
     web, journal, clock, placed = remote_app(tmp_path)
     sid = sid_of(sign_in(web, clock))
     ticket = live_ticket(journal)
-    page = req(web, "GET", "/inbox", sid).body
+    page = req(web, "GET", "/signals", sid).body
     assert 'name="real_money"' in page and 'name="code"' in page
     assert page.index('name="real_money"') < page.index('name="code"')
     token = csrf_of(web, sid)
@@ -681,7 +681,7 @@ def test_a_paper_approval_needs_only_the_session(tmp_path):
     web, journal, clock, placed = remote_app(tmp_path)
     sid = sid_of(sign_in(web, clock))
     ticket = paper_ticket(journal)
-    page = req(web, "GET", "/inbox", sid).body
+    page = req(web, "GET", "/signals", sid).body
     assert 'name="code"' not in page
     post(web, "/inbox/approve", sid, {"_csrf": csrf_of(web, sid), "ticket": ticket})
     assert placed == [(ticket, {})]
@@ -859,7 +859,7 @@ def test_on_this_machine_nothing_changes(tmp_path):
     )
     ticket = live_ticket(journal)
     headers = {"host": "127.0.0.1:8700", "cookie": "opentrader_ui_8700=k3y"}
-    page = web.handle("GET", "/inbox", headers).body
+    page = web.handle("GET", "/signals", headers).body
     assert 'name="real_money"' in page and 'name="code"' not in page and "_csrf" not in page
     assert '<meta name="csrf"' not in page
     web.handle("POST", "/inbox/approve", headers, f"ticket={ticket}&real_money=1".encode())

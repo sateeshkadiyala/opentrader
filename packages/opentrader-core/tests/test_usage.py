@@ -184,7 +184,8 @@ def test_at_the_cap_a_signal_is_skipped_with_why_and_the_alert_goes_once(tmp_pat
     assert "s1" in auto.signals.retryable()  # Signals in the web UI can retry it later
     box.run_once()
     box.run_once()
-    assert [n.title for n in notifier.sent] == ["Model usage cap reached"]  # not "s1 failed"
+    # not "s1 failed"
+    assert [n.title for n in notifier.sent] == ["Main · PAPER · Model usage cap reached"]
 
 
 def chat(monkeypatch, tmp_path, isolated_home, usage):
@@ -382,7 +383,7 @@ def test_a_cap_raised_during_the_month_warns_and_alerts_again(tmp_path):
         (400, 360),
     ]
     assert [e.payload["cap"] for e in journal.events(kind="usage_cap_reached")] == [200, 400]
-    assert [n.title for n in notifier.sent] == [
+    assert [n.title.removeprefix("Main · PAPER · ") for n in notifier.sent] == [
         "Model usage at 50% of this month's cap",
         "Model usage cap reached",
         "Model usage at 50% of this month's cap",

@@ -13,11 +13,13 @@ inbox's own events), so a restart neither sends a ticket twice nor loses a tap's
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from ..core.models import Account, Position, Quote
+from ..core.models import Account, OrderIntent, Position, Quote
 from ..core.options import describe_contract, multiplier
+from ..core.paths import MAIN
 from ..core.ports import Action, Notification, Notifier, Reply, ReplyChannel
 from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
 from ..governance.calendar import MARKET_TZ, MarketCalendar
@@ -32,19 +34,53 @@ SEND_TRIES = 3
 # (ticket, who approved) -> what happened, in a sentence the user reads in the chat
 # place(item, by, live_ok=False): live_ok says the user confirmed a live (real-money) order
 PlaceTicket = Callable[..., str]
+# change(ticket, changed order, who changed it) -> what happened, in a sentence
+ChangeTicket = Callable[[InboxItem, OrderIntent, str], str]
 
 
 LIVE_NOTE = (
     "Real money: this is a live order. Approve it in the terminal "
-    "(`opentrader inbox approve {ticket}`) or in the web UI with the Real money box ticked."
+    "(`opentrader inbox approve {ticket}`) or in Signals in the web UI with the Real money "
+    "box ticked."
 )
 BRIEF_LIVE_NOTE = (
     "Real money: a live ticket is approved only in the terminal (`opentrader inbox approve "
-    "<ticket>`) or in the web UI with the Real money box ticked."
+    "<ticket>`) or in Signals in the web UI with the Real money box ticked."
 )
 
 
+def headline(strategy: str, live: bool) -> str:
+    """How every notification starts: the strategy, then PAPER or LIVE, so it can never be
+    misread on a lock screen. "Swing · PAPER", "Long term · LIVE · REAL MONEY"."""
+    name = (strategy or MAIN).replace("-", " ").capitalize()
+    return f"{name} · LIVE · REAL MONEY" if live else f"{name} · PAPER"
+
+
+def headed(note: Notification, strategy: str, live: bool) -> Notification:
+    """`note` with its title after the strategy and PAPER or LIVE."""
+    if note.title.startswith(headline(strategy, False).removesuffix("PAPER")):
+        return note  # headed already (a brief that knew its account better)
+    return replace(note, title=f"{headline(strategy, live)} · {note.title}")
+
+
+def ticket_ask(item: InboxItem) -> str:
+    """The question a ticket asks, short enough for a lock screen: "Buy 10 MSFT, risk $108.
+    Approve?" The risk is to the stop when there is one, else what the order costs."""
+    i = item.intent
+    qty = f"{i.quantity.normalize():f}"
+    what = f"{i.side.value.capitalize()} {qty} {describe_intent(i)}"
+    risk = ""
+    if i.stop_loss is not None and item.est_price is not None and not i.legs:
+        loss = abs(item.est_price - i.stop_loss) * i.quantity * multiplier(i.instrument)
+        risk = f", risk ${loss:,.0f}" if loss >= 10 else f", risk ${loss:,.2f}"
+    elif item.est_notional is not None:
+        risk = f", about ${item.est_notional:,.0f}"
+    return f"{what}{risk}. Approve?"
+
+
 def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
+    """A ticket as a message: the question in the title, the order and why in the body.
+    Its strategy and PAPER or LIVE go before the title when it is sent (`headed`)."""
     i = item.intent
     qty = f"{i.quantity.normalize():f}"
     how = limit_words(i) if i.limit_price is not None else i.order_type.value
@@ -67,34 +103,36 @@ def ticket_notice(item: InboxItem, buttons: bool) -> Notification:
     if item.review is not None:
         lines.append(item.review.describe())
     expires = item.expires_at.astimezone(MARKET_TZ).strftime("%H:%M")
-    lines.append(f"Expires at {expires} New York time. Approving checks it again first.")
+    lines.append(
+        f"Ticket {item.ticket_id}, expires at {expires} New York time. "
+        "Approving checks it again first."
+    )
     if is_live_ref(i.account_ref):
         # a tap never places a live order (see tap_placer); say so before anyone tries
         lines.append(LIVE_NOTE.format(ticket=item.ticket_id))
     actions = (
         (
             Action("Approve", f"approve:{item.ticket_id}"),
-            Action("Decline", f"decline:{item.ticket_id}"),
+            Action("Reject", f"reject:{item.ticket_id}"),
         )
         if buttons
         else ()
     )
-    return Notification(f"Ticket {item.ticket_id}", "\n".join(lines), "action", actions)
+    return Notification(ticket_ask(item), "\n".join(lines), "action", actions)
 
 
 def ticket_alert(item: InboxItem, ui_url: str | None = None) -> Notification:
     """A ticket for a destination with no buttons (Discord, Slack, email): what it is, and
-    where to approve it. `ui_url` is the web UI's inbox, without the login key."""
+    where to approve it. `ui_url` is the web UI's Signals page, without the login key."""
     notice = ticket_notice(item, buttons=False)
     live = is_live_ref(item.intent.account_ref)
-    where = f"the web UI inbox ({ui_url})" if ui_url else "the web UI inbox (`opentrader ui`)"
+    where = f"Signals in the web UI ({ui_url})" if ui_url else "Signals in the web UI"
     how = (
         ""
         if live  # the body already says how, with the Real money box
-        else f"\nApprove or decline it in {where}, or with `opentrader inbox`."
+        else f"\nApprove, change or reject it in {where}, or with `opentrader inbox`."
     )
-    title = f"Ticket {item.ticket_id} waiting" + (" (live, real money)" if live else "")
-    return Notification(title, notice.body + how, "action", link=ui_url)
+    return Notification(notice.title, notice.body + how, "action", link=ui_url)
 
 
 def drifted(queued: Decimal | None, now: Decimal | None) -> str | None:
@@ -151,7 +189,12 @@ class Approvals:
         for item in self.inbox.pending(now):
             if item.ticket_id in sent or self._failed.get(item.ticket_id, 0) >= SEND_TRIES:
                 continue
-            result = self.notifier.send(ticket_notice(item, self.buttons))
+            message = headed(
+                ticket_notice(item, self.buttons),
+                self.journal.strategy,
+                is_live_ref(item.intent.account_ref),
+            )
+            result = self.notifier.send(message)
             if result.ok:
                 self.journal.record(
                     "notice_sent",
@@ -202,6 +245,7 @@ class Approvals:
             self.notifier.answer(reply, "Approvals from the chat are off; use the terminal.")
             return None
         action, _, ticket_id = reply.value.partition(":")
+        action = "decline" if action == "reject" else action  # Decline before Reject
         # read now, not at the start of the pass: an earlier tap in this batch may have placed it
         item = self.inbox.get(ticket_id, self._clock())
         if action not in ("approve", "decline") or item is None:
@@ -214,7 +258,7 @@ class Approvals:
         by = f"{self.ref}:{reply.sender_id}"
         if action == "decline":
             declined = self.inbox.decline(ticket_id, by)
-            text = "Declined." if declined else "Nothing done: it is being placed elsewhere."
+            text = "Rejected." if declined else "Nothing done: it is being placed elsewhere."
         else:
             text = self.place(item, by)
         fresh = self.inbox.get(ticket_id, self._clock())
@@ -250,6 +294,7 @@ def morning_brief(
     positions: Sequence[Position] = (),
     quotes: dict[str, Quote] | None = None,
     halted: bool = False,
+    account_ref: str | None = None,
 ) -> Notification:
     """The day ahead in one message: the market, the account, what waits for the user, and
     how the last day and month went. Facts from the broker and the journal only, no model."""
@@ -298,15 +343,15 @@ def morning_brief(
         lines.append(f"\nWaiting for you ({len(waiting)}):")
         for item in waiting:
             i = item.intent
-            live = " (live, real money)" if is_live_ref(i.account_ref) else ""
+            money = " (live, real money)" if is_live_ref(i.account_ref) else ""
             lines.append(
                 f"  {item.ticket_id} {i.side.value.upper()} {i.quantity.normalize():f} "
-                f"{i.instrument.symbol} from {item.origin}{live}"
+                f"{i.instrument.symbol} from {item.origin}{money}"
             )
         if any(is_live_ref(item.intent.account_ref) for item in waiting):
             lines.append(BRIEF_LIVE_NOTE)
     else:
-        lines.append("\nNothing waiting in the inbox.")
+        lines.append("\nNothing waiting for you in Signals.")
 
     since = now - timedelta(days=1)
     signals = journal.count("signal", since=since)
@@ -328,4 +373,8 @@ def morning_brief(
     else:
         lines.append("Last 30 days: no closed trades.")
     title = f"Morning brief, {local.strftime('%a %d %b')}"
-    return Notification(title, "\n".join(lines))
+    # the strategy's own account says LIVE even when the broker couldn't be opened
+    live = is_live_ref(account_ref or "") or (
+        account is not None and is_live_ref(account.account_ref)
+    )
+    return headed(Notification(title, "\n".join(lines)), scoped(journal).strategy, live)
