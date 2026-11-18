@@ -312,11 +312,11 @@ class _JournalFilter:
         if newer is None and older is None:
             return ""
         links = [
-            f'<a href="/journal?{self.query(newer=str(newer))}" rel="prev">&larr; Newer</a>'
+            f'<a href="/trades?{self.query(newer=str(newer))}" rel="prev">&larr; Newer</a>'
             if newer is not None
             else '<span class="muted">&larr; Newer</span>',
-            f'<a href="/journal?{self.query()}">Newest</a>' if newer is not None else "",
-            f'<a href="/journal?{self.query(older=str(older))}" rel="next">Older &rarr;</a>'
+            f'<a href="/trades?{self.query()}">Newest</a>' if newer is not None else "",
+            f'<a href="/trades?{self.query(older=str(older))}" rel="next">Older &rarr;</a>'
             if older is not None
             else '<span class="muted">Older &rarr;</span>',
         ]
@@ -331,9 +331,9 @@ class _JournalFilter:
             for k in self.kinds
         )
         checked = " checked" if self.everything else ""
-        clear = ' <a href="/journal">Clear</a>' if self.active or self.everything else ""
+        clear = ' <a href="/trades">Clear</a>' if self.active or self.everything else ""
         return (
-            '<form method="get" action="/journal" class="filters">'
+            '<form method="get" action="/trades" class="filters">'
             f'<label>Kind <select name="kind">{options}</select></label>'
             f'<label>Symbol <input name="symbol" value="{escape(self.symbol or "")}" '
             'maxlength="20" placeholder="any" autocomplete="off"></label>'
@@ -359,7 +359,7 @@ class Response:
 
 def _link_ticket(ticket_id: str | None) -> str:
     t = escape(ticket_id or "")
-    return f'<a href="/journal?ticket={quote(ticket_id or "")}">{t}</a>'
+    return f'<a href="/trades?ticket={quote(ticket_id or "")}">{t}</a>'
 
 
 _EVENT_NAMES = {

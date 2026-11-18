@@ -103,7 +103,7 @@ class SignalPages(AppBase):
 
     def _activity(self, query: dict[str, str]) -> tuple[str, str]:
         if self.runner is None:
-            return "Activity", (
+            return "Sources and loop", (
                 '<div class="empty">The signal loop is off in this UI (--no-signals). Run '
                 "<code>opentrader run</code> in a terminal to turn signals into inbox tickets. "
                 f"{_ORDERS_ELSEWHERE}</div>"
@@ -151,14 +151,17 @@ class SignalPages(AppBase):
             )
         if not state.lines:
             # nothing logged yet: what this page is for
-            return "Activity", head + (
+            return "Sources and loop", head + (
                 '<div class="empty">This is the signal loop\'s log: each pass reads your signal '
                 "sources and puts the agent's orders in the inbox. Nothing logged yet. "
                 f"{_ORDERS_ELSEWHERE}</div>"
             ) + hint
         lines = "\n".join(state.lines[-200:])
         zone = '<p class="muted">Times below are New York time.</p>'
-        return "Activity", head + hint + zone + f'<pre class="console">{escape(lines)}</pre>'
+        return (
+            "Sources and loop",
+            head + hint + zone + f'<pre class="console">{escape(lines)}</pre>',
+        )
 
     def _inbox(self, query: dict[str, str]) -> tuple[str, str]:
         now = datetime.now(UTC)
@@ -202,7 +205,7 @@ class SignalPages(AppBase):
                     ],
                 )
             )
-        return "Inbox", "\n".join(parts)
+        return "Waiting for you", "\n".join(parts)
 
     def _ticket_card(self, item: InboxItem, now: datetime) -> str:
         """An inbox ticket as the chat shows tickets: price, cost, what it risks (also as a
@@ -308,7 +311,7 @@ class SignalPages(AppBase):
             if rows
             else _NO_SIGNALS
         )
-        return "Signals", form + "<h2>Recent signals</h2>" + table
+        return "All signals", form + "<h2>Recent signals</h2>" + table
 
     def _chats(self, query: dict[str, str]) -> tuple[str, str]:
         if self.chat is None:

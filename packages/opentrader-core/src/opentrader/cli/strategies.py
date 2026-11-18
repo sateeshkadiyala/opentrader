@@ -29,7 +29,7 @@ from ..core.paths import (
     strategy_home,
     strategy_names,
 )
-from ..firstrun import FILLED, SETTING_ENV, load_settings
+from ..firstrun import FILLED, SETTING_ENV, settings_of
 from ..plugins.desk import DeskFileError, desk_lock, read_desk, write_desk
 from ..triggers.config import AutomationConfig
 from .common import DEFAULT_BROKER
@@ -74,10 +74,9 @@ def working_on(name: str) -> Iterator[None]:
         FILLED.update(filled)
 
 
-def _summary(name: str) -> dict[str, str]:
+def summary(name: str) -> dict[str, str]:
     """A strategy's account, playbook and kit, as its settings say."""
-    with working_on(name):
-        settings = load_settings()
+    settings = settings_of(name)
     out = {}
     for key in ("broker", "playbook", "kit"):
         value = settings.get(key)
@@ -99,7 +98,7 @@ def _jobs(name: str) -> AutomationConfig | None:
 def list_strategies() -> int:
     current = strategy()
     for name in strategy_names():
-        info = _summary(name)
+        info = summary(name)
         mark = "*" if name == current else " "
         parts = [f"account {info['broker']}"]
         if info["playbook"]:
@@ -115,7 +114,7 @@ def list_strategies() -> int:
 
 def show_strategy(name: str) -> int:
     folder = strategy_home(name)
-    info = _summary(name)
+    info = summary(name)
     print(f"{name}{' (the one commands work on)' if name == strategy() else ''}")
     print(f"  folder:   {folder}")
     print(f"  account:  {info['broker']}")

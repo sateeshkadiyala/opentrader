@@ -71,10 +71,18 @@ def key_user(provider: str) -> str:
 def load_settings(path: Path | None = None) -> dict[str, Any]:
     """The settings in force: the shared ones, with this strategy's kit, broker and
     playbook from its own file (or just the file at `path`)."""
-    if path is not None or strategy() == MAIN:
-        return _read_settings(path or settings_path())
+    if path is not None:
+        return _read_settings(path)
+    return settings_of(strategy())
+
+
+def settings_of(name: str) -> dict[str, Any]:
+    """Strategy `name`'s settings in force, read from its files alone (the environment
+    doesn't pick it), so a page can show every strategy's while it works on one."""
+    if name == MAIN:
+        return _read_settings(settings_path())
     shared = _read_settings(settings_path())
-    own = _read_settings(strategy_settings_path())
+    own = _read_settings(strategy_home(name) / SETTINGS_FILE)
     mine = {k: v for k, v in own.items() if k not in SHARED_SETTINGS}
     return {k: v for k, v in shared.items() if k not in STRATEGY_SETTINGS} | mine
 

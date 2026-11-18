@@ -731,7 +731,7 @@ def test_the_report_groups_results_by_team(tmp_path, capsys):
         key="k3y",
         port=8700,
     )
-    page = get(web, "/report?days=0").body
+    page = get(web, "/results?days=0").body
     assert "<h2>By team</h2>" in page and "swing-team" in page
 
     from opentrader.journal import results_tools, trade_results
@@ -890,7 +890,7 @@ def test_the_web_chat_folds_consults_into_cards(monkeypatch, tmp_path, isolated_
     assert "Tools: get_account, get_positions · fake:lead · " in card
     assert "ask_risk(" not in page  # the card stands in for the tool line
     assert [e.payload["role"] for e in journal.events(kind="team_consult")] == ["risk"]
-    assert "asked the risk on fake:lead (test-team team)" in get(web, "/journal").body
+    assert "asked the risk on fake:lead (test-team team)" in get(web, "/trades").body
 
     # the picker: another team, or none; an unknown one is refused
     resp = post(web, "/chat/settings", "model=&playbook=&team=nope")

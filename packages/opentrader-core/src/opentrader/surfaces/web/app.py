@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from html import escape
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ...governance.live import is_live_ref
 from ...journal.challenges import stop_challenge
@@ -36,6 +36,7 @@ from .common import (
     _same,
 )
 from .desk import DeskPages
+from .frame import MOVED, StrategyCard, status_line, subtabs
 from .html import (
     _HALTED,
     _HTML_OPEN,
@@ -307,9 +308,9 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             "/start": self._start_page,
             "/inbox": self._inbox,
             "/signals": self._signals,
-            "/journal": self._journal,
-            "/report": self._report,
-            "/report/challenges": self._challenges,
+            "/trades": self._journal,
+            "/results": self._report,
+            "/results/challenges": self._challenges,
             "/risk": self._risk,
             "/symbol": self._symbol,
             "/activity": self._activity,
@@ -367,6 +368,9 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             ]
             n = len(pending) + len(self.open_reviews(now))
             return Response(200, json.dumps({"n": n, "tickets": tickets}), (), "application/json")
+        if path in MOVED:  # an old address: the same page under its new one
+            kept = urlencode({k: v for k, v in query.items() if not k.startswith("_")})
+            return Response(301, "", (("Location", MOVED[path] + ("?" + kept if kept else "")),))
         page = self._pages().get(path)
         if page is None:
             return Response(404, _page("Not found", _NO_PAGE))
@@ -394,14 +398,33 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
                 self.playbooks,
                 _chat_items(chats, self.chat, here, sheet=True) + _more_chats(older, len(chats)),
                 self.teams,
+                strategy=self._strategy_title(),
             )
         live = path in ("/", "/inbox", "/activity", "/settings/mcp")
         loop = self.runner.state() if self.runner is not None else None
         mode = self.broker_mode() if self.broker_mode is not None else None
         side = _side(
-            path, waiting, halted, chats, self.chat, here, loop, mode, older, query["_theme"]
+            path,
+            waiting,
+            halted,
+            chats,
+            self.chat,
+            here,
+            loop,
+            mode,
+            older,
+            query["_theme"],
+            self.strategies,
         )
-        return Response(200, _page(title, html, side=side, chat=chat, live=live, waiting=waiting))
+        top = status_line(self.calendar.session(datetime.now(UTC)), loop, halted, here)
+        top += subtabs(path)
+        whole = _page(title, html, side=side, chat=chat, live=live, waiting=waiting, top=top)
+        return Response(200, whole)
+
+    def _strategy_title(self) -> str:
+        if self.strategies is None:
+            return ""
+        return StrategyCard(self.strategies.current(), "").title
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
         if path in ("/inbox/approve", "/inbox/decline"):
@@ -437,12 +460,22 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             self.halt_path.parent.mkdir(parents=True, exist_ok=True)
             self.halt_path.touch()
             self.journal.record("halted", {"by": "web:local"})
-            return _back("/", "Trading halted: every new order is blocked.")
+            back = self._safe_back(form.get("back", "/"))
+            return _back(back, "Trading stopped: every new order, in every strategy, is blocked.")
         if path == "/resume":
             if self.halt_path.exists():
                 self.halt_path.unlink()
                 self.journal.record("resumed", {"by": "web:local"})
-            return _back("/", "Trading resumed.")
+            return _back(self._safe_back(form.get("back", "/")), "Trading resumed.")
+        if path == "/strategy/use":
+            back = self._safe_back(form.get("back", "/"))
+            if self.strategies is None or self.strategies.switch is None:
+                return _back(back, "This UI can't switch strategies.")
+            name = form.get("name", "")[:40]
+            why = self.strategies.switch(name)
+            if why:
+                return _back(back, f"Still on {self._strategy_title()}: {why}")
+            return _back(back, f"Now on {StrategyCard(name, '').title}.")
         if path == "/marketplace/desk":
             return _back(*self._post_desk(form))
         if path == "/marketplace/automation":
@@ -462,8 +495,8 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             try:
                 stop_challenge(self.journal, form.get("name", "")[:60], datetime.now(UTC))
             except ValueError as exc:
-                return _back("/report/challenges", str(exc).capitalize() + ".")
-            return _back("/report/challenges", "Challenge stopped. It's scored as it stood.")
+                return _back("/results/challenges", str(exc).capitalize() + ".")
+            return _back("/results/challenges", "Challenge stopped. It's scored as it stood.")
         if path == "/signals/new":
             return self._new_signal(form)
         if path == "/signals/retry":

@@ -192,10 +192,11 @@ class WebServer:
         (see `remote.server_plan`), over TLS when `tls` is given. Or on the unix socket
         `unix` instead (a hosted customer's UI, see `remote.InstanceAuth`): made 0600, in a
         folder that should be its user's alone."""
-        self.app = app
+        self.app = app  # `opentrader ui` puts another strategy's app here when it switches
         self.tls = tls
         self.unix = unix
         paced = app.remote is not None
+        owner = self
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 30
@@ -229,7 +230,7 @@ class WebServer:
                 # a unix socket's peer has no address
                 peer = self.client_address[0] if isinstance(self.client_address, tuple) else ""
                 try:
-                    resp = app.handle(method, self.path, headers, body, peer)
+                    resp = owner.app.handle(method, self.path, headers, body, peer)
                 except Exception as exc:  # show it, don't drop the connection
                     if paced:  # a remote browser gets no internals; the server's log does
                         ref = secrets.token_hex(4)

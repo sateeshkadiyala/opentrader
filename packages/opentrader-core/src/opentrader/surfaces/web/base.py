@@ -46,6 +46,7 @@ from .common import (
     _order_sentence,
     _when,
 )
+from .frame import MOVED, Strategies
 from .parts import _table
 
 
@@ -87,6 +88,7 @@ class AppBase:
         connectors: ConnectorsPanel | None = None,
         market: MarketPanel | None = None,
         kits: KitPanel | None = None,
+        strategies: Strategies | None = None,
         key: str | None = None,
         port: int = 0,
         remote: RemoteAuth | None = None,
@@ -124,6 +126,7 @@ class AppBase:
         self.connectors = connectors  # the Connectors page and its sign-ins; None: off here
         self.market = market  # the Marketplace; None: off here
         self.kits = kits  # starter kits on Get started; None: off here
+        self.strategies = strategies  # the switcher's strategies; None: no switcher
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._drafts_lock = threading.Lock()  # pages and actions read and change them side by side
         self._doctor_lock = threading.Lock()
@@ -150,6 +153,8 @@ class AppBase:
     def _safe_back(self, back: str) -> str:
         """Where a form returns to: one of our pages, never another site."""
         url = urlsplit(back or "/")
+        if url.path in MOVED and not (url.scheme or url.netloc):
+            url = url._replace(path=MOVED[url.path])
         if url.scheme or url.netloc or url.path not in self._pages():
             return "/"
         symbol = parse_qs(url.query).get("s", [""])[-1]

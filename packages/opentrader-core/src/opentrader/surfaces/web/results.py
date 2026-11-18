@@ -89,11 +89,11 @@ class ResultPages(AppBase):
         if ticket:
             events = self.journal.events(ticket_id=ticket[:40])
             head = (
-                f'<p>Everything for ticket {escape(ticket)}. <a href="/journal">All events</a></p>'
+                f'<p>Everything for ticket {escape(ticket)}. <a href="/trades">All events</a></p>'
             )
             if not events:
-                return "Journal", head + _empty(f"Nothing recorded for ticket {ticket}.")
-            return "Journal", head + self._event_table(events)
+                return "Trades", head + _empty(f"Nothing recorded for ticket {ticket}.")
+            return "Trades", head + self._event_table(events)
         f = _JournalFilter.read(query, self.journal.kinds())
         # dates become id bounds (events are recorded in time order), so every page is a
         # walk down the primary key, or the symbol index, however long the journal is
@@ -136,10 +136,10 @@ class ResultPages(AppBase):
                     "up here as they happen."
                 )
             )
-            return "Journal", "\n".join(parts)
+            return "Trades", "\n".join(parts)
         pager = f.pager(events[0].id if more_newer else None, events[-1].id if more_older else None)
         parts += [pager, self._event_table(events), pager]
-        return "Journal", "\n".join(p for p in parts if p)
+        return "Trades", "\n".join(p for p in parts if p)
 
     def _report(self, query: dict[str, str]) -> tuple[str, str]:
         days = REPORT_DAYS.get(query.get("days", "30").strip().lower(), 30)
@@ -153,12 +153,12 @@ class ResultPages(AppBase):
         choices = " · ".join(
             f'<strong class="chosen" aria-current="page">{name}</strong>'
             if n == days
-            else f'<a href="/report?days={n}">{name}</a>'
+            else f'<a href="/results?days={n}">{name}</a>'
             for n, name in ((7, "7 days"), (30, "30 days"), (0, "all time"))
         )
         parts = [
             f'<p class="windows">Results for {window}. {choices}'
-            ' · <a href="/report/challenges">Challenges</a></p>'
+            ' · <a href="/results/challenges">Challenges</a></p>'
         ]
         reviewed = review_summary(self.journal, results, since=since).describe().capitalize()
         if reviewed:
@@ -329,7 +329,7 @@ class ResultPages(AppBase):
 equity now.</p>"""
 
     def _start_challenge(self, form: dict[str, str]) -> Response:
-        back = "/report/challenges"
+        back = "/results/challenges"
         if (self.broker_mode() if self.broker_mode is not None else None) != "paper":
             return _back(back, "Challenges run on a paper account only.")
         snap = self.snapshot()

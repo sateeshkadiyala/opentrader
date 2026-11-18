@@ -144,9 +144,7 @@ def page(app, path):
 
 def test_the_marketplace_lists_plugins_by_section(tmp_path, monkeypatch):
     html = page(web(tmp_path, monkeypatch), "/marketplace")
-    assert (
-        '<a href="/marketplace" class="here"' in html or 'href="/marketplace" class="here"' in html
-    )
+    assert 'href="/marketplace" class="foot here"' in html
     assert "On this desk" in html and ">Brokers</h2>" in html
     assert html.index("Alpaca") < html.index(">Brokers</h2>")  # in use comes first
     assert html.count('href="/marketplace/plugin?id=telegram"') == 1
@@ -176,7 +174,7 @@ def test_a_plugin_page_says_what_it_can_do_and_how_to_set_it_up(tmp_path, monkey
     assert "<code>opentrader connect alpaca:paper</code>" in html
     assert "Connect with Alpaca" in html  # this desk's account, signed in from here
     assert "The opentrader-alpaca package" in html and "https://docs.alpaca.markets/" in html
-    assert 'href="/marketplace" class="here"' in html  # the nav still says Marketplace
+    assert 'href="/marketplace" class="foot here"' in html  # the nav still says Marketplace
 
 
 def test_a_bundle_page_points_at_where_its_parts_are_used(tmp_path, monkeypatch):
