@@ -23,7 +23,7 @@ from .parts import _RESUME_ASK, _back_field
 # Each tab: its address, its name, and the pages that belong to it.
 TABS = (
     ("/", "Home", ("/", "/start")),
-    ("/signals", "Signals", ("/signals", "/inbox", "/activity")),
+    ("/signals", "Signals", ("/signals", "/activity")),
     ("/trades", "Trades", ("/trades", "/symbol")),
     ("/results", "Results", ("/results", "/results/challenges", "/backtest")),
 )
@@ -32,8 +32,7 @@ FOOT = (("/marketplace", "Marketplace"), ("/settings", "Settings"))
 # The pages inside a tab, shown as a row of links under the status line.
 SUBTABS = {
     "Signals": (
-        ("/inbox", "Waiting for you"),
-        ("/signals", "All signals"),
+        ("/signals", "Signals"),
         ("/activity", "Sources and loop"),
     ),
     "Results": (
@@ -44,7 +43,12 @@ SUBTABS = {
 }
 
 # Addresses that moved: they still work, and send the browser on.
-MOVED = {"/journal": "/trades", "/report": "/results", "/report/challenges": "/results/challenges"}
+MOVED = {
+    "/inbox": "/signals",  # the inbox is the top of Signals now
+    "/journal": "/trades",
+    "/report": "/results",
+    "/report/challenges": "/results/challenges",
+}
 
 # A paper strategy's colour, picked by its name so it stays the same. Live is always red.
 COLOURS = ("#0f6e66", "#6d3fc4", "#2f5bd6", "#a15c07", "#1e7b45", "#9b2c6f")

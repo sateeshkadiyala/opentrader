@@ -492,12 +492,13 @@ def test_expiries_alert_once_and_their_fills_dont():
     tools["propose_option_order"](C190, "buy", 1, 2.55)
     tools["propose_option_order"](P180, "sell", 1, 2.95)
     box.run_once()
-    assert [n.title for n in b.sent] == [f"Filled: {C190}", f"Filled: {P180}"]
+    paper = "Main · PAPER · Filled"
+    assert [n.title for n in b.sent] == [f"{paper}: {C190}", f"{paper}: {P180}"]
     expire(broker, data, clock, 195)
     gate.sync()
     box.run_once()
     box.run_once()
-    assert [n.title for n in a.sent] == [
+    assert [n.title.removeprefix("Main · PAPER · ") for n in a.sent] == [
         "AAPL 190 call exercised",
         "AAPL 180 put expired worthless",
         "Check the stops on AAPL",  # the 100 shares the exercise bought have none

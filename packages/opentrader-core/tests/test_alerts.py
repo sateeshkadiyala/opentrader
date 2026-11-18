@@ -28,6 +28,16 @@ NASTY = (
 )
 
 
+PAPER = "Main · PAPER · "  # how every alert starts, from the main strategy on paper
+TICKET = "Buy 10 AAPL, about $1,000. Approve?"  # a ticket's title asks the question
+
+
+def titles(sent):
+    """The titles sent, each checked to start with the strategy and PAPER, without that."""
+    assert all(n.title.startswith(PAPER) for n in sent), [n.title for n in sent]
+    return [n.title.removeprefix(PAPER) for n in sent]
+
+
 class Clock:
     def __init__(self, now=NOW):
         self.now = now
@@ -234,23 +244,45 @@ def test_ticket_alerts_say_where_to_approve_and_carry_no_key():
     journal = Journal(clock=Clock())
     add_ticket(journal, rationale=NASTY)
     [item] = Inbox(journal).pending(NOW)
-    note = ticket_alert(item, "http://127.0.0.1:8700/inbox")
-    assert note.title == "Ticket t-1 waiting" and note.actions == ()
-    assert "web UI inbox (http://127.0.0.1:8700/inbox)" in note.body
-    assert "`opentrader inbox`" in note.body and note.link == "http://127.0.0.1:8700/inbox"
+    note = ticket_alert(item, "http://127.0.0.1:8700/signals")
+    assert note.title == TICKET and note.actions == ()
+    where = "Approve, change or reject it in Signals in the web UI (http://127.0.0.1:8700/signals)"
+    assert where in note.body
+    assert "`opentrader inbox`" in note.body and note.link == "http://127.0.0.1:8700/signals"
     assert "key" not in note.link and "login" not in note.link
-    assert "`opentrader ui`" in ticket_alert(item).body and ticket_alert(item).link is None
+    assert (
+        "in Signals in the web UI," in ticket_alert(item).body and ticket_alert(item).link is None
+    )
 
 
 def test_a_live_ticket_says_it_needs_the_real_money_box():
     journal = Journal(clock=Clock())
     add_ticket(journal, "t-live", account="alpaca:live")
     [item] = Inbox(journal).pending(NOW)
-    note = ticket_alert(item, "http://127.0.0.1:8700/inbox")
-    assert note.title == "Ticket t-live waiting (live, real money)"
+    note = ticket_alert(item, "http://127.0.0.1:8700/signals")
+    assert note.title == TICKET  # the strategy and LIVE go before it when it is sent
     assert "Real money: this is a live order." in note.body
     assert "`opentrader inbox approve t-live`" in note.body
     assert "web UI with the Real money box ticked" in note.body
+
+
+def test_every_alert_starts_with_the_strategy_and_paper_or_live():
+    box, journal, (n,) = outbox(Notify("slack:a"))
+    add_ticket(journal, "t-live", account="alpaca:live")
+    box.run_once()
+    assert [x.title for x in n.sent] == [f"Main · LIVE · REAL MONEY · {TICKET}"]
+    # a live strategy says LIVE on everything, a fill on paper too; another strategy, its name
+    swing = Journal(clock=Clock(), strategy="swing")
+    box = Outbox(
+        swing,
+        Inbox(swing),
+        [(Notify("slack:b", alerts=frozenset({"fills"})), n)],
+        clock=swing.clock,
+        account_ref="alpaca:live",
+    )
+    add_fill(swing, "o-buy", side=Side.BUY)
+    box.run_once()
+    assert n.sent[-1].title == "Swing · LIVE · REAL MONEY · Filled: AAPL"
 
 
 # -- routing ---------------------------------------------------------------------------
@@ -279,14 +311,14 @@ def test_each_kind_reaches_the_destinations_that_ask_for_it(tmp_path):
     journal.record("job_run", {"job": "review", "tickets": [], "error": "broker down"})
     halt.touch()
     box.run_once()
-    assert [n.title for n in a.sent] == ["Ticket t-1 waiting"]
-    assert [n.title for n in b.sent] == [
+    assert titles(a.sent) == [TICKET]
+    assert titles(b.sent) == [
         "Filled: AAPL",
         "Stop-loss filled: AAPL",
         "Take-profit filled: AAPL",
     ]
     assert "Bought 10 AAPL at 95.5" in b.sent[0].body
-    assert [n.title for n in c.sent] == [
+    assert titles(c.sent) == [
         "Daily loss limit hit on paper:main",
         "Signal s9 failed",
         "Job review failed",
@@ -297,7 +329,7 @@ def test_each_kind_reaches_the_destinations_that_ask_for_it(tmp_path):
     assert (len(a.sent), len(b.sent), len(c.sent)) == (1, 3, 4)  # each once
     halt.unlink()
     box.run_once()
-    assert c.sent[-1].title == "Trading resumed"
+    assert titles(c.sent[-1:]) == ["Trading resumed"]
     sent = journal.events(kind="notify_sent")
     assert {(e.payload["kind"], e.payload["ref"]) for e in sent} >= {
         ("tickets", "slack:a"),
@@ -346,7 +378,7 @@ def test_a_failing_source_alerts_once_until_it_reads_again():
     for _ in range(3):
         box.saw(down)
         box.run_once()
-    assert [x.title for x in n.sent] == ["Can't read telegram:main"]
+    assert titles(n.sent) == ["Can't read telegram:main"]
     assert "abcdefghijklmnopq" not in n.sent[0].body and "[hidden]" in n.sent[0].body
     box.saw([])
     box.saw(down)
@@ -357,8 +389,8 @@ def test_a_failing_source_alerts_once_until_it_reads_again():
 def test_the_loop_stopping_is_sent_at_once():
     box, journal, (n, quiet) = outbox(Notify("slack:a"), Notify("slack:b", alerts=frozenset()))
     lines = box.loop_failed("KeyError: 'x'")
-    assert [x.title for x in n.sent] == ["The signal loop stopped"] and quiet.sent == []
-    assert lines == ["slack:a: sent The signal loop stopped"]
+    assert titles(n.sent) == ["The signal loop stopped"] and quiet.sent == []
+    assert lines == ["slack:a: sent Main · PAPER · The signal loop stopped"]
 
 
 # -- limits and failures ------------------------------------------------------------------
@@ -371,9 +403,9 @@ def test_a_burst_of_fills_is_capped_and_the_rest_combined():
         add_fill(journal, f"o-{i}", side=Side.BUY)
     box.run_once()
     assert len(n.sent) == 6
-    assert [x.title for x in n.sent[:5]] == ["Filled: AAPL"] * 5
+    assert titles(n.sent[:5]) == ["Filled: AAPL"] * 5
     digest = n.sent[5]
-    assert digest.title == "15 alerts" and digest.body.count("- Filled: AAPL") == 12
+    assert digest.title == f"{PAPER}15 alerts" and digest.body.count("- Filled: AAPL") == 12
     assert "and 3 more" in digest.body
     add_fill(journal, "o-late", side=Side.BUY)
     box.run_once()
@@ -466,7 +498,7 @@ def test_alerts_still_waiting_are_sent_after_a_restart(tmp_path):
     clock.now += timedelta(minutes=2)
     again, _, (m,) = outbox(dest, clock=clock, halt_path=halt, journal=journal)
     again.run_once()
-    assert sorted(x.title for x in m.sent) == ["Filled: AAPL", "Filled: AAPL", "Trading halted"]
+    assert sorted(titles(m.sent)) == ["Filled: AAPL", "Filled: AAPL", "Trading halted"]
     [failed] = journal.events(kind="notify_failed")
     retried = [e for e in journal.events(kind="notify_sent") if e.payload["key"] == "o-1"]
     assert failed.payload["tries"] == 1 and len(retried) == 1
@@ -499,12 +531,12 @@ def test_halting_and_resuming_between_passes_both_alert(tmp_path):
     journal.record("halted", {"by": "web:local"})  # the web UI's Halt, then Resume
     journal.record("resumed", {"by": "web:local"})
     box.run_once()
-    assert [x.title for x in n.sent] == ["Trading halted", "Trading resumed"]
+    assert titles(n.sent) == ["Trading halted", "Trading resumed"]
     halt.touch()  # by hand, or `opentrader halt`: the file alone still alerts, once
     box.run_once()
     journal.record("halted", {"by": "web:local"})  # the journal catching up says nothing new
     box.run_once()
-    assert [x.title for x in n.sent][2:] == ["Trading halted"]
+    assert titles(n.sent)[2:] == ["Trading halted"]
 
 
 def test_a_signal_that_fails_again_after_retry_alerts_again():
@@ -514,7 +546,7 @@ def test_a_signal_that_fails_again_after_retry_alerts_again():
     box.run_once()
     journal.record("signal_handled", failed)  # Retry from the web UI, and down again
     box.run_once()
-    assert [x.title for x in n.sent] == ["Signal s9 failed", "Signal s9 failed"]
+    assert titles(n.sent) == ["Signal s9 failed", "Signal s9 failed"]
 
 
 def test_two_destinations_with_one_ref_each_get_their_own():
@@ -538,19 +570,21 @@ def test_two_destinations_with_one_ref_each_get_their_own():
     again, _, (a2, b2) = outbox(me, partner, clock=clock, journal=journal)
     again.run_once()
     again.briefs(MarketCalendar(), build)
-    assert [x.title for x in a.sent] == ["Filled: AAPL", "Morning brief"] and a2.sent == []
-    assert [x.title for x in b2.sent] == ["Filled: AAPL", "Morning brief"]
+    assert titles(a.sent) == ["Filled: AAPL", "Morning brief"] and a2.sent == []
+    assert titles(b2.sent) == ["Filled: AAPL", "Morning brief"]
 
 
 def test_a_combined_message_says_where_to_approve_and_flags_live_tickets():
     box, journal, (n,) = outbox(
-        Notify("slack:a"), ui_url="http://127.0.0.1:8700/inbox", per_minute=1
+        Notify("slack:a"), ui_url="http://127.0.0.1:8700/signals", per_minute=1
     )
     add_ticket(journal, "t-1")
     add_ticket(journal, "t-2", account="alpaca:live")
     box.run_once()
     [digest] = n.sent
-    assert digest.title == "2 alerts" and digest.link == "http://127.0.0.1:8700/inbox"
+    # one live ticket among them: the whole message says LIVE
+    assert digest.title == "Main · LIVE · REAL MONEY · 2 alerts"
+    assert digest.link == "http://127.0.0.1:8700/signals"
     assert "Live tickets (real money) need approval in the terminal" in digest.body
 
 
@@ -573,7 +607,7 @@ def test_briefs_go_to_each_destination_with_a_brief():
 
     nb.down = True
     lines = box.briefs(MarketCalendar(), build)
-    assert len(built) == 1 and [x.title for x in na.sent] == ["Morning brief, Thu 15 Oct"]
+    assert len(built) == 1 and titles(na.sent) == ["Morning brief, Thu 15 Oct"]
     assert nb.sent == [] and nc.sent == []
     assert lines == [
         "morning brief to slack:a: sent",

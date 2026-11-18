@@ -28,7 +28,8 @@ from ..journal import Journal, JournalEvent, scoped
 
 DEFAULT_TTL = timedelta(hours=2)
 CLAIM_TTL = timedelta(minutes=15)  # a claim left by a process that died stops counting
-Status = Literal["pending", "approved", "declined", "expired"]
+# changed: the user changed it, and the changed order waits as a new ticket (see `change`)
+Status = Literal["pending", "approved", "declined", "expired", "changed"]
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class InboxItem:
     ref_price: Decimal | None = None  # the market price when it was queued, for drift checks
     review: Review | None = None  # the reviewer's verdict when it was queued
     team: str | None = None  # the team whose lead proposed it
+    by: str = ""  # who approved, declined or changed it
 
 
 class Inbox:
@@ -62,11 +64,12 @@ class Inbox:
         # events added since the last one: the web UI asks on every page.
         self._read_lock = threading.Lock()
         self._added: list[InboxItem] = []
-        self._resolved: dict[str, tuple[Status, str]] = {}
+        self._resolved: dict[str, tuple[Status, str, str]] = {}
         self._seen_added = 0
         self._seen_resolved = 0
 
-    def add(self, ticket: Ticket) -> None:
+    def add(self, ticket: Ticket, expires_at: datetime | None = None) -> None:
+        """Put a ticket in the inbox until `expires_at` (by default, its ttl from now)."""
         payload: dict[str, Any] = {
             "intent": ticket.intent,
             "origin": ticket.intent.source,
@@ -74,7 +77,7 @@ class Inbox:
             "est_price": ticket.est_price,
             "est_notional": ticket.est_notional,
             "ref_price": ticket.ref_price,
-            "expires_at": ticket.created_at + self.ttl,
+            "expires_at": expires_at or ticket.created_at + self.ttl,
             "review": ticket.review.to_payload() if ticket.review is not None else None,
         }
         if ticket.team:
@@ -141,7 +144,8 @@ class Inbox:
         """Every ticket that came through the inbox, oldest first, with its current status."""
         with self._read_lock:
             for e in self.journal.events(kind="inbox_resolved", after=self._seen_resolved):
-                self._resolved[e.ticket_id or ""] = (e.payload["status"], e.payload["note"])
+                p = e.payload
+                self._resolved[e.ticket_id or ""] = (p["status"], p["note"], p.get("by", ""))
                 self._seen_resolved = e.id
             for e in self.journal.events(kind="inbox_added", after=self._seen_added):
                 p = e.payload
@@ -165,8 +169,8 @@ class Inbox:
         out = []
         for item in added:
             if item.ticket_id in resolved:
-                status, note = resolved[item.ticket_id]
-                out.append(replace(item, status=status, note=note))
+                status, note, by = resolved[item.ticket_id]
+                out.append(replace(item, status=status, note=note, by=by))
             elif now >= item.expires_at:
                 out.append(replace(item, status="expired"))
             else:

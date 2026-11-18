@@ -258,7 +258,7 @@ class DeskPages(AppBase):
         waiting = self._waiting(now)
         if waiting:
             parts.append(
-                f'<p class="flash"><a href="/inbox">{_count(waiting, "ticket")} waiting for '
+                f'<p class="flash"><a href="/signals">{_count(waiting, "signal")} waiting for '
                 "you</a></p>"
             )
         month = trade_results(self.journal, since=now - timedelta(days=30)).summary
@@ -696,11 +696,11 @@ class DeskPages(AppBase):
             )
         )
         decide = Step(
-            "Approve or decline it",
+            "Approve or reject it",
             decided,
             "Nothing is placed without you. Each order shows its risk checks first: Approve "
-            'places it on paper, Decline drops it. Tickets from signals wait in the <a href="'
-            '/inbox">Inbox</a>.',
+            'places it on paper, Reject drops it. Orders from signals wait for you in <a href="'
+            '/signals">Signals</a>.',
         )
         return [broker, ai, checks, risk, idea, decide]
 
@@ -877,7 +877,8 @@ class DeskPages(AppBase):
             "<li>Pick a playbook or a team in the chat's model menu: a persona with tighter "
             "limits, or a lead trader with specialists.</li>"
             '<li>Send trade calls from TradingView, Telegram or Discord in <a href="'
-            '/settings/automation">Settings → Signal sources</a>; they wait in the Inbox.</li>'
+            '/settings/automation">Settings → Signal sources</a>; they wait for you in '
+            "Signals.</li>"
             '<li>Test an idea on history in <a href="/backtest">Backtest</a>.</li>'
             '<li>Get alerts and a morning brief in <a href="/settings/notify">Settings → '
             "Notifications</a>.</li></ul>",

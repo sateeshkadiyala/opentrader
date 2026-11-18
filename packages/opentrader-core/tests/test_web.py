@@ -144,11 +144,11 @@ def test_approve_and_decline_from_the_inbox(tmp_path):
     web, journal, placed = app(tmp_path)
     first = queue_ticket(journal)
     second = queue_ticket(journal)
-    page = get(web, "/inbox").body
+    page = get(web, "/signals").body
     assert first in page and INBOX_ORDER in page
     # the chat's ticket card: price, cost, what it risks, and the checks it passed
     assert "<dt>Cost</dt><dd>$1,000.00</dd>" in page and "<dt>At risk</dt><dd>$50.00</dd>" in page
-    assert "risk checks passed" in page and "From signal:s1" in page
+    assert "risk checks passed" in page and "signal:s1 · expires in" in page
     assert "&lt;b&gt;breakout&lt;/b&gt;" in page and "<b>breakout" not in page
     resp = post(web, "/inbox/approve", f"ticket={first}")
     assert resp.status == 303 and placed == [(first, "web:local")]
@@ -157,7 +157,7 @@ def test_approve_and_decline_from_the_inbox(tmp_path):
     assert len(placed) == 1 and "is%20approved" in dict(resp.headers)["Location"]
     post(web, "/inbox/decline", f"ticket={second}")
     assert Inbox(journal).get(second, datetime.now(UTC)).status == "declined"
-    assert "Nothing waiting" in get(web, "/inbox").body
+    assert "Nothing waits for you" in get(web, "/signals").body
     assert (
         "That%20ticket%20isn"
         in dict(post(web, "/inbox/approve", "ticket=t-nope").headers)["Location"]
@@ -206,8 +206,9 @@ def test_every_page_renders(tmp_path):
     ticket = queue_ticket(journal)
     for path in (
         "/",
-        "/inbox",
         "/signals",
+        "/signals?show=all",
+        "/signals?show=skipped",
         "/trades",
         "/trades?all=1",
         "/results?days=7",
@@ -439,7 +440,8 @@ def test_chat_back_link_stays_on_this_site(tmp_path):
     for back in ("https://evil.example/", "//evil.example", "/nope"):
         resp = post(web, "/chat/new", f"back={back}")
         assert dict(resp.headers)["Location"].startswith("/?msg=")
-    assert dict(post(web, "/chat/new", "back=/inbox").headers)["Location"].startswith("/inbox?")
+    # an old address goes where it moved
+    assert dict(post(web, "/chat/new", "back=/inbox").headers)["Location"].startswith("/signals?")
 
 
 # -- markdown, cards and saved chats ----------------------------------------------------------
@@ -896,7 +898,7 @@ def test_a_slow_broker_holds_up_only_its_own_page(tmp_path):
         assert inside.wait(5)
         started = time.monotonic()
         assert get(web, "/chat/log").status == 200
-        assert INBOX_ORDER in get(web, "/inbox").body
+        assert INBOX_ORDER in get(web, "/signals").body
         assert post(web, "/halt", "").status == 303
         assert time.monotonic() - started < 1
     finally:
@@ -949,9 +951,9 @@ def test_the_pill_names_the_broker_mode(monkeypatch, tmp_path):
     web, _, _ = app(tmp_path)
     assert '<span class="pill none"' in get(web, "/").body and "no broker" in get(web, "/").body
     web.broker_mode = lambda: "paper"
-    assert '<span class="pill">PAPER</span>' in get(web, "/inbox").body
+    assert '<span class="pill">PAPER</span>' in get(web, "/signals").body
     web.broker_mode = lambda: "live"
-    assert '<span class="pill live">LIVE</span>' in get(web, "/inbox").body
+    assert '<span class="pill live">LIVE</span>' in get(web, "/signals").body
     # the real UI: from the opened broker, and "no broker" when it can't be opened
     captured = []
     monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
@@ -961,11 +963,11 @@ def test_the_pill_names_the_broker_mode(monkeypatch, tmp_path):
     cli.main(["ui", "--journal", journal, *data])
     real = cli.build_ui(captured[-1], journal)
     real.key, real.port = "k3y", 8700
-    assert '<span class="pill">PAPER</span>' in get(real, "/inbox").body
+    assert '<span class="pill">PAPER</span>' in get(real, "/signals").body
     cli.main(["ui", "--journal", journal, *data, "--broker", "nope"])
     broken = cli.build_ui(captured[-1], journal)
     broken.key, broken.port = "k3y", 8700
-    assert ">no broker</span>" in get(broken, "/inbox").body
+    assert ">no broker</span>" in get(broken, "/signals").body
 
 
 def test_tables_stack_on_a_phone(tmp_path):
@@ -984,10 +986,10 @@ def test_a_halt_shows_on_every_page(tmp_path):
 
     web, _, _ = app(tmp_path)
     web.chat = WebChat(lambda c: None, str)
-    for path in ("/", "/inbox", "/trades", "/risk", "/signals"):
+    for path in ("/", "/trades", "/risk", "/signals"):
         assert "Trading is halted" not in get(web, path).body
     (tmp_path / "HALT").touch()  # set from the CLI or Telegram, not this page
-    for path in ("/", "/inbox", "/trades", "/risk", "/signals"):
+    for path in ("/", "/trades", "/risk", "/signals"):
         assert '<div class="halted" role="alert">' in get(web, path).body, path
     assert __import__("json").loads(get(web, "/chat/log").body)["halted"] is True
     script = get(web, "/app.js").body
@@ -1423,8 +1425,8 @@ def test_a_long_outcome_is_cut_at_a_word_with_the_rest_in_a_tooltip(tmp_path):
     body = get(web, "/signals").body
     from html import escape
 
-    assert f'<span title="{escape(why)}">' in body
-    cut = body.split(f'<span title="{escape(why)}">')[1].split("</span>")[0]
+    assert f'<span title="{escape(why)}.">' in body  # its fate, said as a sentence
+    cut = body.split(f'<span title="{escape(why)}.">')[1].split("</span>")[0]
     assert cut.endswith("…") and len(cut) <= 120 and cut[:-1].split()[-1] in why.split()
 
 
@@ -1451,7 +1453,7 @@ def test_empty_pages_say_so(tmp_path):
     assert "<th>When</th>" not in get(web, "/trades").body
     report = get(web, "/results").body
     assert "No closed trades yet in the last 30 days" in report and "<th>Trades</th>" not in report
-    assert "Nothing waiting" in get(web, "/inbox").body
+    assert "Nothing waits for you" in get(web, "/signals").body
 
 
 def test_results_mark_the_window_and_counts_read_right(tmp_path):
@@ -1530,7 +1532,7 @@ def test_the_chat_is_a_sheet_on_a_phone(tmp_path):
 
     web, _, _ = app(tmp_path)
     web.chat = WebChat(lambda c: None, str)
-    body = get(web, "/inbox").body
+    body = get(web, "/signals").body
     assert '<a href="#chat" class="chat-tab">' in body and 'id="chat"' in body
     assert 'class="chats sheet-chats"' in body and 'action="/chat/send#chat"' in body
     assert 'placeholder="Ask about a stock or a trade"' in body
@@ -1582,7 +1584,7 @@ def test_the_script_rests_while_the_tab_is_hidden_and_takes_one_click(tmp_path):
     assert "if (document.hidden) return;" in script and '"visibilitychange"' in script
     assert "f.dataset.sent" in script and "b.disabled = true" in script
     # pages without the chat still get it, for the notes and the buttons
-    assert '<script src="/app.js"></script>' in get(web, "/inbox").body
+    assert '<script src="/app.js"></script>' in get(web, "/signals").body
 
 
 def test_the_chat_list_reads_a_file_again_only_when_it_changed(tmp_path, monkeypatch):
@@ -1898,7 +1900,7 @@ def test_waiting_tickets_show_in_the_title_and_the_poll(tmp_path):
     assert data["n"] == 1 and data["tickets"][0]["id"] == ticket
     assert "BUY 10 AAPL" in data["tickets"][0]["what"]
     assert get(web, "/inbox/poll", cookie=False).status == 401
-    inbox = get(web, "/inbox").body
+    inbox = get(web, "/signals").body
     assert '<button type="button" class="small" data-notify hidden>' in inbox
     assert "<script>" not in inbox.split("</style>")[1]  # still one script, our own file
 
@@ -2034,14 +2036,14 @@ def test_a_failed_signal_can_be_retried_through_the_loop(tmp_path):
         loop.run_once()
     assert len(runs) == 3 and loop.signals.unhandled() == []
     page = get(web, "/signals").body
-    assert "Failed: ConnectionError: ollama is not running" in page
+    assert "The agent couldn&#x27;t finish it: ConnectionError: ollama is not running." in page
     assert 'action="/signals/retry"' in page and 'name="signal" value="s1"' in page
     resp = post(web, "/signals/retry", "signal=s1")
     assert "Queued buy AAPL again" in location(resp)
     [event] = journal.events(kind="signal_retry")
     assert event.payload["by"] == "web:local" and "retried by web:local" in cli.summarize(event)
     assert [s.signal_id for s in SignalQueue(journal).unhandled()] == ["s1"]
-    assert "waiting for the signal loop (retried)" in get(web, "/signals").body
+    assert "The signal loop hands it to the agent next." in get(web, "/signals").body
     assert "already waiting" in location(post(web, "/signals/retry", "signal=s1"))
     # the loop takes it again, with three fresh tries
     loop.run_once()
@@ -2144,29 +2146,27 @@ def test_the_inbox_lists_the_order_tickets_open_reviews(monkeypatch, tmp_path):
     from datetime import UTC, datetime, timedelta
 
     web, journal = ui(monkeypatch, tmp_path, [], str(tmp_path / "paper.json"))
-    assert "Nothing waiting" in get(web, "/inbox").body
+    assert "Nothing waits for you" in get(web, "/signals").body
     token = review_token(ticket(web, quantity="4", stop_loss="9", take_profit="12"))
     blocked = review_token(ticket(web, quantity="2000"))
     review_token(ticket(web, quantity="1.5"))  # makes no sense: nothing to approve
-    page = get(web, "/inbox").body
+    page = get(web, "/signals").body
     assert "<h2>From the order ticket</h2>" in page and "Nothing waiting" not in page
     assert page.count("Order ticket · ABC.") == 2 and "expires in 15 min" in page
     assert f'href="/symbol?s=ABC&amp;review={token}#review">Open it on the ABC page' in page
     assert page.count('action="/trade/confirm"') == 1 and 'name="real_money"' not in page
     assert f'name="review" value="{blocked}"' in page and "Change it on its page." in page
-    keep = f'name="review" value="{token}"><input type="hidden" name="back" value="/inbox">'
+    keep = f'name="review" value="{token}"><input type="hidden" name="back" value="/signals">'
     assert page.count(keep) == 2 and 'id="review"' not in page  # Approve and Discard
     # counted in the sidebar, the title and the poll, but never notified: they're the user's
-    assert (
-        "<title>(2) Waiting for you" in page and '<span class="badge" aria-label="2 signals' in page
-    )
-    assert "<title>(2) All signals" in get(web, "/signals").body
+    assert "<title>(2) Signals" in page and '<span class="badge" aria-label="2 signals' in page
+    assert "<title>(2) Signals" in get(web, "/signals").body
     poll = json.loads(get(web, "/inbox/poll").body)
     assert poll == {"n": 2, "tickets": []}
     # approved from the inbox: placed once, back on the inbox, saying where it is now
-    resp = post(web, "/trade/confirm", f"review={token}&back=%2Finbox")
+    resp = post(web, "/trade/confirm", f"review={token}&back=%2Fsignals")
     location = dict(resp.headers)["Location"]
-    assert location.startswith("/inbox?placed=paper-") and "Bought 4 ABC at 10.50." in flash(resp)
+    assert location.startswith("/signals?placed=paper-") and "Bought 4 ABC at 10.50." in flash(resp)
     page = get(web, location).body
     [order] = journal.events(kind="order", limit=1)
     assert (
@@ -2176,23 +2176,23 @@ def test_the_inbox_lists_the_order_tickets_open_reviews(monkeypatch, tmp_path):
         "Journal</a>."
         in page
     ), page
-    assert page.count("Order ticket · ABC.") == 1 and "<title>(1) Waiting for you" in page
+    assert page.count("Order ticket · ABC.") == 1 and "<title>(1) Signals" in page
     # the same review from its symbol page: gone
     resp = post(web, "/trade/confirm", f"review={token}&back=%2Fsymbol%3Fs%3DABC")
     assert flash(resp).startswith("/symbol?s=ABC&msg=Nothing placed: that review is gone")
     assert len(journal.events(kind="approval")) == 1
     # discarded from the inbox, back on the inbox
-    resp = post(web, "/trade/discard", f"review={blocked}&back=%2Finbox")
-    assert flash(resp) == "/inbox?msg=Discarded. Nothing was sent or recorded."
-    assert "Nothing waiting" in get(web, "/inbox").body
+    resp = post(web, "/trade/discard", f"review={blocked}&back=%2Fsignals")
+    assert flash(resp) == "/signals?msg=Discarded. Nothing was sent or recorded."
+    assert "Nothing waits for you" in get(web, "/signals").body
     # a stop's review counts too; an old one doesn't
     form = "kind=exit&page=ABC&what=stop&order=&price=8"
     stop = review_token(post(web, "/trade/preview", form))
-    assert "Add a stop · ABC." in get(web, "/inbox").body
+    assert "Add a stop · ABC." in get(web, "/signals").body
     old = datetime.now(UTC) - timedelta(minutes=16)
     web._drafts[stop] = replace(web._drafts[stop], created=old)
     assert json.loads(get(web, "/inbox/poll").body)["n"] == 0
-    assert "Nothing waiting" in get(web, "/inbox").body
+    assert "Nothing waits for you" in get(web, "/signals").body
 
 
 @pytest.mark.usefixtures("old_quotes_ok")
@@ -2217,7 +2217,7 @@ def test_approve_and_discard_say_where_the_order_is(monkeypatch, tmp_path):
     page = get(web, location).body
     assert 'is open. It\'s on the <a href="/">Desk</a> under Open orders and in the' in page
     # nothing known, nothing added; a back to another site goes home
-    assert "It's on the" not in get(web, "/inbox?msg=hi&placed=nope").body
+    assert "It's on the" not in get(web, "/signals?msg=hi&placed=nope").body
     token = review_token(ticket(web, quantity="1"))
     resp = post(web, "/trade/discard", f"review={token}&back=https://evil.example/")
     assert flash(resp) == "/?msg=Discarded. Nothing was sent or recorded."
@@ -2234,7 +2234,7 @@ def test_signals_and_activity_say_what_goes_there(tmp_path):
     web, _, _ = app(tmp_path)
     page = get(web, "/signals").body
     assert "Signals are trade calls from your sources" in page
-    assert 'order ticket aren\'t signals: they wait in the <a href="/inbox">Inbox</a>' in page
+    assert "Each one shows here with what became of it." in page
     elsewhere = "Orders from a symbol's order ticket don't go through the loop"
     assert elsewhere in get(web, "/activity").body  # the loop is off here
     web.runner = SignalRunner([sys.executable, "-c", "pass"])

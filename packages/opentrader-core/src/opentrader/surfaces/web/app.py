@@ -10,8 +10,10 @@ from datetime import UTC, datetime
 from html import escape
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from ...core.ports import Notification
 from ...governance.live import is_live_ref
 from ...journal.challenges import stop_challenge
+from ...triggers.notify import headed, ticket_ask
 from ..chat import (
     ChatSummary,
     missing_key,
@@ -56,7 +58,7 @@ from .market import MarketPages, _href
 from .parts import _order_text, _quote_inner, _quote_price
 from .results import ResultPages
 from .settings import SettingsPages
-from .signals import SignalPages
+from .signals import SignalPages, changed_intent
 
 
 class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
@@ -258,7 +260,7 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
         if path == "/marketplace/desk":
             return _back(_href(form.get("id", "")[:80]) if form.get("id") else "/marketplace", text)
         if path == "/inbox/approve":
-            return _back("/inbox", text)
+            return _back("/signals", text)
         if path == "/positions/close":
             symbol = form.get("symbol", "").strip().upper()
             return _back(f"/symbol?s={symbol}" if SYMBOL.match(symbol) else "/", text)
@@ -306,7 +308,6 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
         return {
             "/": self._dashboard,
             "/start": self._start_page,
-            "/inbox": self._inbox,
             "/signals": self._signals,
             "/trades": self._journal,
             "/results": self._report,
@@ -363,8 +364,18 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             # the user's own reviews count, but never notify: they were just made on this UI
             now = datetime.now(UTC)
             pending = self.inbox.pending(now)
+            strategy = self.journal.strategy
             tickets = [
-                {"id": i.ticket_id, "what": f"{_order_text(i)}, from {i.origin}"} for i in pending
+                {
+                    "id": i.ticket_id,
+                    "title": headed(
+                        Notification(ticket_ask(i), ""),
+                        strategy,
+                        is_live_ref(i.intent.account_ref),
+                    ).title,
+                    "what": f"{_order_text(i)}, from {i.origin}",
+                }
+                for i in pending
             ]
             n = len(pending) + len(self.open_reviews(now))
             return Response(200, json.dumps({"n": n, "tickets": tickets}), (), "application/json")
@@ -400,7 +411,7 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
                 self.teams,
                 strategy=self._strategy_title(),
             )
-        live = path in ("/", "/inbox", "/activity", "/settings/mcp")
+        live = path in ("/", "/signals", "/activity", "/settings/mcp")
         loop = self.runner.state() if self.runner is not None else None
         mode = self.broker_mode() if self.broker_mode is not None else None
         side = _side(
@@ -427,25 +438,33 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
         return StrategyCard(self.strategies.current(), "").title
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
-        if path in ("/inbox/approve", "/inbox/decline"):
+        if path in ("/inbox/approve", "/inbox/decline", "/inbox/change"):
             ticket = form.get("ticket", "")
             item = self.inbox.get(ticket, self.journal.clock())
             if item is None:
-                return _back("/inbox", "That ticket isn't in the inbox.")
+                return _back("/signals", "That ticket isn't waiting for you.")
             what = _order_text(item)
             if item.status != "pending":
-                return _back("/inbox", f"Nothing done: that ticket ({what}) is {item.status}.")
+                return _back("/signals", f"Nothing done: that ticket ({what}) is {item.status}.")
             if path == "/inbox/decline":
                 done = self.inbox.decline(ticket, "web:local")
                 text = (
-                    f"Declined {what}." if done else "Nothing done: it is being placed elsewhere."
+                    f"Rejected {what}." if done else "Nothing done: it is being placed elsewhere."
                 )
-                return _back("/inbox", text)
+                return _back("/signals", text)
+            if path == "/inbox/change":
+                if self.change is None:
+                    return _back("/signals", "This UI can't change tickets: approve or reject it.")
+                try:
+                    intent = changed_intent(item, form)
+                except ValueError as exc:
+                    return _back("/signals", f"Not changed: {exc}")
+                return _back("/signals", f"{what}: {self.change(item, intent, 'web:local')}")
             live = is_live_ref(item.intent.account_ref)
             extra = {"live_ok": form.get("real_money") == "1"} if live else {}
             said = self.place(item, "web:local", **extra)
             text = self._order_words(said)
-            back = _placed("/inbox", said)
+            back = _placed("/signals", said)
             return _back(back, text if _ORDER_DONE.match(text) else f"{what}: {text}")
         if path == "/theme":
             theme = form.get("theme", "")

@@ -332,7 +332,7 @@ def _review_card(token: str, d: Draft, back: str, now: datetime | None = None) -
     Approve and Discard return; on the inbox it also says when it expires (from `now`) and
     links to the symbol's page."""
     p = d.preview
-    inbox = back == "/inbox"
+    inbox = back == "/signals"
     keep = f'<input type="hidden" name="review" value="{escape(token)}">{_back_field(back)}'
     discard = (
         f'<form method="post" action="/trade/discard" class="inline">{keep}'

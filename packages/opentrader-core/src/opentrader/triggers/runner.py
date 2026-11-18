@@ -108,6 +108,7 @@ class Automation:
                     outcome.error or "handled",
                     list(outcome.tickets),
                     failed=bool(outcome.error),
+                    reason=outcome.answer,
                 )
             outcomes.append(outcome)
         now = self._clock()

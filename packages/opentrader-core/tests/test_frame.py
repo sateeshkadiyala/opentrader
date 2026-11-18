@@ -40,13 +40,13 @@ def post(web, path, body):
 
 
 def test_four_tabs_then_marketplace_and_settings(tmp_path):
-    body = get(app(tmp_path), "/inbox").body
+    body = get(app(tmp_path), "/activity").body
     nav = body.split("<nav>", 1)[1].split("</nav>", 1)[0]
     names = [n.split("</span>")[0] for n in nav.split("<span>")[1:]]
     assert names == ["Home", "Signals", "Trades", "Results", "Marketplace", "Settings"]
-    assert '<a href="/signals" class="here" aria-current="page">' in nav  # the inbox is Signals'
+    assert '<a href="/signals" class="here" aria-current="page">' in nav  # the loop is Signals'
     assert '<nav class="subtabs" aria-label="Signals">' in body
-    assert '<a href="/inbox" class=here aria-current=page>Waiting for you</a>' in body
+    assert '<a href="/activity" class=here aria-current=page>Sources and loop</a>' in body
     assert 'class="subtabs"' not in get(app(tmp_path), "/").body  # Home has one page
     results = get(app(tmp_path), "/backtest").body
     assert '<a href="/results" class="here"' in results and "Test on the past" in results
@@ -55,6 +55,7 @@ def test_four_tabs_then_marketplace_and_settings(tmp_path):
 def test_old_addresses_go_to_the_new_ones(tmp_path):
     web = app(tmp_path)
     for old, new in (
+        ("/inbox", "/signals"),  # the inbox is the top of Signals
         ("/journal?ticket=t-1", "/trades?ticket=t-1"),
         ("/report?days=7", "/results?days=7"),
         ("/report/challenges", "/results/challenges"),

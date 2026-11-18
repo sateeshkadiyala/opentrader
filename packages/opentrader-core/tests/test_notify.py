@@ -146,10 +146,13 @@ def test_each_ticket_is_sent_once_with_buttons():
     assert a.run_once() == []  # not again
     [note] = chat.sent
     ticket = inbox.pending(NOW)[0].ticket_id
-    assert note.title == f"Ticket {ticket}" and "BUY 10 AAPL market, about $1,000.00" in note.body
+    # the lock screen says the strategy, PAPER, the order and its risk to the stop
+    assert note.title == "Main · PAPER · Buy 10 AAPL, risk $50. Approve?"
+    assert "BUY 10 AAPL market, about $1,000.00" in note.body
     assert "stop-loss 95" in note.body and "From signal:s1" in note.body
-    assert "Why: breakout" in note.body
-    assert [x.value for x in note.actions] == [f"approve:{ticket}", f"decline:{ticket}"]
+    assert "Why: breakout" in note.body and f"Ticket {ticket}, expires at" in note.body
+    assert [x.label for x in note.actions] == ["Approve", "Reject"]
+    assert [x.value for x in note.actions] == [f"approve:{ticket}", f"reject:{ticket}"]
 
 
 def test_approve_and_decline_taps():
@@ -158,12 +161,13 @@ def test_approve_and_decline_taps():
     gate.propose(buy(qty="2"))
     first, second = (i.ticket_id for i in inbox.pending(NOW))
     a.run_once()
-    chat.taps = [tap(f"approve:{first}"), tap(f"decline:{second}")]
+    # Reject; an older message's Decline button (decline:) still works, see below
+    chat.taps = [tap(f"approve:{first}"), tap(f"reject:{second}")]
     lines = a.run_once()
     assert placed == [(first, "telegram:main:555")]
     assert chat.answers == [
         (f"approve:{first}", "Placed.", False),
-        (f"decline:{second}", "Declined.", False),
+        (f"reject:{second}", "Rejected.", False),
     ]
     assert inbox.get(second, NOW).status == "declined"
     assert f"{first}: approve on telegram:main: Placed." in lines
@@ -254,7 +258,7 @@ def test_morning_brief():
         quotes={"NVDA": quote},
         halted=True,
     )
-    assert brief.title == "Morning brief, Thu 15 Oct"
+    assert brief.title == "Main · PAPER · Morning brief, Thu 15 Oct"
     body = brief.body
     assert "The market is open 9:30 to 16:00." in body
     assert "kill switch is on" in body
@@ -303,7 +307,8 @@ def test_a_ticket_is_approved_from_telegram(monkeypatch, capsys, tmp_path):
     assert "sending tickets to telegram:main with Approve and Decline buttons" in out
     [item] = Inbox(Journal(journal)).pending(datetime.now(UTC))
     assert f"{item.ticket_id}: sent to telegram:main" in out
-    assert chat.sent[0].title == f"Ticket {item.ticket_id}"
+    assert chat.sent[0].title == "Main · PAPER · Buy 4 ABC, risk $6.00. Approve?"
+    assert f"Ticket {item.ticket_id}," in chat.sent[0].body
 
     chat.taps = [tap(f"approve:{item.ticket_id}")]
     assert cli.main(run) == 0
@@ -324,7 +329,11 @@ def test_brief_command(capsys, tmp_path):
     desk = ["--data", "csv", "--data-dir", str(tmp_path), "--paper-state", ""]
     assert cli.main(["brief", "--journal", journal, *desk]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("Morning brief, ") and "paper" in out and "No open positions." in out
+    assert (
+        out.startswith("Main · PAPER · Morning brief, ")
+        and "paper" in out
+        and "No open positions." in out
+    )
     none = str(tmp_path / "none.toml")
     assert cli.main(["brief", "--send", "--config", none, "--journal", journal, *desk]) == 2
     assert "needs a [[notify]] destination with a brief time" in capsys.readouterr().err
@@ -365,7 +374,7 @@ def test_a_failing_tap_does_not_lose_the_others():
     lines = a.run_once()
     assert "couldn't handle a tap, RuntimeError" in lines[0]
     assert inbox.get(first, NOW).status == inbox.get(second, NOW).status == "declined"
-    assert answers == ["boom", "Declined."]
+    assert answers == ["boom", "Rejected."]
     a.run_once()
     assert chat.closed == []  # both were marked closed before the network calls
 
@@ -447,4 +456,4 @@ def test_a_failed_brief_is_sent_again_later(tmp_path):
     chat.down = False
     cli.notify_pass(args, journal, inbox, config, a, MarketCalendar())
     cli.notify_pass(args, journal, inbox, config, a, MarketCalendar())
-    assert len(chat.sent) == 1 and chat.sent[0].title.startswith("Morning brief")
+    assert len(chat.sent) == 1 and chat.sent[0].title.startswith("Main · PAPER · Morning brief")

@@ -62,16 +62,15 @@ _HTML_OPEN = '<!doctype html><html lang="en">'
 
 
 _NO_SIGNALS = (
-    '<div class="empty">No signals yet. Signals are trade calls from your sources (set up on '
-    '<a href="/activity">Activity</a>) or from the form above. Orders from a symbol\'s order '
-    'ticket aren\'t signals: they wait in the <a href="/inbox">Inbox</a>, then show in the '
-    '<a href="/trades">Journal</a>.</div>'
+    '<div class="empty">No signals yet. Signals are trade calls from your sources (see '
+    '<a href="/activity">Sources and loop</a>), from a job, or handed over below. Each one '
+    "shows here with what became of it.</div>"
 )
 
 
 _ORDERS_ELSEWHERE = (
-    "Orders from a symbol's order ticket don't go through the loop: find them in the "
-    '<a href="/inbox">Inbox</a> and the <a href="/trades">Journal</a>.'
+    "Orders from a symbol's order ticket don't go through the loop: they wait for you in "
+    '<a href="/signals">Signals</a>, then show in <a href="/trades">Trades</a>.'
 )
 
 

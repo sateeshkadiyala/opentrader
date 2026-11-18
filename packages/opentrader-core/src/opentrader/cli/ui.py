@@ -63,7 +63,7 @@ from ..triggers import (
 )
 from .accounts import key_status, live_enabled
 from .alerts import send_tests
-from .automation import tap_placer
+from .automation import tap_placer, ticket_changer
 from .checks import Checkup, UiServer, _plural, doctor
 from .common import (
     DEFAULT_MODEL,
@@ -535,6 +535,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         snapshot=lambda: ui_snapshot(args, desk_connectors, journal),
         broker_mode=desk_connectors.mode,
         place=tap_placer(args, journal, inbox),
+        change=ticket_changer(args, journal, inbox),
         halt_path=halt_path(),
         limits=limits,
         describe=summarize,

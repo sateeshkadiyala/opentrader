@@ -15,7 +15,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from ..core.models import Side
+from ..core.models import OrderIntent, Side
 from ..core.options import describe_contract
 from ..core.paths import MAIN, STRATEGY_ENV, strategy, strategy_names
 from ..core.spreads import describe_intent, describe_legs, limit_words, risk_words
@@ -45,7 +45,7 @@ from ..triggers import (
 )
 from ..triggers.alerts import Outbox, safe_error
 from ..triggers.config import ALERT_KINDS
-from ..triggers.notify import PlaceTicket, drifted
+from ..triggers.notify import ChangeTicket, PlaceTicket, drifted
 from ..triggers.signals import signal_instrument
 from .alerts import build_brief, open_destinations, open_feeds, start_webhook
 from .common import (
@@ -325,6 +325,37 @@ def tap_placer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> Plac
         return f"Not placed, {result.message}. Still in the inbox."
 
     return place
+
+
+def ticket_changer(args: argparse.Namespace, journal: Journal, inbox: Inbox) -> ChangeTicket:
+    """What Change does to a ticket: the changed order goes through every check again (and
+    the reviewer, when it is on) and waits as a new ticket, until the old one's expiry; the
+    old one is closed as changed. Nothing is placed: the user approves the new ticket."""
+
+    def change(item: InboxItem, intent: OrderIntent, by: str) -> str:
+        try:
+            gate = _inbox_gate(args, journal, item)
+        except SetupError as exc:
+            return f"Not changed: {exc}."
+        if inbox.claim(item.ticket_id, by) is None:
+            return "Nothing done: it is being placed or rejected elsewhere."
+        gate.approver = None
+        gate.queue = lambda ticket: inbox.add(ticket, expires_at=item.expires_at)
+        try:
+            result = gate.propose(intent)
+        except Exception as exc:  # the broker is down, say: the ticket waits as it was
+            inbox.release(item.ticket_id)
+            return f"Not changed, {type(exc).__name__}: {exc}. The ticket waits as it was."
+        if result.outcome != "queued":
+            inbox.release(item.ticket_id)
+            return f"Not changed, {result.message}. The ticket waits as it was."
+        inbox.resolve(item.ticket_id, "changed", by, f"changed to {result.ticket_id}")
+        return (
+            f"Changed: the new order passed every check and waits as ticket {result.ticket_id}. "
+            "Approve it when it looks right."
+        )
+
+    return change
 
 
 def add_signal(args: argparse.Namespace, journal_path: str | None) -> int:
@@ -669,6 +700,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
             clock=lambda: datetime.now(UTC),
             halt_path=halt_path(),
             ui_url=ui_inbox_url(),
+            account_ref=args.broker,
         )
     sync = order_sync(args, journal, config)
     server = None

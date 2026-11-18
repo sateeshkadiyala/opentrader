@@ -58,7 +58,7 @@ def test_each_step_reads_the_real_state(tmp_path, monkeypatch):
         ("Check the setup", False),
         ("Set your risk limits", False),
         ("Ask for a first trade idea", False),
-        ("Approve or decline it", False),
+        ("Approve or reject it", False),
     ]
     page = get(web, "/start")
     assert "0 of 6" not in page and "1 of 6 done" in page
@@ -146,9 +146,9 @@ def test_only_your_own_decisions_tick_the_last_step(tmp_path):
     web = app(tmp_path)
     web.journal.record("decline", {"by": "system", "reason": "no approver"}, ticket_id="t-1")
     web.journal.record("approval", {"approval": {"approved_by": "rule:r-1"}}, ticket_id="t-2")
-    assert dict(steps(web))["Approve or decline it"] is False
+    assert dict(steps(web))["Approve or reject it"] is False
     web.journal.record("inbox_resolved", {"status": "declined", "by": "web:local"}, ticket_id="t-3")
-    assert dict(steps(web))["Approve or decline it"] is True
+    assert dict(steps(web))["Approve or reject it"] is True
 
 
 def test_the_broker_error_is_escaped(tmp_path):

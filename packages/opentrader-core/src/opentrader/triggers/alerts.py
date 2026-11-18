@@ -37,7 +37,7 @@ from ..governance.live import is_live_ref
 from ..journal import Journal, JournalEvent, scoped
 from .config import ALERT_KINDS, Notify
 from .inbox import Inbox
-from .notify import ticket_alert
+from .notify import headed, ticket_alert
 
 PER_MINUTE = 6  # messages a destination gets in a minute; more wait and go out as one
 SEND_TRIES = 3
@@ -69,6 +69,7 @@ class Alert:
     notification: Notification
     ticket_id: str | None = None
     event_id: int | None = None  # the journal event it is about, for a restart to find
+    live: bool = False  # about a live account (real money), whatever the strategy's is
 
 
 @dataclass
@@ -134,8 +135,11 @@ class Outbox:
         halt_path: Path | None = None,
         ui_url: str | None = None,
         per_minute: int = PER_MINUTE,
+        account_ref: str | None = None,
     ) -> None:
+        """`account_ref` is the strategy's account: when it is live, every alert says LIVE."""
         self.journal = scoped(journal)  # this strategy's events only
+        self.live = is_live_ref(account_ref or "")
         self.inbox = inbox
         self.destinations = [Destination(n, notifier) for n, notifier in destinations]
         self.ui_url = ui_url
@@ -180,7 +184,13 @@ class Outbox:
         """Everything new since the last pass, as alerts (not yet sent)."""
         now = self._clock()
         alerts = [
-            Alert("tickets", item.ticket_id, ticket_alert(item, self.ui_url), item.ticket_id)
+            Alert(
+                "tickets",
+                item.ticket_id,
+                ticket_alert(item, self.ui_url),
+                item.ticket_id,
+                live=is_live_ref(item.intent.account_ref),
+            )
             for item in self.inbox.pending(now)
         ]
         events = self.journal.events(after=self._cursor, since=now - REPLAY)
@@ -372,6 +382,7 @@ class Outbox:
                     ),
                     e.ticket_id,
                     e.id,
+                    live=bool(money),
                 )
             ]
         return [
@@ -384,6 +395,7 @@ class Outbox:
                 ),
                 e.ticket_id,
                 e.id,
+                live=bool(money),
             )
         ]
 
@@ -454,6 +466,8 @@ class Outbox:
         """Send one message (one alert, or several as one); a line for the terminal, and
         whether it went."""
         note = alerts[0].notification if len(alerts) == 1 else self._digest(alerts)
+        live = self.live or any(a.live for a in alerts)
+        note = headed(note, self.journal.strategy, live)
         now = self._clock()
         dest.recent.append(now)
         error = send_safely(dest.notifier, note)
@@ -466,7 +480,9 @@ class Outbox:
                 "dest": dest.id,
                 "key": alert.key,
             }
-            payload["title"] = alert.notification.title[:80]
+            payload["title"] = (
+                note.title[:80] if len(alerts) == 1 else alert.notification.title[:80]
+            )
             payload["upto"] = upto
             if len(alerts) > 1:
                 payload["combined"] = len(alerts)
@@ -487,7 +503,7 @@ class Outbox:
         if waiting is not None:
             sent_or_dropped = {id(w) for w in waiting if error is None or w.tries >= SEND_TRIES}
             dest.waiting = [w for w in dest.waiting if id(w) not in sent_or_dropped]
-        what = alerts[0].notification.title if len(alerts) == 1 else f"{len(alerts)} alerts"
+        what = note.title if len(alerts) == 1 else f"{len(alerts)} alerts"
         if error is None:
             return f"{dest.ref}: sent {what}", True
         later = ""
@@ -507,10 +523,14 @@ class Outbox:
         tickets = [a for a in alerts if a.kind == "tickets"]
         link = None
         if tickets:
-            where = f"the web UI inbox ({self.ui_url})" if self.ui_url else "the web UI inbox"
-            lines.append(f"\nApprove or decline tickets in {where}, or with `opentrader inbox`.")
+            where = (
+                f"Signals in the web UI ({self.ui_url})" if self.ui_url else "Signals in the web UI"
+            )
+            lines.append(
+                f"\nApprove, change or reject them in {where}, or with `opentrader inbox`."
+            )
             link = self.ui_url
-            if any("live" in a.notification.title for a in tickets):
+            if any(a.live for a in tickets):
                 lines.append(
                     "Live tickets (real money) need approval in the terminal or in the web UI "
                     "with the Real money box ticked."
@@ -539,7 +559,7 @@ class Outbox:
         if not due:
             return []
         try:
-            note: Notification | None = build()
+            note: Notification | None = headed(build(), self.journal.strategy, self.live)
             build_error = None
         except Exception as exc:
             note, build_error = None, safe_error(f"{type(exc).__name__}: {exc}")
@@ -613,6 +633,7 @@ def _expiry_alert(e: JournalEvent) -> Alert:
         ),
         e.ticket_id,
         e.id,
+        live=bool(money),
     )
 
 

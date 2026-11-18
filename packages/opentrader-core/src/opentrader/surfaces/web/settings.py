@@ -746,7 +746,7 @@ class SettingsPages(AppBase):
             "in place of the Approve button. Rules cover paper accounts only, at most "
             f"${HARD_MAX_AUTO_NOTIONAL:,} an order, whatever they say. They never approve a live "
             "order, an option or crypto order, or an order from a signal, and unattended runs "
-            "(signals and jobs) never use them: their tickets wait in the inbox.</p>",
+            "(signals and jobs) never use them: their orders wait for you in Signals.</p>",
         ]
         switch = (
             '<a href="/settings/rules">Show active rules only</a>'

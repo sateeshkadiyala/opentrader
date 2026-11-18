@@ -398,6 +398,35 @@ label.live input { margin-right: 6px; }
 .tk dt { color: var(--muted); font-size: 11.5px; }
 .tk dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tk .why { font-size: 13px; margin: 0 0 10px; }
+/* Signals: what waits for you, then each idea with its fate */
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 16px; }
+.chips a { border: 1px solid var(--line); background: var(--card); border-radius: 999px;
+  padding: 6px 13px; font-size: 13px; color: var(--fg); text-decoration: none;
+  min-height: 22px; }
+.chips a[aria-current] { border: 2px solid var(--accent); background: var(--accent-soft);
+  padding: 5px 12px; font-weight: 600; }
+.inboxcard { border: 2px solid var(--accent); margin: 0 0 12px; }
+.inboxcard.live-card { border-color: var(--bad); }
+.inboxcard .from { font-size: 12.5px; margin: 0 0 6px; }
+.inboxcard .said { font-style: italic; }
+.inboxcard .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.inboxcard .acts form.inline { margin: 0; }
+details.change > summary { list-style: none; cursor: pointer; border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 12px; background: var(--card); font-size: 14px; }
+details.change > summary::-webkit-details-marker { display: none; }
+details.change[open] { flex: 1 1 100%; }
+details.change[open] > summary { display: inline-block; margin-bottom: 8px; }
+details.change form.changes { display: flex; flex-wrap: wrap; gap: 8px 12px;
+  align-items: flex-end; margin: 0 0 6px; }
+details.change form.changes label { display: flex; flex-direction: column; gap: 4px;
+  font-size: 12.5px; color: var(--muted); }
+details.change form.changes input { width: 110px; }
+details.idea { margin: 24px 0 0; }
+details.idea > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+.fate { font-weight: 600; white-space: nowrap; }
+.fate.ordered { color: var(--good); } .fate.waiting { color: var(--accent); }
+.fate.rejected, .fate.expired, .fate.skipped { color: var(--muted); }
+.fate.working { color: var(--warn); }
 .tk .reviewer { font-size: 13px; margin: 0 0 10px; padding: 6px 8px; border-radius: 8px; }
 .tk .reviewer.good { background: var(--good-soft); }
 .tk .reviewer.warn { background: var(--warn-soft); }
@@ -598,6 +627,7 @@ _SCRIPT = r"""(() => {
   async function refreshCenter() {
     refreshed = Date.now();
     if (!center || center.contains(document.activeElement) || edited(center)) return;
+    if (center.querySelector("details.change[open], details.idea[open]")) return;  // being read
     try {
       const r = await fetch(location.pathname + location.search, {headers});
       if (!r.ok) return;
@@ -805,7 +835,7 @@ _SCRIPT = r"""(() => {
 
   function count(n) {
     document.title = (n ? `(${n}) ` : "") + title;
-    const link = document.querySelector('.side nav a[href="/inbox"]');
+    const link = document.querySelector('.side nav a[href="/signals"]');
     if (!link) return;
     let badge = link.querySelector(".badge");
     if (!n) { if (badge) badge.remove(); return; }
@@ -814,7 +844,7 @@ _SCRIPT = r"""(() => {
       badge.className = "badge";
       link.appendChild(badge);
     }
-    const label = `${n} ticket${n === 1 ? "" : "s"} waiting`;
+    const label = `${n} signal${n === 1 ? "" : "s"} waiting for you`;
     badge.textContent = String(n);
     badge.setAttribute("aria-label", label);
     badge.title = label;
@@ -832,8 +862,8 @@ _SCRIPT = r"""(() => {
     if (quiet || !notifying()) return;
     for (const t of fresh.slice(0, 3)) {
       try {
-        const n = new Notification("New ticket in the opentrader inbox", {body: t.what, tag: t.id});
-        n.onclick = () => { window.focus(); location.href = "/inbox"; n.close(); };
+        const n = new Notification(t.title || "A signal waits for you", {body: t.what, tag: t.id});
+        n.onclick = () => { window.focus(); location.href = "/signals"; n.close(); };
       } catch (e) {}
     }
   }
@@ -863,9 +893,9 @@ _SCRIPT = r"""(() => {
       if (!supported) return;
       const blocked = Notification.permission === "denied";
       b.disabled = blocked;
-      b.textContent = notifying() ? "Turn ticket notifications off"
+      b.textContent = notifying() ? "Turn notifications off"
         : blocked ? "Notifications are blocked for this site in the browser's settings"
-        : "Notify me of new tickets";
+        : "Notify me of new signals";
     });
   }
 

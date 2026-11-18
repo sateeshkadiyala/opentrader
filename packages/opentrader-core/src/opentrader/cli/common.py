@@ -574,10 +574,10 @@ UI_URL_ENV = "OPENTRADER_UI_URL"  # and, on your own server, its public address
 
 
 def ui_inbox_url() -> str | None:
-    """The web UI's inbox, when the UI started this loop and so its port is known. Never
-    the login key: the link opens the inbox in a browser that is already signed in."""
+    """The web UI's Signals page, when the UI started this loop and so its port is known.
+    Never the login key: the link opens it in a browser that is already signed in."""
     url = os.environ.get(UI_URL_ENV, "")
     if url.startswith("https://"):
-        return url.rstrip("/") + "/inbox"
+        return url.rstrip("/") + "/signals"
     port = os.environ.get(UI_PORT_ENV, "")
-    return f"http://127.0.0.1:{port}/inbox" if port.isdigit() and port != "0" else None
+    return f"http://127.0.0.1:{port}/signals" if port.isdigit() and port != "0" else None

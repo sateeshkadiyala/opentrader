@@ -21,7 +21,7 @@ from ...governance.usage import (
 )
 from ...journal import Journal, JournalEvent
 from ...triggers.inbox import Inbox
-from ...triggers.notify import PlaceTicket
+from ...triggers.notify import ChangeTicket, PlaceTicket
 from ...triggers.signals import SignalQueue
 from ..chat import (
     WebChat,
@@ -89,6 +89,7 @@ class AppBase:
         market: MarketPanel | None = None,
         kits: KitPanel | None = None,
         strategies: Strategies | None = None,
+        change: ChangeTicket | None = None,
         key: str | None = None,
         port: int = 0,
         remote: RemoteAuth | None = None,
@@ -127,6 +128,7 @@ class AppBase:
         self.market = market  # the Marketplace; None: off here
         self.kits = kits  # starter kits on Get started; None: off here
         self.strategies = strategies  # the switcher's strategies; None: no switcher
+        self.change = change  # Change on a waiting ticket; None: only approve or reject
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._drafts_lock = threading.Lock()  # pages and actions read and change them side by side
         self._doctor_lock = threading.Lock()

@@ -24,6 +24,7 @@ from ..journal import Journal, JournalEvent, scoped
 MAX_RAW_TEXT = 2000  # a chat message is short; anything longer is cut, not passed whole
 STOCK_SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 MAX_SYMBOL = 21  # the longest OCC option symbol
+MAX_REASON = 400  # the agent's answer, as a signal's record keeps it
 
 
 class SignalQueue:
@@ -70,14 +71,18 @@ class SignalQueue:
         *,
         failed: bool = False,
         skipped: bool = False,
+        reason: str = "",
     ) -> None:
         """`failed` marks a signal given up on after its last try failed: the user may retry
-        it. `skipped` marks one the usage cap kept from the model (failed too, to retry)."""
+        it. `skipped` marks one the usage cap kept from the model (failed too, to retry).
+        `reason` is the agent's own answer, which says why it traded or didn't."""
         payload: dict[str, Any] = {
             "signal_id": signal.signal_id,
             "outcome": outcome,
             "tickets": tickets,
         }
+        if reason.strip():
+            payload["reason"] = _clip(" ".join(reason.split()), MAX_REASON)
         if failed:
             payload["failed"] = True
         if skipped:
@@ -298,6 +303,10 @@ def manual_signal(
     return Signal(
         signal_id, source, resolve_instrument(symbol), side, ts, entry, stop, targets, None, note
     )
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 def _dec(value: Any) -> Decimal | None:
