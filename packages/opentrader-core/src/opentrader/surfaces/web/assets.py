@@ -90,7 +90,7 @@ form.theme button.on { background: var(--accent-soft); border-color: var(--accen
   padding: 6px 8px; border-radius: 10px; cursor: pointer; }
 .switcher summary::-webkit-details-marker { display: none; }
 .switcher summary:hover, .switcher[open] summary { background: var(--hover); }
-.tile { flex: none; width: 28px; height: 28px; border-radius: 7px; color: #fff;
+.switcher .mark { flex: none; width: 28px; height: 28px; border-radius: 7px; color: #fff;
   display: inline-flex; align-items: center; justify-content: center; font-weight: 700;
   font-size: 13px; }
 .who { display: flex; flex-direction: column; flex: 1; min-width: 0; line-height: 1.3; }

@@ -119,7 +119,7 @@ def nav(path: str, waiting: int, settings: bool) -> str:
 
 def _tile(card: StrategyCard) -> str:
     return (
-        f'<span class="tile" style="background:{card.colour}" aria-hidden="true">'
+        f'<span class="mark" style="background:{card.colour}" aria-hidden="true">'
         f"{escape(card.letter)}</span>"
     )
 
