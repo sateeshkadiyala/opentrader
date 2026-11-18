@@ -6,10 +6,12 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from html import escape
 from typing import Any
+from urllib.parse import quote
 
 from ...backtest import STRATEGIES, BacktestError, journal_signals, symbols_from
+from ...governance.calendar import MARKET_TZ
 from ...governance.live import is_live_ref
-from ...journal import JournalEvent, Results, review_summary, trade_results
+from ...journal import JournalEvent, Results, Summary, review_summary, scoped, trade_results
 from ...journal.challenges import challenges, score, start_challenge
 from ..charts import responsive_chart
 from .base import AppBase
@@ -40,6 +42,7 @@ from .parts import (
     _short_list,
     _symbol_link,
     _table,
+    _tile,
 )
 
 
@@ -84,20 +87,25 @@ class ResultPages(AppBase):
             return _back("/backtest", f"The backtest failed: {type(exc).__name__}: {exc}")
         return _back(f"/backtest?run={run_id}", "")
 
-    def _journal(self, query: dict[str, str]) -> tuple[str, str]:
+    def _log(self, query: dict[str, str]) -> tuple[str, str]:
+        """Results › Log: every event of this strategy, for audit, with filters. The agent's
+        steps (model turns, tool runs) only when asked for."""
+        journal = scoped(self.journal)
         ticket = query.get("ticket") or None
         if ticket:
-            events = self.journal.events(ticket_id=ticket[:40])
+            events = journal.events(ticket_id=ticket[:40])
             head = (
-                f'<p>Everything for ticket {escape(ticket)}. <a href="/trades">All events</a></p>'
+                f"<p>Everything for ticket {escape(ticket)}. "
+                f'<a href="/trades/story?ticket={quote(ticket[:40])}">Its story</a> · '
+                '<a href="/results/log">Everything</a></p>'
             )
             if not events:
-                return "Trades", head + _empty(f"Nothing recorded for ticket {ticket}.")
-            return "Trades", head + self._event_table(events)
-        f = _JournalFilter.read(query, self.journal.kinds())
+                return "Log", head + _empty(f"Nothing recorded for ticket {ticket}.")
+            return "Log", head + self._event_table(events)
+        f = _JournalFilter.read(query, journal.kinds())
         # dates become id bounds (events are recorded in time order), so every page is a
         # walk down the primary key, or the symbol index, however long the journal is
-        low, high = f.bounds(self.journal)
+        low, high = f.bounds(journal)
         newer, older = (_event_id(query.get(k, "")) for k in ("newer", "older"))
         args: dict[str, Any] = {
             "kind": f.kind,
@@ -106,17 +114,17 @@ class ResultPages(AppBase):
         }
         if newer.isdigit():  # the page after an id, read upwards, shown newest first
             after = max(int(newer), low)
-            events = self.journal.events(after=after, before=high, limit=JOURNAL_PAGE + 1, **args)
+            events = journal.events(after=after, before=high, limit=JOURNAL_PAGE + 1, **args)
             more_newer = len(events) > JOURNAL_PAGE
             events = list(reversed(events[:JOURNAL_PAGE]))
             more_older = bool(events) and bool(
-                self.journal.events(after=low, before=events[-1].id, limit=1, **args)
+                journal.events(after=low, before=events[-1].id, limit=1, **args)
             )
         else:
             before = int(older) if older.isdigit() else None
             if high is not None:
                 before = high if before is None else min(before, high)
-            events = self.journal.events(
+            events = journal.events(
                 after=low, before=before, newest_first=True, limit=JOURNAL_PAGE + 1, **args
             )
             more_older = len(events) > JOURNAL_PAGE
@@ -124,7 +132,7 @@ class ResultPages(AppBase):
             more_newer = (
                 older.isdigit()
                 and bool(events)
-                and bool(self.journal.events(after=events[0].id, before=high, limit=1, **args))
+                and bool(journal.events(after=events[0].id, before=high, limit=1, **args))
             )
         parts = [f.form(), f'<p class="muted">{escape(f.describe())}</p>' if f.active else ""]
         if not events:
@@ -132,127 +140,115 @@ class ResultPages(AppBase):
                 _empty(
                     "Nothing matches these filters."
                     if f.active
-                    else "Nothing in the journal yet. Orders, signals, approvals and halts show "
-                    "up here as they happen."
+                    else "Nothing logged yet. Signals, orders, approvals, settings changes and "
+                    "halts show up here as they happen."
                 )
             )
-            return "Trades", "\n".join(parts)
+            return "Log", "\n".join(parts)
         pager = f.pager(events[0].id if more_newer else None, events[-1].id if more_older else None)
         parts += [pager, self._event_table(events), pager]
-        return "Trades", "\n".join(p for p in parts if p)
+        return "Log", "\n".join(p for p in parts if p)
 
     def _report(self, query: dict[str, str]) -> tuple[str, str]:
+        """What's working: P&L, win rate, average win and loss in R and the curves, then by
+        strategy, source, symbol and month. This strategy's trades, or every strategy's
+        with ?all=1; ?source= or ?strategy= narrows to one, to dig in."""
         days = REPORT_DAYS.get(query.get("days", "30").strip().lower(), 30)
         since = datetime.now(UTC) - timedelta(days=days) if days > 0 else None
-        results = trade_results(self.journal, since=since)
+        every = query.get("all") == "1" or bool(query.get("strategy"))
+        journal = self.journal if every else scoped(self.journal)
+        results = trade_results(journal, since=since)
+        only_source = query.get("source", "")[:80]
+        only_strategy = query.get("strategy", "")[:40]
+        if only_source or only_strategy:
+            kept = tuple(
+                t
+                for t in results.trades
+                if (not only_source or (t.source or "unknown") == only_source)
+                and (not only_strategy or t.strategy == only_strategy)
+            )
+            results = Results(kept, results.open_lots, results.unmatched_sells)
         s = results.summary
-        rate = f"{s.win_rate:.0f}%" if s.win_rate is not None else "-"
-        pf = f"{s.profit_factor:.2f}" if s.profit_factor is not None else "-"
-        avg_r = f"{s.average_r:+.2f}R" if s.average_r is not None else "-"
         window = f"the last {days} days" if since else "all time"
+
+        def link(**changes: str) -> str:
+            values = {
+                "days": str(days),
+                "all": "1" if every and not only_strategy else "",
+                "source": only_source,
+                "strategy": only_strategy,
+            }
+            values.update(changes)
+            return "/results?" + "&amp;".join(f"{k}={quote(v)}" for k, v in values.items() if v)
+
         choices = " · ".join(
             f'<strong class="chosen" aria-current="page">{name}</strong>'
             if n == days
-            else f'<a href="/results?days={n}">{name}</a>'
+            else f'<a href="{link(days=str(n))}">{name}</a>'
             for n, name in ((7, "7 days"), (30, "30 days"), (0, "all time"))
+        )
+        here = escape(self._strategy_title() or "This strategy")
+        scope = (
+            f'<a href="{link(all="", strategy="")}">{here}</a> · '
+            '<strong class="chosen" aria-current="page">All strategies</strong>'
+            if every and not only_strategy
+            else f'<strong class="chosen" aria-current="page">{here}</strong> · '
+            f'<a href="{link(all="1", strategy="")}">All strategies</a>'
         )
         parts = [
             f'<p class="windows">Results for {window}. {choices}'
-            ' · <a href="/results/challenges">Challenges</a></p>'
+            f'<span class="sep" aria-hidden="true"></span>{scope}</p>'
         ]
-        reviewed = review_summary(self.journal, results, since=since).describe().capitalize()
+        narrowed = [
+            f"source {escape(only_source)}" if only_source else "",
+            f"strategy {escape(only_strategy)}" if only_strategy else "",
+        ]
+        if any(narrowed):
+            what = " and ".join(n for n in narrowed if n)
+            parts.append(
+                f'<p class="flash">Only trades from {what}. '
+                f'<a href="{link(source="", strategy="", all="1" if every else "")}">'
+                "Show every trade</a></p>"
+            )
+        reviewed = review_summary(journal, results, since=since).describe().capitalize()
         if reviewed:
             parts.append(f'<p class="muted reviewed">{escape(reviewed)}.</p>')
         if not s.trades:
             parts.append(
                 _empty(
-                    f"No closed trades yet in {window}. A trade counts here once its position "
-                    "is closed."
+                    f"No closed trades yet in {window}. A trade counts here once it is closed; "
+                    "open ones are on Trades."
                 )
             )
             return "Results", "\n".join(parts)
-        parts.append(
-            _table(
-                ["Trades", "Won", "Win rate", "P&L", "Profit factor", "Average R"],
-                [[str(s.trades), str(s.wins), rate, _signed(s.pnl), pf, avg_r]],
-            )
-        )
+        parts.append(_result_tiles(results))
         parts.append(self._result_charts(results, since))
         parts.append("<h2>Daily P&amp;L</h2>")
         parts.append(_calendars(results, since))
-        symbols = results.by_symbol()
-        parts.append("<h2>By symbol</h2>")
+        groups: list[tuple[str, str, dict[Any, Summary], str]] = []
+        strategies = results.by_strategy()
+        if every and not only_strategy:
+            groups.append(("By strategy", "Strategy", strategies, "strategy"))
+        if not only_source:
+            groups.append(("By source", "Source", results.by_source(), "source"))
+        groups.append(("By symbol", "Symbol", results.by_symbol(), ""))
+        months = results.by_month(MARKET_TZ)
+        if len(months) > 1:
+            groups.append(("By month", "Month", months, ""))
+        for title, column, found, key in groups:
+            parts.append(f"<h2>{title}</h2>")
+            parts.append(_group_table(column, found, key, link))
+        for title, column, found in (
+            ("By playbook", "Playbook", results.by_playbook()),
+            ("By team", "Team", results.by_team()),
+        ):
+            if len(found) > 1 and any(found):  # only when trades differ in it
+                parts.append(f"<h2>{title}</h2>")
+                parts.append(_group_table(column, found, "", link))
         parts.append(
-            _table(
-                ["Symbol", "Trades", "Won", "Win rate", "P&L", "Average R"],
-                [
-                    [
-                        _symbol_link(name),
-                        str(g.trades),
-                        str(g.wins),
-                        f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
-                        _signed(g.pnl),
-                        f"{g.average_r:+.2f}R" if g.average_r is not None else "-",
-                    ]
-                    for name, g in sorted(symbols.items(), key=lambda kv: (-kv[1].pnl, kv[0]))
-                ],
-                num=(1, 2, 3, 4, 5),
-            )
+            '<p class="muted">Each trade, with its story, is on <a href="/trades">Trades</a>. '
+            'Everything that happened is in the <a href="/results/log">Log</a>.</p>'
         )
-        groups = results.by_playbook()
-        if groups:
-            parts.append("<h2>By playbook</h2>")
-            parts.append(
-                _table(
-                    ["Playbook", "Trades", "Win rate", "P&L"],
-                    [
-                        [
-                            escape(name or "(none)"),
-                            str(g.trades),
-                            f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
-                            _signed(g.pnl),
-                        ]
-                        for name, g in sorted(groups.items(), key=lambda kv: kv[0] or "")
-                    ],
-                )
-            )
-        teams = results.by_team()
-        if any(name is not None for name in teams):
-            parts.append("<h2>By team</h2>")
-            parts.append(
-                _table(
-                    ["Desk", "Trades", "Win rate", "P&L"],
-                    [
-                        [
-                            escape(name or "(none)"),
-                            str(g.trades),
-                            f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
-                            _signed(g.pnl),
-                        ]
-                        for name, g in sorted(teams.items(), key=lambda kv: kv[0] or "")
-                    ],
-                )
-            )
-        if results.trades:
-            parts.append("<h2>Recent trades</h2>")
-            parts.append(
-                _table(
-                    ["Closed", "Symbol", "Shares", "Entry", "Exit", "P&L", "R", "Exit by"],
-                    [
-                        [
-                            _when(t.closed_at),
-                            escape(t.symbol),
-                            f"{t.quantity.normalize():f}",
-                            str(t.entry_price),
-                            str(t.exit_price),
-                            _signed(t.pnl),
-                            f"{t.r_multiple:+.2f}" if t.r_multiple is not None else "",
-                            escape(t.exit),
-                        ]
-                        for t in reversed(results.trades[-30:])
-                    ],
-                )
-            )
         return "Results", "\n".join(parts)
 
     def _challenges(self, query: dict[str, str]) -> tuple[str, str]:
@@ -493,3 +489,59 @@ sell after this many days.</li></ul></details>"""
                 )
             )
         return "Backtest", "\n".join(parts)
+
+
+def _avg_r(trades: list[Any]) -> Decimal | None:
+    rs = [t.r_multiple for t in trades if t.r_multiple is not None]
+    return sum(rs, Decimal(0)) / len(rs) if rs else None
+
+
+def _result_tiles(results: Results) -> str:
+    """P&L, win rate, and the average win and loss: in R where the trades had a stop, else
+    in dollars."""
+    s = results.summary
+    wins = [t for t in results.trades if t.pnl > 0]
+    losses = [t for t in results.trades if t.pnl < 0]
+
+    def average(group: list[Any], dollars: Decimal | None) -> tuple[str, str]:
+        r = _avg_r(group)
+        money = _signed(dollars) if dollars is not None else "-"
+        return (f"{r:+.2f}R", money) if r is not None else (money, "")
+
+    win_value, win_sub = average(wins, s.average_win)
+    loss_value, loss_sub = average(losses, s.average_loss)
+    rate = f"{s.win_rate:.0f}%" if s.win_rate is not None else "-"
+    tone = "good" if s.pnl >= 0 else "bad"
+    pf = f"profit factor {s.profit_factor:.2f}" if s.profit_factor is not None else ""
+    trades = f"{s.trades} trade{'s' * (s.trades != 1)}"
+    return (
+        '<div class="tiles">'
+        + _tile("P&amp;L", f'<span class="{tone}">{_signed(s.pnl)}</span>', trades)
+        + _tile("Win rate", rate, f"{s.wins} won, {s.losses} lost")
+        + _tile("Average win", win_value, escape(win_sub))
+        + _tile("Average loss", loss_value, escape(loss_sub or pf))
+        + "</div>"
+    )
+
+
+def _group_table(column: str, found: dict[Any, Summary], key: str, link: Any) -> str:
+    """One row per strategy, source, symbol, month..., best P&L first. With `key`, a row's
+    name opens Results narrowed to it."""
+    rows = []
+    for name, g in sorted(found.items(), key=lambda kv: (-kv[1].pnl, str(kv[0] or ""))):
+        if column == "Symbol":
+            label = _symbol_link(name)
+        elif key:
+            label = f'<a href="{link(**{key: str(name)})}">{escape(str(name))}</a>'
+        else:
+            label = escape(str(name or "(none)"))
+        rows.append(
+            [
+                label,
+                str(g.trades),
+                f"{g.win_rate:.0f}%" if g.win_rate is not None else "-",
+                _signed(g.pnl, colored=True),
+                f"{g.average_r:+.2f}R" if g.average_r is not None else "-",
+            ]
+        )
+    return _table([column, "Trades", "Win rate", "P&L", "Average R"], rows, num=(1, 2, 3, 4))

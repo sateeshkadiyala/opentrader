@@ -530,7 +530,7 @@ def test_the_desk_and_journal_show_what_happened_at_expiry(tmp_path):
     page = web.handle("GET", "/", cookie).body
     assert "At expiry" in page and "AAPL 200 call assigned: delivered 100 AAPL at 200" in page
     assert "+$20,000.00" in page
-    journal_page = web.handle("GET", "/trades", cookie).body
+    journal_page = web.handle("GET", "/results/log", cookie).body
     assert "option_assignment" in journal_page
     assert "delivered 100 AAPL at 200" in journal_page
     clock.now = datetime(2026, 12, 15, 15, 0, tzinfo=UTC)  # weeks later: off the desk

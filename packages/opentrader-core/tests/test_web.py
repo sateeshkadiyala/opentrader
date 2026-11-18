@@ -195,7 +195,7 @@ def test_outside_text_is_escaped(tmp_path):
     web, journal, _ = app(tmp_path)
     evil = manual_signal("x", "AAPL", Side.BUY, NOW, source="<script>alert(1)</script>")
     SignalQueue(journal).submit(evil)
-    for page in ("/signals", "/trades"):
+    for page in ("/signals", "/results/log"):
         body = get(web, page).body
         assert "<script>" not in body and "&lt;script&gt;" in body
     assert "<script>" not in get(web, "/?msg=<script>").body
@@ -737,7 +737,7 @@ def test_sidebar_lists_saved_chats(tmp_path):
     body = get(web, "/trades").body
     assert "&lt;b&gt;NVDA plan&lt;/b&gt;" in body and 'value="aaaaaaaaaaaa"' in body
     resp = post(web, "/chat/open", f"id={'a' * 12}&back=/journal")
-    assert dict(resp.headers)["Location"].startswith("/trades?msg=Opened")
+    assert dict(resp.headers)["Location"].startswith("/results/log?msg=Opened")
 
 
 @pytest.mark.usefixtures("old_quotes_ok")
@@ -1449,8 +1449,8 @@ def test_the_journal_puts_more_events_in_words(tmp_path):
 
 def test_empty_pages_say_so(tmp_path):
     web, _, _ = app(tmp_path)
-    assert "Nothing in the journal yet" in get(web, "/trades").body
-    assert "<th>When</th>" not in get(web, "/trades").body
+    assert "Nothing logged yet" in get(web, "/results/log").body
+    assert "<th>When</th>" not in get(web, "/results/log").body
     report = get(web, "/results").body
     assert "No closed trades yet in the last 30 days" in report and "<th>Trades</th>" not in report
     assert "Nothing waits for you" in get(web, "/signals").body
@@ -1491,7 +1491,7 @@ def test_results_of_clicks_are_in_words(monkeypatch, tmp_path):
     assert "paper-" not in msg
     # and where it shows now: sold, so only the journal
     page = get(web, dict(resp.headers)["Location"]).body
-    assert "Sold 4 ABC at 10.50. Cancelled its 1 exit order first. It's in the" in page
+    assert "Sold 4 ABC at 10.50. Cancelled its 1 exit order first. See its" in page
     script = get(web, "/app.js").body
     assert 'searchParams.delete("msg")' in script and "history.replaceState" in script
 
@@ -2170,10 +2170,10 @@ def test_the_inbox_lists_the_order_tickets_open_reviews(monkeypatch, tmp_path):
     page = get(web, location).body
     [order] = journal.events(kind="order", limit=1)
     assert (
-        "Bought 4 ABC at 10.50. It&#x27;s on the" not in page
-        and 'Bought 4 ABC at 10.50. It\'s on the <a href="/">Desk</a> under Positions (its '
-        f'exits under Open orders) and in the <a href="/trades?ticket={order.ticket_id}">'
-        "Journal</a>."
+        "Bought 4 ABC at 10.50. It&#x27;s in" not in page
+        and 'Bought 4 ABC at 10.50. It\'s in <a href="/trades">Trades</a> under open trades (its '
+        "exits under working orders), with its "
+        f'<a href="/trades/story?ticket={order.ticket_id}">story</a>.'
         in page
     ), page
     assert page.count("Order ticket · ABC.") == 1 and "<title>(1) Signals" in page
@@ -2208,16 +2208,16 @@ def test_approve_and_discard_say_where_the_order_is(monkeypatch, tmp_path):
     assert location.startswith("/symbol?s=ABC&placed=paper-"), location
     [order] = journal.events(kind="order", limit=1)
     assert (
-        'Bought 4 ABC at 10.50. It\'s on the <a href="/">Desk</a> under Positions and in the '
-        f'<a href="/trades?ticket={order.ticket_id}">Journal</a>.'
+        'Bought 4 ABC at 10.50. It\'s in <a href="/trades">Trades</a> under open trades, with '
+        f'its <a href="/trades/story?ticket={order.ticket_id}">story</a>.'
     ) in get(web, location).body
     # a resting order: under Open orders
     token = review_token(ticket(web, quantity="2", order_type="limit", limit_price="9"))
     location = dict(post(web, "/trade/confirm", f"review={token}").headers)["Location"]
     page = get(web, location).body
-    assert 'is open. It\'s on the <a href="/">Desk</a> under Open orders and in the' in page
+    assert 'is open. It\'s in <a href="/trades">Trades</a> under working orders, with its' in page
     # nothing known, nothing added; a back to another site goes home
-    assert "It's on the" not in get(web, "/signals?msg=hi&placed=nope").body
+    assert "It's in" not in get(web, "/signals?msg=hi&placed=nope").body
     token = review_token(ticket(web, quantity="1"))
     resp = post(web, "/trade/discard", f"review={token}&back=https://evil.example/")
     assert flash(resp) == "/?msg=Discarded. Nothing was sent or recorded."
@@ -2601,7 +2601,7 @@ def _links(body):
 
     return {
         m.group(2): unescape(m.group(1))
-        for m in re.finditer(r'<a href="(/trades\?[^"]*)" rel="(prev|next)"', body)
+        for m in re.finditer(r'<a href="(/results/log\?[^"]*)" rel="(prev|next)"', body)
     }
 
 
@@ -2610,7 +2610,7 @@ def test_journal_pages_older_and_newer(tmp_path):
     for i in range(250):
         journal.record("note", {"symbol": "AAPL" if i % 2 else "MSFT", "i": i})
         journal.record("model_turn", {"tool_calls": [], "text": "hm"})  # hidden unless asked
-    first = get(web, "/trades").body
+    first = get(web, "/results/log").body
     assert first.count("<tr>") == 101 and "Older" in first  # a header row and 100 events
     assert set(_links(first)) == {"next"}
     second = get(web, _links(first)["next"]).body
@@ -2620,7 +2620,7 @@ def test_journal_pages_older_and_newer(tmp_path):
     back = get(web, _links(third)["prev"]).body
     assert back.count("<tr>") == 101
     assert _links(back)["next"] == _links(second)["next"]  # the same page as before
-    shown = get(web, "/trades?all=1").body
+    shown = get(web, "/results/log?all=1").body
     assert "model_turn" in shown and "model_turn" not in first.split("<table")[1]
 
 
@@ -2634,7 +2634,7 @@ def test_journal_filters_by_kind_symbol_and_day(tmp_path):
         clock["now"] = datetime(2026, 10, 1, 16, tzinfo=UTC) + timedelta(days=day)
         journal.record("signal", {"signal": manual_signal(f"s{day}", "NVDA", Side.BUY, NOW)})
         journal.record("halted", {"by": "me"})
-    body = get(web, "/trades?kind=signal&symbol=nvda&from=2026-10-03&to=2026-10-05").body
+    body = get(web, "/results/log?kind=signal&symbol=nvda&from=2026-10-03&to=2026-10-05").body
     rows = body.split("<table")[1]
     assert rows.count("<tr>") == 4 and "halted" not in rows
     assert "Oct 05" in rows and "Oct 06" not in rows and "Oct 02" not in rows
@@ -2643,14 +2643,14 @@ def test_journal_filters_by_kind_symbol_and_day(tmp_path):
         and 'value="NVDA"' in body
         and '<option value="signal" selected' in body
     )
-    assert "Nothing matches" in get(web, "/trades?symbol=AAPL").body
-    assert "Nothing matches" in get(web, "/trades?from=2027-01-01").body
+    assert "Nothing matches" in get(web, "/results/log?symbol=AAPL").body
+    assert "Nothing matches" in get(web, "/results/log?from=2027-01-01").body
     # nonsense is ignored, not an error
     for q in ("kind=<x>", "symbol=<x>", "from=yesterday", "older=abc", "newer=-1"):
-        assert get(web, f"/trades?{q}").status == 200, q
+        assert get(web, f"/results/log?{q}").status == 200, q
     for q in ("older=%C2%B2", "newer=%D9%A3", f"older={10**30}", f"newer={10**30}"):
-        assert get(web, f"/trades?{q}").status == 200, q
-    assert "&lt;x&gt;" not in get(web, "/trades?kind=<x>").body
+        assert get(web, f"/results/log?{q}").status == 200, q
+    assert "&lt;x&gt;" not in get(web, "/results/log?kind=<x>").body
 
 
 def test_journal_stays_fast_on_a_long_journal(tmp_path):
@@ -2680,17 +2680,17 @@ def test_journal_stays_fast_on_a_long_journal(tmp_path):
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
-    get(web, "/trades?symbol=RARE")  # the first symbol query notes every event's symbols
+    get(web, "/results/log?symbol=RARE")  # the first symbol query notes every event's symbols
     statements = []
     journal._db.set_trace_callback(statements.append)
     pages = [
-        "/trades",
-        "/trades?older=50000",
-        "/trades?newer=50000",
-        "/trades?symbol=RARE",
-        "/trades?symbol=AAPL&older=60000",
-        "/trades?kind=memo&from=2026-02-01&to=2026-02-10",
-        "/trades?all=1&older=1000",
+        "/results/log",
+        "/results/log?older=50000",
+        "/results/log?newer=50000",
+        "/results/log?symbol=RARE",
+        "/results/log?symbol=AAPL&older=60000",
+        "/results/log?kind=memo&from=2026-02-01&to=2026-02-10",
+        "/results/log?all=1&older=1000",
     ]
     for path in pages:
         statements.clear()
@@ -2713,11 +2713,11 @@ def test_theme_cookie_sets_the_page_theme(tmp_path):
     assert "prefers-color-scheme: dark" in page and ':root[data-theme="dark"]' in page
     assert 'value="auto" aria-pressed="true"' in page
     resp = post(web, "/theme", "theme=dark&back=/journal")
-    assert resp.status == 303 and dict(resp.headers)["Location"] == "/trades"
+    assert resp.status == 303 and dict(resp.headers)["Location"] == "/results/log"
     cookie = dict(resp.headers)["Set-Cookie"]
     assert cookie.startswith("opentrader_theme=dark;") and "SameSite=Strict" in cookie
     dark = web.handle(
-        "GET", "/trades", {**HOST, "cookie": "opentrader_ui_8700=k3y; opentrader_theme=dark"}
+        "GET", "/results/log", {**HOST, "cookie": "opentrader_ui_8700=k3y; opentrader_theme=dark"}
     )
     assert dark.body.startswith('<!doctype html><html lang="en" data-theme="dark">')
     assert 'value="dark" aria-pressed="true"' in dark.body

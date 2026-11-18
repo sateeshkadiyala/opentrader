@@ -24,8 +24,8 @@ from .parts import _RESUME_ASK, _back_field
 TABS = (
     ("/", "Home", ("/", "/start")),
     ("/signals", "Signals", ("/signals", "/activity")),
-    ("/trades", "Trades", ("/trades", "/symbol")),
-    ("/results", "Results", ("/results", "/results/challenges", "/backtest")),
+    ("/trades", "Trades", ("/trades", "/trades/story", "/symbol")),
+    ("/results", "Results", ("/results", "/results/log", "/results/challenges", "/backtest")),
 )
 FOOT = (("/marketplace", "Marketplace"), ("/settings", "Settings"))
 
@@ -37,6 +37,7 @@ SUBTABS = {
     ),
     "Results": (
         ("/results", "Results"),
+        ("/results/log", "Log"),
         ("/results/challenges", "Challenges"),
         ("/backtest", "Test on the past"),
     ),
@@ -45,7 +46,7 @@ SUBTABS = {
 # Addresses that moved: they still work, and send the browser on.
 MOVED = {
     "/inbox": "/signals",  # the inbox is the top of Signals now
-    "/journal": "/trades",
+    "/journal": "/results/log",  # the journal is Results › Log; a trade's events, its story
     "/report": "/results",
     "/report/challenges": "/results/challenges",
 }

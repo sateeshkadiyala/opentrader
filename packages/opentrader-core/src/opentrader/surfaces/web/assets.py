@@ -267,6 +267,19 @@ form.rename input { min-width: 0; width: 14em; padding: 2px 8px; }
 td button.link { text-align: left; }
 .chats .more a { display: block; padding: 4px 10px; font-size: 12.5px; color: var(--muted); }
 .windows .chosen { color: var(--fg); border-bottom: 2px solid var(--accent); }
+.windows .sep { display: inline-block; width: 1px; height: 14px; margin: 0 12px;
+  background: var(--line); vertical-align: middle; }
+.acts { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; justify-content: flex-end;
+  align-items: center; }
+.story { list-style: none; padding: 0; margin: 16px 0; background: var(--card);
+  border: 1px solid var(--line); border-radius: 12px; }
+.story li { display: grid; grid-template-columns: 120px 130px 1fr; gap: 12px;
+  padding: 10px 16px; border-top: 1px solid var(--line); }
+.story li:first-child { border-top: none; }
+.story .when { color: var(--muted); font-size: 13px; }
+.story .what { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .story li { grid-template-columns: 1fr; gap: 2px; } }
 .dot.warn { color: var(--warn); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
   padding: 14px 16px; margin: 10px 0; box-shadow: var(--shadow); }
