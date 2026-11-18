@@ -1,0 +1,203 @@
+"""`opentrader strategy`: the strategies on this computer, making one, and picking the one
+commands work on.
+
+A strategy is one way of trading, with its own account, playbook, plugins, schedule and
+chats (see core.paths). `main` is the opentrader home as it always was; `strategy new NAME`
+makes ~/.opentrader/strategies/NAME/, on the built-in paper account until a template or
+`opentrader kits use` gives it another. What every strategy shares (keys, risk.toml, the
+journal, installed plugins) stays where it is, so a new strategy can never loosen a limit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import os
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+from ..core.paths import (
+    CURRENT_FILE,
+    MAIN,
+    RESERVED_NAMES,
+    STRATEGY_ENV,
+    StrategyError,
+    check_strategy_name,
+    strategies_dir,
+    strategy,
+    strategy_home,
+    strategy_names,
+)
+from ..firstrun import FILLED, SETTING_ENV, load_settings
+from ..plugins.desk import DeskFileError, desk_lock, read_desk, write_desk
+from ..triggers.config import AutomationConfig
+from .common import DEFAULT_BROKER
+
+
+def strategy_command(args: argparse.Namespace) -> int:
+    what = getattr(args, "strategy_command", None) or "list"
+    try:
+        if what == "new":
+            return new_strategy(args.name, args.template, args.use)
+        if what == "use":
+            return use_strategy(args.name)
+        if what == "show":
+            return show_strategy(args.name or strategy())
+        return list_strategies()
+    except StrategyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+@contextlib.contextmanager
+def working_on(name: str) -> Iterator[None]:
+    """Run the body as if the command were for strategy `name`: the defaults the current
+    strategy's settings filled in are taken out (the person's own variables stay), and all
+    of it is put back after."""
+    saved = {var: os.environ.get(var) for var in (STRATEGY_ENV, *SETTING_ENV.values())}
+    filled = dict(FILLED)
+    for var in SETTING_ENV.values():
+        if var in FILLED and os.environ.get(var) == FILLED[var]:
+            os.environ.pop(var)  # the last strategy's default, not the person's own
+            FILLED.pop(var)
+    os.environ[STRATEGY_ENV] = name
+    try:
+        yield
+    finally:
+        for var, value in saved.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
+        FILLED.clear()
+        FILLED.update(filled)
+
+
+def _summary(name: str) -> dict[str, str]:
+    """A strategy's account, playbook and kit, as its settings say."""
+    with working_on(name):
+        settings = load_settings()
+    out = {}
+    for key in ("broker", "playbook", "kit"):
+        value = settings.get(key)
+        out[key] = value if isinstance(value, str) and value else ""
+    out["broker"] = out["broker"] or DEFAULT_BROKER
+    return out
+
+
+def _jobs(name: str) -> AutomationConfig | None:
+    path = strategy_home(name) / "automation.toml"
+    if os.environ.get("OPENTRADER_AUTOMATION") and name == strategy():
+        path = Path(os.environ["OPENTRADER_AUTOMATION"]).expanduser()
+    try:
+        return AutomationConfig.load(path)
+    except (ValueError, OSError):
+        return None
+
+
+def list_strategies() -> int:
+    current = strategy()
+    for name in strategy_names():
+        info = _summary(name)
+        mark = "*" if name == current else " "
+        parts = [f"account {info['broker']}"]
+        if info["playbook"]:
+            parts.append(f"{info['playbook']} playbook")
+        if info["kit"]:
+            parts.append(f"from {info['kit']}")
+        print(f"{mark} {name:<16} {', '.join(parts)}")
+    if os.environ.get(STRATEGY_ENV):
+        print(f"\n{STRATEGY_ENV}={os.environ[STRATEGY_ENV]} picks the strategy for this shell")
+    print("\n* the one commands work on; `opentrader strategy use NAME` picks another")
+    return 0
+
+
+def show_strategy(name: str) -> int:
+    folder = strategy_home(name)
+    info = _summary(name)
+    print(f"{name}{' (the one commands work on)' if name == strategy() else ''}")
+    print(f"  folder:   {folder}")
+    print(f"  account:  {info['broker']}")
+    print(f"  playbook: {info['playbook'] or 'the default'}")
+    if info["kit"]:
+        print(f"  started from the {info['kit']} kit (`opentrader kits show {info['kit']}`)")
+    try:
+        desk = read_desk(folder)
+    except DeskFileError as exc:
+        print(f"  plugins:  {exc}")
+    else:
+        if desk.plugins is None:
+            print("  plugins:  every installed plugin is on")
+        else:
+            print(f"  plugins:  {', '.join(sorted(desk.plugins)) or 'none'}")
+    config = _jobs(name)
+    if config is None:
+        print("  schedule: automation.toml can't be read; `opentrader doctor` says why")
+    else:
+        jobs = ", ".join(j.name for j in config.jobs) or "none"
+        sources = ", ".join(s.ref for s in config.sources) or "none"
+        print(f"  jobs:     {jobs}")
+        print(f"  sources:  {sources}")
+    return 0
+
+
+def new_strategy(name: str, template: str | None, use: bool) -> int:
+    check_strategy_name(name)
+    if name in RESERVED_NAMES:
+        raise StrategyError(f"{name!r} is reserved; pick another name")
+    folder = strategies_dir() / name
+    if folder.exists() or folder.is_symlink():
+        raise StrategyError(f"there is already a strategy {name!r} ({folder})")
+    if template:
+        from .kits import kits
+
+        if template not in kits():
+            known = ", ".join(kits()) or "none"
+            raise StrategyError(f"no template called {template}; the templates are {known}")
+    strategies_dir().mkdir(parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700)
+    # the same plugins on as main has, so a plugin main turned off stays off
+    main = strategy_home(MAIN)
+    try:
+        desk = read_desk(main)
+    except DeskFileError as exc:
+        print(f"warning: {exc}; every installed plugin starts on", file=sys.stderr)
+        desk = read_desk(None)
+    if desk.plugins is not None:
+        with desk_lock(folder):
+            write_desk(folder, desk, [])
+    print(f"made the strategy {name} in {folder}")
+    if template:
+        from ..kits import KitError
+        from .kits import use_kit
+
+        with working_on(name):
+            try:
+                for line in use_kit(template, set_env=False):
+                    print(f"  {line}")
+            except KitError as exc:
+                print(f"warning: the {template} template wasn't set up: {exc}", file=sys.stderr)
+    else:
+        print(f"  account {DEFAULT_BROKER} (paper money); `opentrader kits use KIT` sets one up")
+    print("  it shares your keys, risk.toml and journal with every other strategy")
+    if use:
+        return use_strategy(name)
+    print(f"  work on it with `opentrader strategy use {name}` or `--strategy {name}`")
+    return 0
+
+
+def use_strategy(name: str) -> int:
+    strategy_home(name)  # says when there's no such strategy
+    current = strategies_dir() / CURRENT_FILE
+    if name == MAIN:
+        current.unlink(missing_ok=True)
+    else:
+        current.write_text(name + "\n", encoding="utf-8")
+    print(f"commands now work on the strategy {name}")
+    if os.environ.get(STRATEGY_ENV) and os.environ[STRATEGY_ENV] != name:
+        print(
+            f"note: {STRATEGY_ENV}={os.environ[STRATEGY_ENV]} is set in this shell and wins "
+            "until you unset it"
+        )
+    return 0

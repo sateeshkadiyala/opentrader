@@ -24,7 +24,7 @@ from ..core.models import OrderIntent
 from ..core.serialize import intent_from_json
 from ..governance.gate import Ticket
 from ..governance.reviewer import Review
-from ..journal import Journal, JournalEvent
+from ..journal import Journal, JournalEvent, scoped
 
 DEFAULT_TTL = timedelta(hours=2)
 CLAIM_TTL = timedelta(minutes=15)  # a claim left by a process that died stops counting
@@ -55,7 +55,7 @@ class Inbox:
         ttl: timedelta = DEFAULT_TTL,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self.journal = journal
+        self.journal = scoped(journal)  # this strategy's events only
         self.ttl = ttl
         self._clock = clock or journal.clock
         # What `items` has read so far. The journal only grows, so each call reads just the

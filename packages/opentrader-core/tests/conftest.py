@@ -16,6 +16,7 @@ def isolated_home(tmp_path, monkeypatch):
         "OPENTRADER_HOSTED",
         "OPENTRADER_BROKER",  # a starter kit sets these two for its own process
         "OPENTRADER_PLAYBOOK",
+        "OPENTRADER_STRATEGY",  # `--strategy NAME` sets it for the rest of the process
     ):
         monkeypatch.setenv(var, "")  # recorded, so whatever a test sets is undone after it
         monkeypatch.delenv(var)

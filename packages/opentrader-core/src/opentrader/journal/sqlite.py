@@ -11,6 +11,13 @@ table, `event_symbols`, filled in lazily: the first symbol query after new event
 those events and notes the symbols in them (and those of the ticket or order they belong to),
 so a symbol filter is an index lookup however long the journal is. The side table is derived
 data and never part of the record; the events table stays append-only.
+
+Every event carries the strategy it belongs to (see core.paths): the one the journal was
+opened for, which is the command's strategy unless it says otherwise. Events from before
+strategies have none and belong to main. A journal opened for all strategies reads them all;
+`view()` gives the same journal reading only one strategy's events, for the parts of the app
+that work on one strategy (its signals, inbox, jobs and alerts). The guardrails always read
+the whole journal, so a cap counts every strategy.
 """
 
 from __future__ import annotations
@@ -25,6 +32,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..core.paths import MAIN
+from ..core.paths import strategy as current_strategy
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -34,13 +44,15 @@ CREATE TABLE IF NOT EXISTS events (
     account_ref TEXT,
     ticket_id TEXT,
     order_id TEXT,
-    payload TEXT NOT NULL
+    payload TEXT NOT NULL,
+    strategy TEXT
 );
 CREATE INDEX IF NOT EXISTS events_kind_ts ON events (kind, ts);
 CREATE INDEX IF NOT EXISTS events_kind_id ON events (kind, id);
 CREATE INDEX IF NOT EXISTS events_ticket ON events (ticket_id);
 CREATE INDEX IF NOT EXISTS events_order ON events (order_id);
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE INDEX IF NOT EXISTS events_strategy ON events (strategy, id);
 CREATE TABLE IF NOT EXISTS event_symbols (
     symbol TEXT NOT NULL,
     event_id INTEGER NOT NULL,
@@ -65,6 +77,10 @@ class JournalEvent:
     ticket_id: str | None
     order_id: str | None
     payload: dict[str, Any]
+    strategy: str = MAIN
+
+
+_COLUMNS = "id, ts, session_id, kind, account_ref, ticket_id, order_id, payload, strategy"
 
 
 class Journal:
@@ -75,18 +91,44 @@ class Journal:
         session_id: str | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         check_same_thread: bool = True,
+        strategy: str | None = None,
     ) -> None:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = str(path)
         self._db = sqlite3.connect(self.path, check_same_thread=check_same_thread)
+        self._migrate()
         self._db.executescript(SCHEMA)
+        self.strategy = strategy or current_strategy()  # what new events are tagged with
+        self.scope: str | None = None  # the strategy whose events this reads; None: all
         # one connection, maybe shared by threads (the web UI's pages): one call at a time
         self._lock = threading.RLock()
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self._clock = clock
         self.clock = clock  # what "now" is for this journal's records
         self._closing: list[Callable[[], None]] = []
+
+    def _migrate(self) -> None:
+        """Give a journal from before strategies its strategy column. Adding a column
+        changes no event, so the append-only triggers allow it; its old events read as
+        main's. Two processes may race here: the loser finds the column there."""
+        with self._db:
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(events)")}
+            if cols and "strategy" not in cols:
+                try:
+                    self._db.execute("ALTER TABLE events ADD COLUMN strategy TEXT")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc):
+                        raise
+
+    def view(self, strategy: str | None = None) -> Journal:
+        """This journal, on the same connection, reading only `strategy`'s events (this
+        journal's own strategy by default) and tagging what it records with it."""
+        other = object.__new__(Journal)
+        other.__dict__.update(self.__dict__)
+        other.strategy = strategy or self.strategy
+        other.scope = other.strategy
+        return other
 
     def record(
         self,
@@ -198,8 +240,8 @@ class Journal:
 
         cur = self._db.execute(
             "INSERT INTO events"
-            " (ts, session_id, kind, account_ref, ticket_id, order_id, payload)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " (ts, session_id, kind, account_ref, ticket_id, order_id, payload, strategy)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 self._clock().isoformat(),
                 self.session_id,
@@ -208,9 +250,24 @@ class Journal:
                 ticket_id,
                 order_id,
                 json.dumps(to_jsonable(payload or {}), default=str),
+                self._owner(ticket_id, order_id),
             ),
         )
         return int(cur.lastrowid or 0)
+
+    def _owner(self, ticket_id: str | None, order_id: str | None) -> str:
+        """The strategy an event belongs to: the one its ticket or order started in, so a
+        fill another strategy's process syncs is still its own; else this journal's."""
+        for column, value in (("ticket_id", ticket_id), ("order_id", order_id)):
+            if value:
+                row = self._db.execute(
+                    f"SELECT COALESCE(strategy, ?) FROM events WHERE {column} = ?"
+                    " ORDER BY id LIMIT 1",
+                    (MAIN, value),
+                ).fetchone()
+                if row:
+                    return str(row[0])
+        return self.strategy
 
     def events(
         self,
@@ -255,13 +312,14 @@ class Journal:
         if before is not None:
             where.append("id < ?")
             args.append(before)
+        if self.scope is not None:
+            # main's events from before strategies have none
+            where.append("COALESCE(strategy, ?) = ?")
+            args.extend((MAIN, self.scope))
         if exclude_kinds:
             where.append(f"kind NOT IN ({', '.join('?' * len(exclude_kinds))})")
             args.extend(exclude_kinds)
-        sql = (
-            "SELECT id, ts, session_id, kind, account_ref, ticket_id, order_id, payload FROM events"
-            + join
-        )
+        sql = f"SELECT {_COLUMNS} FROM events" + join
         if where:
             sql += " WHERE " + " AND ".join(where)
         # by the side table's key when filtering by symbol, so SQLite reads it in order
@@ -274,7 +332,15 @@ class Journal:
             rows = self._db.execute(sql, args).fetchall()
         return [
             JournalEvent(
-                r[0], datetime.fromisoformat(r[1]), r[2], r[3], r[4], r[5], r[6], json.loads(r[7])
+                r[0],
+                datetime.fromisoformat(r[1]),
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                r[6],
+                json.loads(r[7]),
+                r[8] or MAIN,
             )
             for r in rows
         ]
@@ -370,10 +436,16 @@ class Journal:
         self._closing.append(fn)
 
     def close(self) -> None:
+        """Close the connection, which every view of this journal shares."""
         with self._lock:
             self._db.close()
         for fn in self._closing:
             fn()
+
+
+def scoped(journal: Journal) -> Journal:
+    """`journal` reading only its own strategy's events, unless it already reads one."""
+    return journal.view() if isinstance(journal, Journal) and journal.scope is None else journal
 
 
 def _symbols(value: Any) -> Iterator[str]:

@@ -14,7 +14,7 @@ from ...core.models import (
     Instrument,
     Side,
 )
-from ...core.paths import home
+from ...core.paths import strategy_home
 from ...core.serialize import instrument_from_json
 from ...governance.calendar import MARKET_TZ
 from ...governance.live import is_live_ref
@@ -137,7 +137,7 @@ class SignalPages(AppBase):
             )
         hint = ""
         if state.no_sources:
-            where = escape(self.automation_path or str(home() / "automation.toml"))
+            where = escape(self.automation_path or str(strategy_home() / "automation.toml"))
             hint = (
                 '<div class="card hint"><p><strong>No signal sources or jobs yet.</strong> The '
                 'loop still handles ideas queued on <a href="/signals">Signals</a>, from '

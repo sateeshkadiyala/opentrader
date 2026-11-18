@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..connectors import ConnectorRef
 from ..connectors.credentials import credential_sources
-from ..core.paths import home
+from ..core.paths import home, strategy_home
 from ..firstrun import FILLED, KitSteps, from_settings, load_settings, update_settings
 from ..governance.risk import RiskLimits
 from ..governance.usage import hosted
@@ -63,7 +63,7 @@ def desk_state(found: Iterable[Kit] = ()) -> DeskState:
             continue  # needs no keys: no checklist item
         rows = credential_sources(desc, parsed.account)
         connected[ref] = all(source for f, source in rows if f.required)
-    desk = read_desk(home())
+    desk = read_desk(strategy_home())
     installed = plugin_ids()
     missing = {p for k in found for p in k.plugins if p not in installed}
     off = {p for k in found for p in k.plugins if not desk.has(p)} | missing

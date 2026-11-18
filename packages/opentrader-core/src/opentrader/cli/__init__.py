@@ -14,7 +14,7 @@ import sys
 import time as clock
 from pathlib import Path
 
-from ..core.paths import home
+from ..core.paths import MAIN, STRATEGY_ENV, StrategyError, home, strategy_home
 from ..core.ports import Port
 from ..firstrun import apply_settings, setup
 from ..plugins.desk import DeskFileError
@@ -156,12 +156,49 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
+def _pick_strategy(argv: list[str] | None) -> None:
+    """A --strategy NAME before the command picks the strategy, before anything reads the
+    files that depend on it (settings, the parser's defaults)."""
+    words = list(sys.argv[1:] if argv is None else argv)
+    for i, word in enumerate(words):
+        if not word.startswith("-"):
+            return  # the command: what follows is its own
+        if word == "--strategy" and i + 1 < len(words):
+            os.environ[STRATEGY_ENV] = words[i + 1]
+            return
+        if word.startswith("--strategy="):
+            os.environ[STRATEGY_ENV] = word.split("=", 1)[1]
+            return
+
+
+def _command_word(argv: list[str] | None) -> str | None:
+    words = list(sys.argv[1:] if argv is None else argv)
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+        elif word == "--strategy":
+            skip = True
+        elif not word.startswith("-"):
+            return word
+    return None
+
+
 def _main(argv: list[str] | None) -> int:
+    _pick_strategy(argv)
+    try:
+        strategy_home()  # an unknown strategy stops here, before anything is written
+    except StrategyError as exc:
+        if _command_word(argv) != "strategy":  # which still lists them, and can pick another
+            print(f"error: {exc} (`opentrader strategy use main` goes back)", file=sys.stderr)
+            return 2
+        os.environ[STRATEGY_ENV] = MAIN  # this command reads main's settings
     apply_settings()  # the model and keys `opentrader setup` saved, where the env has none
     parser = build_parser()
     state, risk_default, journal_default = defaults()
 
     args = parser.parse_args(argv)
+    args.raw_argv = list(sys.argv[1:] if argv is None else argv)
     if args.command == "setup":
         paper_default = os.environ.get("OPENTRADER_PAPER_STATE", str(state / "paper.json"))
 
@@ -243,6 +280,10 @@ def _main(argv: list[str] | None) -> int:
         return list_teams()
     if args.command == "plugins":
         return plugins_command(args)
+    if args.command == "strategy":
+        from .strategies import strategy_command
+
+        return strategy_command(args)
     if args.command == "kits":
         from .kits import kits_command
 

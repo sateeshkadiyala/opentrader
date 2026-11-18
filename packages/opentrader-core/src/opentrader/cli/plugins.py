@@ -8,7 +8,7 @@ import argparse
 import sys
 
 from ..connectors.mcp import McpConfigError
-from ..core.paths import home
+from ..core.paths import home, strategy_home
 from ..playbooks.packs import PackError, installed_packs
 from ..plugins import KINDS, Plugin, PluginHost, load_host
 from ..plugins.desk import desk_lock, desk_path, read_desk, switch, write_desk
@@ -44,7 +44,7 @@ def plugin_host() -> PluginHost:
         packs=packs,
         mcp_servers=servers,
         extras=extras(),
-        on=read_desk(where).has,
+        on=read_desk(strategy_home()).has,
     )
     for err in host.errors:
         print(f"warning: {err}", file=sys.stderr)
@@ -114,7 +114,7 @@ def set_on_desk(host: PluginHost, plugin_id: str, on: bool) -> int:
     ok, words = switch_plugin(host, plugin_id, on)
     print(words, file=sys.stdout if ok else sys.stderr)
     if ok:
-        print(f"saved in {desk_path(home())}")
+        print(f"saved in {desk_path(strategy_home())}")
     return 0 if ok else 1
 
 
@@ -130,7 +130,7 @@ def switch_plugin(host: PluginHost, plugin_id: str, on: bool) -> tuple[bool, str
     title = plugin.manifest.title
     if plugin.on == on:
         return True, f"{title} is already {'on' if on else 'off'} this desk."
-    where = home()
+    where = strategy_home()  # each strategy turns plugins on and off for itself
     with desk_lock(where):  # read, change and write as one, so two switches can't undo each other
         desk = switch(read_desk(where), plugin.id, on, [p.id for p in host.plugins])
         write_desk(where, desk, [])

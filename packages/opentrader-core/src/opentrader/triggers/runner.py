@@ -20,7 +20,7 @@ from ..core.models import AssetClass, Signal
 from ..core.ports import SignalSource
 from ..governance.calendar import MarketCalendar
 from ..governance.tools import GATE_APPROVED
-from ..journal import Journal
+from ..journal import Journal, scoped
 from ..runtime.engine import Engine, Session, TurnResult
 from .chat import message_signal, parse_call
 from .config import AutomationConfig, Job, Source
@@ -66,7 +66,7 @@ class Automation:
         self.asset_classes = asset_classes
         self.feeds = list(feeds)
         self.on_signal = on_signal
-        self.journal = journal
+        self.journal = scoped(journal)  # this strategy's events only
         self.config = config
         self.make_agent = make_agent
         self.signals = SignalQueue(journal)

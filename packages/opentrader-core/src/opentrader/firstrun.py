@@ -36,7 +36,7 @@ from .connectors.credentials import (
     require_keychain,
     store_name,
 )
-from .core.paths import home
+from .core.paths import MAIN, home, strategy, strategy_home
 from .surfaces.chat import PROVIDER_KEYS, PROVIDER_NAMES
 
 # the model each provider starts with when a key is pasted or found
@@ -46,8 +46,21 @@ OLLAMA_SHOWN = 5  # local models listed, at most
 OLLAMA_TIMEOUT = 1.5
 
 
+SETTINGS_FILE = "settings.toml"
+# what each strategy sets for itself, in its own settings.toml; the rest (the model, the
+# keys setup saved) is one for every strategy, in the home's
+STRATEGY_SETTINGS = ("kit", "broker", "playbook")
+SHARED_SETTINGS = ("model", "saved_keys")
+
+
 def settings_path() -> Path:
-    return home() / "settings.toml"
+    """The settings every strategy shares (and main's own)."""
+    return home() / SETTINGS_FILE
+
+
+def strategy_settings_path() -> Path:
+    """This strategy's own settings: main's are the home's settings.toml."""
+    return strategy_home() / SETTINGS_FILE
 
 
 def key_user(provider: str) -> str:
@@ -56,7 +69,17 @@ def key_user(provider: str) -> str:
 
 
 def load_settings(path: Path | None = None) -> dict[str, Any]:
-    path = path or settings_path()
+    """The settings in force: the shared ones, with this strategy's kit, broker and
+    playbook from its own file (or just the file at `path`)."""
+    if path is not None or strategy() == MAIN:
+        return _read_settings(path or settings_path())
+    shared = _read_settings(settings_path())
+    own = _read_settings(strategy_settings_path())
+    mine = {k: v for k, v in own.items() if k not in SHARED_SETTINGS}
+    return {k: v for k, v in shared.items() if k not in STRATEGY_SETTINGS} | mine
+
+
+def _read_settings(path: Path) -> dict[str, Any]:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -96,8 +119,22 @@ def save_settings(model: str, saved_keys: list[str], path: Path | None = None) -
 
 
 def update_settings(path: Path | None = None, **changes: Any) -> Path:
-    """Write settings.toml with `changes` over what it holds; None takes a setting out."""
-    path = path or settings_path()
+    """Write settings.toml with `changes` over what it holds; None takes a setting out. A
+    strategy's kit, broker and playbook go to its own file, the rest to the shared one.
+    Returns the file the last change went to."""
+    if path is not None or strategy() == MAIN:
+        return _write_settings(path or settings_path(), changes)
+    own = {k: v for k, v in changes.items() if k in STRATEGY_SETTINGS}
+    shared = {k: v for k, v in changes.items() if k not in STRATEGY_SETTINGS}
+    written = settings_path()
+    if shared:
+        written = _write_settings(written, shared)
+    if own:
+        written = _write_settings(strategy_settings_path(), own, shared=False)
+    return written
+
+
+def _write_settings(path: Path, changes: dict[str, Any], shared: bool = True) -> Path:
     try:
         current = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -118,7 +155,7 @@ def update_settings(path: Path | None = None, **changes: Any) -> Path:
             lines.append(f"{key} = [{', '.join(json.dumps(str(v)) for v in value)}]")
         else:
             lines.append(f"{key} = {json.dumps(str(value))}")
-    if "saved_keys" not in current:
+    if shared and "saved_keys" not in current:
         lines.append("saved_keys = []")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path

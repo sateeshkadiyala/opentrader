@@ -908,14 +908,15 @@ def test_the_inbox_reads_only_what_is_new(tmp_path):
     for _ in range(50):
         journal.record("model_turn", {})
     read = []
-    events = journal.events
+    seen = web.inbox.journal  # the inbox reads its strategy's view of the journal
+    events = seen.events
 
     def counting(**kw):
         found = events(**kw)
         read.extend(found)
         return found
 
-    journal.events = counting
+    seen.events = counting
     get(web, "/risk")  # its sidebar badge asks the inbox
     assert read == []
     second = queue_ticket(journal)
