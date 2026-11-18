@@ -149,3 +149,14 @@ def test_the_ui_switches_to_another_strategy_and_keeps_the_tab(
     (isolated_home / "desk.toml").write_text("not toml [")
     assert "desk.toml is not valid TOML" in switch("main") and server.app is now  # stayed
     assert strategy() == "swing"
+
+
+def test_the_switcher_mark_does_not_restyle_the_home_tiles():
+    import re
+
+    from opentrader.surfaces.web.assets import _CSS
+
+    # The Home money tiles own `.tile`; only one bare `.tile {` rule may exist,
+    # or another widget's square leaks into them (dark Home looked broken).
+    assert len(re.findall(r"(?m)^\.tile \{", _CSS)) == 1
+    assert ".switcher .mark {" in _CSS
