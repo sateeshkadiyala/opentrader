@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
+import io
 import os
 import sys
 import textwrap
 import threading
 import time as clock
-from datetime import UTC, date
+from collections.abc import Callable
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +34,14 @@ from ..connectors.mcp import (
 )
 from ..core.models import OrderIntent, OrderStatus, Side
 from ..core.options import resolve_instrument
-from ..core.paths import MODES_APPLY, STRATEGY_ENV, home, strategy, strategy_home
+from ..core.paths import (
+    MODES_APPLY,
+    STRATEGY_ENV,
+    home,
+    strategy,
+    strategy_home,
+    strategy_names,
+)
 from ..core.ports import BrokerPort, MarketDataPort
 from ..governance import (
     OrderGate,
@@ -39,11 +49,13 @@ from ..governance import (
     Ticket,
 )
 from ..governance.calendar import MARKET_TZ
+from ..governance.live import is_live_ref
 from ..governance.usage import (
     usage_path,
 )
 from ..journal import Journal
 from ..playbooks import load_library
+from ..surfaces.web.frame import Strategies, StrategyCard
 from ..teams import load_teams
 from ..triggers import (
     AutomationConfig,
@@ -516,6 +528,8 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         add_automation=None if hosted() else add_automation,
     )
 
+    strategies = Strategies(strategy, lambda: strategy_cards(journal, args.broker))
+
     return WebApp(
         journal,
         snapshot=lambda: ui_snapshot(args, desk_connectors, journal),
@@ -547,8 +561,31 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         connectors=connectors_panel,
         market=market_panel,
         kits=kit_panel,
+        strategies=strategies,
         remote=remote,
     )
+
+
+_INBOXES: dict[tuple[str, str], Inbox] = {}  # each strategy's, kept: it reads only what's new
+
+
+def strategy_cards(journal: Journal, broker: str | None) -> list[StrategyCard]:
+    """Every strategy for the switcher: its account and what waits in its inbox. The one
+    this UI shows uses the account it opened."""
+    from .strategies import summary
+
+    now = datetime.now(UTC)
+    current = strategy()
+    cards = []
+    for name in strategy_names():
+        account = (broker if name == current and broker else None) or summary(name)["broker"]
+        key = (journal.path, name)
+        inbox = _INBOXES.get(key)
+        if inbox is None:
+            inbox = _INBOXES[key] = Inbox(journal.view(name))
+        waiting = len(inbox.pending(now))
+        cards.append(StrategyCard(name, account, is_live_ref(account), waiting))
+    return cards
 
 
 def ui_remote(args: argparse.Namespace) -> tuple[Any, Any, list[str]]:
@@ -789,14 +826,17 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"error: can't listen on {where}: {exc}", file=sys.stderr)
         return 2
     server.start()
+    # so the loop's ticket alerts can link to this UI's inbox (never with the key)
+    loop_env = {UI_PORT_ENV: str(server.port)}
+    if remote is not None:
+        loop_env[UI_URL_ENV] = remote.plan.url(server.port)
     if app.runner is not None:
-        # so the loop's ticket alerts can link to this UI's inbox (never with the key)
-        env = {UI_PORT_ENV: str(server.port)}
-        if remote is not None:
-            env[UI_URL_ENV] = remote.plan.url(server.port)
-        app.runner.env = {**(app.runner.env or {}), **env}
+        app.runner.env = {**(app.runner.env or {}), **loop_env}
         app.runner.start()
         print("signal loop started: signals become inbox tickets (see Activity in the UI)")
+    raw = getattr(args, "raw_argv", None)
+    if raw is not None and app.strategies is not None:
+        app.strategies.switch = strategy_switcher(server, raw, journal_path, remote, loop_env)
     print(f"opentrader UI at {server.login_url}")
     if args.gateway_socket:
         print(f"behind the hosted gateway, on {args.gateway_socket} · Ctrl-C stops")
@@ -830,6 +870,78 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         print("\nstopped")
         return 0
     finally:
-        if app.runner is not None:
-            app.runner.stop()
+        if server.app.runner is not None:
+            server.app.runner.stop()
         server.stop()
+
+
+def strategy_switcher(
+    server: Any, raw: list[str], journal_path: str, remote: Any, loop_env: dict[str, str]
+) -> Callable[[str], str | None]:
+    """Switching the UI to another strategy: its settings fill this process's defaults, the
+    UI is built again for it (its account, playbook, plugins, chats and signal loop), and the
+    server serves that from the next request. The tab, the sign-in and the key stay. Flags
+    `opentrader ui` was started with still apply. Returns None, or why it didn't switch, in
+    which case the UI stays as it was."""
+    from ..firstrun import FILLED, SETTING_ENV, apply_settings
+    from ..plugins.desk import DeskFileError, read_desk
+    from .parser import build_parser
+    from .strategies import use_strategy
+
+    lock = threading.Lock()
+
+    def switch(name: str) -> str | None:
+        with lock:
+            if name not in strategy_names():
+                return f"there is no strategy {name!r}"
+            old = server.app
+            before = strategy()
+            if name == before:
+                return None
+            try:  # its own files, before anything changes: a broken one keeps the UI here
+                read_desk(strategy_home(name))
+            except DeskFileError as exc:
+                return str(exc)
+            saved = {var: os.environ.get(var) for var in (STRATEGY_ENV, *SETTING_ENV.values())}
+            filled = dict(FILLED)
+
+            def put_back() -> None:
+                for var, value in saved.items():
+                    if value is None:
+                        os.environ.pop(var, None)
+                    else:
+                        os.environ[var] = value
+                FILLED.clear()
+                FILLED.update(filled)
+
+            for var in SETTING_ENV.values():  # the last strategy's defaults, not yours
+                if var in FILLED and os.environ.get(var) == FILLED[var]:
+                    os.environ.pop(var)
+                    FILLED.pop(var)
+            os.environ[STRATEGY_ENV] = name
+            try:
+                apply_settings()
+                args = build_parser().parse_args(raw)
+                args.raw_argv = raw
+                new = build_ui(args, journal_path, remote)
+            except Exception as exc:  # a broken settings file, say: stay where we were
+                put_back()
+                return f"{type(exc).__name__}: {exc}"
+            new.key, new.port = old.key, old.port
+            if remote is not None:  # sign-ins are recorded in the open journal
+                remote.record = new.journal.record
+            new.strategies.switch = old.strategies.switch
+            if old.runner is not None:
+                old.runner.stop()
+            server.app = new
+            if new.runner is not None:
+                new.runner.env = {**(new.runner.env or {}), **loop_env}
+                new.runner.start()
+            # the next `opentrader` command, and the next `opentrader ui`, start here too
+            with contextlib.redirect_stdout(io.StringIO()):
+                use_strategy(name)
+            # pages still being served by the old app finish first
+            threading.Timer(30, old.journal.close).start()
+            return None
+
+    return switch

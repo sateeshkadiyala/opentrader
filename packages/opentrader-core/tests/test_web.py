@@ -132,7 +132,7 @@ def test_the_desk_shows_the_account(tmp_path):
     web, _, _ = app(tmp_path, snapshot=lambda: snap)
     body = get(web, "/").body
     assert "$58,400.00" in body and "NVDA" in body and "+$400.00" in body
-    assert "Halt all trading" in body and "tickets waiting" not in body
+    assert "Stop all trading" in body and "tickets waiting" not in body
     # P&L and its percent share a column, so the table fits beside the chat
     assert '+$400.00</span><br><small class="good">+5.00%</small>' in body
     assert "P&amp;L %" not in body
@@ -167,8 +167,11 @@ def test_approve_and_decline_from_the_inbox(tmp_path):
 def test_halt_and_resume(tmp_path):
     web, journal, _ = app(tmp_path)
     post(web, "/halt", "", origin="http://127.0.0.1:8700")
-    assert (tmp_path / "HALT").exists() and "Kill switch on" in get(web, "/").body
+    page = get(web, "/trades").body  # on every page: stopped, with Resume beside it
+    assert (tmp_path / "HALT").exists() and "Trading stopped" in page
+    assert 'action="/resume"' in page and "Stop all trading" not in page
     post(web, "/resume", "")
+    assert "Stop all trading" in get(web, "/trades").body
     assert not (tmp_path / "HALT").exists()
     assert [e.kind for e in journal.events() if e.kind in ("halted", "resumed")] == [
         "halted",
@@ -192,7 +195,7 @@ def test_outside_text_is_escaped(tmp_path):
     web, journal, _ = app(tmp_path)
     evil = manual_signal("x", "AAPL", Side.BUY, NOW, source="<script>alert(1)</script>")
     SignalQueue(journal).submit(evil)
-    for page in ("/signals", "/journal"):
+    for page in ("/signals", "/trades"):
         body = get(web, page).body
         assert "<script>" not in body and "&lt;script&gt;" in body
     assert "<script>" not in get(web, "/?msg=<script>").body
@@ -205,13 +208,13 @@ def test_every_page_renders(tmp_path):
         "/",
         "/inbox",
         "/signals",
-        "/journal",
-        "/journal?all=1",
-        "/report?days=7",
+        "/trades",
+        "/trades?all=1",
+        "/results?days=7",
         "/risk",
     ):
         assert get(web, path).status == 200, path
-    assert "waiting in the inbox" in get(web, f"/journal?ticket={ticket}").body
+    assert "waiting in the inbox" in get(web, f"/trades?ticket={ticket}").body
     assert "Max order size ($)" in get(web, "/risk").body
     missing = get(web, "/nope")
     assert missing.status == 404 and '<a href="/">Back to the Desk</a>' in missing.body
@@ -225,7 +228,7 @@ def test_the_server_over_a_socket(tmp_path):
         jar = http.cookiejar.CookieJar()
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
         with opener.open(server.login_url, timeout=5) as resp:
-            assert resp.status == 200 and "Desk" in resp.read().decode()
+            assert resp.status == 200 and "<h1>Home</h1>" in resp.read().decode()
             assert "default-src 'none'" in resp.headers["Content-Security-Policy"]
         assert server.httpd.server_address[0] == "127.0.0.1"
     finally:
@@ -729,10 +732,10 @@ def test_sidebar_lists_saved_chats(tmp_path):
     )
     web, _, _ = app(tmp_path)
     web.chat = WebChat(lambda c: None, str, store=store)
-    body = get(web, "/journal").body
+    body = get(web, "/trades").body
     assert "&lt;b&gt;NVDA plan&lt;/b&gt;" in body and 'value="aaaaaaaaaaaa"' in body
     resp = post(web, "/chat/open", f"id={'a' * 12}&back=/journal")
-    assert dict(resp.headers)["Location"].startswith("/journal?msg=Opened")
+    assert dict(resp.headers)["Location"].startswith("/trades?msg=Opened")
 
 
 @pytest.mark.usefixtures("old_quotes_ok")
@@ -946,9 +949,9 @@ def test_the_pill_names_the_broker_mode(monkeypatch, tmp_path):
     web, _, _ = app(tmp_path)
     assert '<span class="pill none"' in get(web, "/").body and "no broker" in get(web, "/").body
     web.broker_mode = lambda: "paper"
-    assert '<span class="pill ">paper</span>' in get(web, "/inbox").body
+    assert '<span class="pill">PAPER</span>' in get(web, "/inbox").body
     web.broker_mode = lambda: "live"
-    assert '<span class="pill live">live</span>' in get(web, "/inbox").body
+    assert '<span class="pill live">LIVE</span>' in get(web, "/inbox").body
     # the real UI: from the opened broker, and "no broker" when it can't be opened
     captured = []
     monkeypatch.setattr(cli, "serve_ui", lambda args, path: captured.append(args) or 0)
@@ -958,7 +961,7 @@ def test_the_pill_names_the_broker_mode(monkeypatch, tmp_path):
     cli.main(["ui", "--journal", journal, *data])
     real = cli.build_ui(captured[-1], journal)
     real.key, real.port = "k3y", 8700
-    assert '<span class="pill ">paper</span>' in get(real, "/inbox").body
+    assert '<span class="pill">PAPER</span>' in get(real, "/inbox").body
     cli.main(["ui", "--journal", journal, *data, "--broker", "nope"])
     broken = cli.build_ui(captured[-1], journal)
     broken.key, broken.port = "k3y", 8700
@@ -981,10 +984,10 @@ def test_a_halt_shows_on_every_page(tmp_path):
 
     web, _, _ = app(tmp_path)
     web.chat = WebChat(lambda c: None, str)
-    for path in ("/", "/inbox", "/journal", "/risk", "/signals"):
+    for path in ("/", "/inbox", "/trades", "/risk", "/signals"):
         assert "Trading is halted" not in get(web, path).body
     (tmp_path / "HALT").touch()  # set from the CLI or Telegram, not this page
-    for path in ("/", "/inbox", "/journal", "/risk", "/signals"):
+    for path in ("/", "/inbox", "/trades", "/risk", "/signals"):
         assert '<div class="halted" role="alert">' in get(web, path).body, path
     assert __import__("json").loads(get(web, "/chat/log").body)["halted"] is True
     script = get(web, "/app.js").body
@@ -1001,15 +1004,15 @@ def test_chat_errors_are_red():
 @pytest.mark.parametrize("days", ["1e400", "1e9", "nan", "-5", "inf", "abc", "99999999999"])
 def test_report_days_never_fail(tmp_path, days):
     web, _, _ = app(tmp_path)
-    resp = get(web, f"/report?days={days}")
+    resp = get(web, f"/results?days={days}")
     assert resp.status == 200 and "Results for the last 30 days" in resp.body
 
 
 def test_report_days_choices(tmp_path):
     web, _, _ = app(tmp_path)
-    assert "the last 7 days" in get(web, "/report?days=7").body
-    assert "all time" in get(web, "/report?days=0").body
-    assert "all time" in get(web, "/report?days=all").body
+    assert "the last 7 days" in get(web, "/results?days=7").body
+    assert "all time" in get(web, "/results?days=0").body
+    assert "all time" in get(web, "/results?days=all").body
 
 
 @pytest.mark.parametrize(
@@ -1346,16 +1349,16 @@ def test_the_sidebar_says_when_the_loops_last_pass_failed(tmp_path):
             return RunnerState(True, NOW, None, tuple(self.lines))
 
     web.runner = Runner(lines)
-    side = get(web, "/journal").body
-    assert '<span class="warn">●</span> Signal loop running, last pass failed:' in side
+    side = get(web, "/trades").body
+    assert '<span class="dot warn"></span>Last signal failed:' in side
     assert "LLMError: Connection error to the model provider, after a…" in side
     page = get(web, "/activity").body
     assert 'class="dot warn"' in page and "The last pass failed: LLMError" in page
     # no sources and no jobs: how to add one
     assert "No signal sources or jobs yet" in page and "[[sources]]" in page
     web.runner = Runner([*lines, "09:33:00  signal:s3: no order. Not a setup."])
-    side = get(web, "/journal").body
-    assert "last pass failed" not in side and '<span class="good">●</span> Signal loop' in side
+    side = get(web, "/trades").body
+    assert "Last signal failed" not in side and '<span class="dot good"></span>Agent ready' in side
     web.runner = Runner([*lines[:1], "reading 1 chat(s) from telegram:main", *lines[1:]])
     assert "No signal sources" not in get(web, "/activity").body
 
@@ -1444,19 +1447,19 @@ def test_the_journal_puts_more_events_in_words(tmp_path):
 
 def test_empty_pages_say_so(tmp_path):
     web, _, _ = app(tmp_path)
-    assert "Nothing in the journal yet" in get(web, "/journal").body
-    assert "<th>When</th>" not in get(web, "/journal").body
-    report = get(web, "/report").body
+    assert "Nothing in the journal yet" in get(web, "/trades").body
+    assert "<th>When</th>" not in get(web, "/trades").body
+    report = get(web, "/results").body
     assert "No closed trades yet in the last 30 days" in report and "<th>Trades</th>" not in report
     assert "Nothing waiting" in get(web, "/inbox").body
 
 
 def test_results_mark_the_window_and_counts_read_right(tmp_path):
     web, _, _ = app(tmp_path)
-    body = get(web, "/report?days=7").body
+    body = get(web, "/results?days=7").body
     assert '<strong class="chosen" aria-current="page">7 days</strong>' in body
-    assert '<a href="/report?days=30">30 days</a>' in body
-    body = get(web, "/report?days=all").body
+    assert '<a href="/results?days=30">30 days</a>' in body
+    body = get(web, "/results?days=all").body
     assert '<strong class="chosen" aria-current="page">all time</strong>' in body
     from opentrader.surfaces.web.common import _count
 
@@ -1564,8 +1567,8 @@ def test_screen_readers_hear_the_chat_and_the_inbox(tmp_path):
 
     web, journal, _ = app(tmp_path)
     queue_ticket(journal)
-    body = get(web, "/journal").body
-    assert 'aria-label="1 ticket waiting"' in body
+    body = get(web, "/trades").body
+    assert 'aria-label="1 signal waiting for you"' in body
     assert '<button class="small" aria-label="Open symbol">Go</button>' in body
     web.chat = WebChat(lambda c: None, str)
     assert 'id="log" aria-live="polite"' in get(web, "/").body
@@ -1617,7 +1620,7 @@ def test_settings_pages_render_under_one_nav_entry(tmp_path):
     web, _, _ = app(tmp_path)
     web.risk_path = tmp_path / "risk.toml"
     body = get(web, "/settings").body
-    assert '<a href="/settings" class="here" aria-current="page"><span>Settings</span>' in body
+    assert '<a href="/settings" class="foot here" aria-current="page"><span>Settings</span>' in body
     assert '<a href="/risk"' not in body  # the old Risk entry is under Settings now
     for path in (
         "/settings/doctor",
@@ -1628,7 +1631,7 @@ def test_settings_pages_render_under_one_nav_entry(tmp_path):
     ):
         page = get(web, path)
         assert page.status == 200, path
-        assert 'class="here" aria-current="page"><span>Settings</span>' in page.body, path
+        assert 'class="foot here" aria-current="page"><span>Settings</span>' in page.body, path
         assert '<p class="windows tabs">' in page.body, path
 
 
@@ -1887,9 +1890,9 @@ def test_waiting_tickets_show_in_the_title_and_the_poll(tmp_path):
     import json
 
     web, journal, _ = app(tmp_path)
-    assert "<title>Desk · opentrader</title>" in get(web, "/").body
+    assert "<title>Home · opentrader</title>" in get(web, "/").body
     ticket = queue_ticket(journal)
-    for path in ("/", "/journal", "/settings"):
+    for path in ("/", "/trades", "/settings"):
         assert "<title>(1) " in get(web, path).body, path
     data = json.loads(get(web, "/inbox/poll").body)
     assert data["n"] == 1 and data["tickets"][0]["id"] == ticket
@@ -1931,7 +1934,7 @@ def test_the_sidebar_lists_30_chats_and_links_the_older_ones(tmp_path):
     store = saved_chats(tmp_path, 34)
     web, _, _ = app(tmp_path)
     web.chat = WebChat(lambda c: None, str, store=store)
-    side = get(web, "/journal").body.split('<main class="center"')[0]
+    side = get(web, "/trades").body.split('<main class="center"')[0]
     assert "chat 29" in side and "chat 30" not in side
     assert '<a href="/chats#older">Older chats (4)</a>' in side
     page = get(web, "/chats").body
@@ -2154,8 +2157,10 @@ def test_the_inbox_lists_the_order_tickets_open_reviews(monkeypatch, tmp_path):
     keep = f'name="review" value="{token}"><input type="hidden" name="back" value="/inbox">'
     assert page.count(keep) == 2 and 'id="review"' not in page  # Approve and Discard
     # counted in the sidebar, the title and the poll, but never notified: they're the user's
-    assert "<title>(2) Inbox" in page and '<span class="badge" aria-label="2 tickets' in page
-    assert "<title>(2) Signals" in get(web, "/signals").body
+    assert (
+        "<title>(2) Waiting for you" in page and '<span class="badge" aria-label="2 signals' in page
+    )
+    assert "<title>(2) All signals" in get(web, "/signals").body
     poll = json.loads(get(web, "/inbox/poll").body)
     assert poll == {"n": 2, "tickets": []}
     # approved from the inbox: placed once, back on the inbox, saying where it is now
@@ -2167,11 +2172,11 @@ def test_the_inbox_lists_the_order_tickets_open_reviews(monkeypatch, tmp_path):
     assert (
         "Bought 4 ABC at 10.50. It&#x27;s on the" not in page
         and 'Bought 4 ABC at 10.50. It\'s on the <a href="/">Desk</a> under Positions (its '
-        f'exits under Open orders) and in the <a href="/journal?ticket={order.ticket_id}">'
+        f'exits under Open orders) and in the <a href="/trades?ticket={order.ticket_id}">'
         "Journal</a>."
         in page
     ), page
-    assert page.count("Order ticket · ABC.") == 1 and "<title>(1) Inbox" in page
+    assert page.count("Order ticket · ABC.") == 1 and "<title>(1) Waiting for you" in page
     # the same review from its symbol page: gone
     resp = post(web, "/trade/confirm", f"review={token}&back=%2Fsymbol%3Fs%3DABC")
     assert flash(resp).startswith("/symbol?s=ABC&msg=Nothing placed: that review is gone")
@@ -2204,7 +2209,7 @@ def test_approve_and_discard_say_where_the_order_is(monkeypatch, tmp_path):
     [order] = journal.events(kind="order", limit=1)
     assert (
         'Bought 4 ABC at 10.50. It\'s on the <a href="/">Desk</a> under Positions and in the '
-        f'<a href="/journal?ticket={order.ticket_id}">Journal</a>.'
+        f'<a href="/trades?ticket={order.ticket_id}">Journal</a>.'
     ) in get(web, location).body
     # a resting order: under Open orders
     token = review_token(ticket(web, quantity="2", order_type="limit", limit_price="9"))
@@ -2596,7 +2601,7 @@ def _links(body):
 
     return {
         m.group(2): unescape(m.group(1))
-        for m in re.finditer(r'<a href="(/journal\?[^"]*)" rel="(prev|next)"', body)
+        for m in re.finditer(r'<a href="(/trades\?[^"]*)" rel="(prev|next)"', body)
     }
 
 
@@ -2605,7 +2610,7 @@ def test_journal_pages_older_and_newer(tmp_path):
     for i in range(250):
         journal.record("note", {"symbol": "AAPL" if i % 2 else "MSFT", "i": i})
         journal.record("model_turn", {"tool_calls": [], "text": "hm"})  # hidden unless asked
-    first = get(web, "/journal").body
+    first = get(web, "/trades").body
     assert first.count("<tr>") == 101 and "Older" in first  # a header row and 100 events
     assert set(_links(first)) == {"next"}
     second = get(web, _links(first)["next"]).body
@@ -2615,7 +2620,7 @@ def test_journal_pages_older_and_newer(tmp_path):
     back = get(web, _links(third)["prev"]).body
     assert back.count("<tr>") == 101
     assert _links(back)["next"] == _links(second)["next"]  # the same page as before
-    shown = get(web, "/journal?all=1").body
+    shown = get(web, "/trades?all=1").body
     assert "model_turn" in shown and "model_turn" not in first.split("<table")[1]
 
 
@@ -2629,7 +2634,7 @@ def test_journal_filters_by_kind_symbol_and_day(tmp_path):
         clock["now"] = datetime(2026, 10, 1, 16, tzinfo=UTC) + timedelta(days=day)
         journal.record("signal", {"signal": manual_signal(f"s{day}", "NVDA", Side.BUY, NOW)})
         journal.record("halted", {"by": "me"})
-    body = get(web, "/journal?kind=signal&symbol=nvda&from=2026-10-03&to=2026-10-05").body
+    body = get(web, "/trades?kind=signal&symbol=nvda&from=2026-10-03&to=2026-10-05").body
     rows = body.split("<table")[1]
     assert rows.count("<tr>") == 4 and "halted" not in rows
     assert "Oct 05" in rows and "Oct 06" not in rows and "Oct 02" not in rows
@@ -2638,14 +2643,14 @@ def test_journal_filters_by_kind_symbol_and_day(tmp_path):
         and 'value="NVDA"' in body
         and '<option value="signal" selected' in body
     )
-    assert "Nothing matches" in get(web, "/journal?symbol=AAPL").body
-    assert "Nothing matches" in get(web, "/journal?from=2027-01-01").body
+    assert "Nothing matches" in get(web, "/trades?symbol=AAPL").body
+    assert "Nothing matches" in get(web, "/trades?from=2027-01-01").body
     # nonsense is ignored, not an error
     for q in ("kind=<x>", "symbol=<x>", "from=yesterday", "older=abc", "newer=-1"):
-        assert get(web, f"/journal?{q}").status == 200, q
+        assert get(web, f"/trades?{q}").status == 200, q
     for q in ("older=%C2%B2", "newer=%D9%A3", f"older={10**30}", f"newer={10**30}"):
-        assert get(web, f"/journal?{q}").status == 200, q
-    assert "&lt;x&gt;" not in get(web, "/journal?kind=<x>").body
+        assert get(web, f"/trades?{q}").status == 200, q
+    assert "&lt;x&gt;" not in get(web, "/trades?kind=<x>").body
 
 
 def test_journal_stays_fast_on_a_long_journal(tmp_path):
@@ -2675,17 +2680,17 @@ def test_journal_stays_fast_on_a_long_journal(tmp_path):
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
-    get(web, "/journal?symbol=RARE")  # the first symbol query notes every event's symbols
+    get(web, "/trades?symbol=RARE")  # the first symbol query notes every event's symbols
     statements = []
     journal._db.set_trace_callback(statements.append)
     pages = [
-        "/journal",
-        "/journal?older=50000",
-        "/journal?newer=50000",
-        "/journal?symbol=RARE",
-        "/journal?symbol=AAPL&older=60000",
-        "/journal?kind=memo&from=2026-02-01&to=2026-02-10",
-        "/journal?all=1&older=1000",
+        "/trades",
+        "/trades?older=50000",
+        "/trades?newer=50000",
+        "/trades?symbol=RARE",
+        "/trades?symbol=AAPL&older=60000",
+        "/trades?kind=memo&from=2026-02-01&to=2026-02-10",
+        "/trades?all=1&older=1000",
     ]
     for path in pages:
         statements.clear()
@@ -2708,11 +2713,11 @@ def test_theme_cookie_sets_the_page_theme(tmp_path):
     assert "prefers-color-scheme: dark" in page and ':root[data-theme="dark"]' in page
     assert 'value="auto" aria-pressed="true"' in page
     resp = post(web, "/theme", "theme=dark&back=/journal")
-    assert resp.status == 303 and dict(resp.headers)["Location"] == "/journal"
+    assert resp.status == 303 and dict(resp.headers)["Location"] == "/trades"
     cookie = dict(resp.headers)["Set-Cookie"]
     assert cookie.startswith("opentrader_theme=dark;") and "SameSite=Strict" in cookie
     dark = web.handle(
-        "GET", "/journal", {**HOST, "cookie": "opentrader_ui_8700=k3y; opentrader_theme=dark"}
+        "GET", "/trades", {**HOST, "cookie": "opentrader_ui_8700=k3y; opentrader_theme=dark"}
     )
     assert dark.body.startswith('<!doctype html><html lang="en" data-theme="dark">')
     assert 'value="dark" aria-pressed="true"' in dark.body
@@ -2847,7 +2852,7 @@ def test_results_show_curves_a_calendar_and_symbols(tmp_path):
         "AAPL": (2, D(70)),
         "MSFT": (1, D(50)),
     }
-    body = get(web, "/report").body
+    body = get(web, "/results").body
     assert 'aria-label="equity of paper:main"' in body and "$10,100.00" in body
     assert 'aria-label="realized P&amp;L, added up"' in body and "break-even" in body
     assert body.count(' wide" viewBox') == 2 and body.count(' narrow" viewBox') == 2
@@ -2871,13 +2876,13 @@ def test_results_window_and_the_month_grid(tmp_path):
     web, journal, _ = app(tmp_path)
     _traded_journal(journal)
     web.journal = journal
-    body = get(web, "/report?days=7").body
+    body = get(web, "/results?days=7").body
     assert "Equity · paper:main" in body
     cal = pnl_calendar(2026, 2, {})
     assert "<caption>February 2026" in cal and cal.count("<tr>") == 6  # head and 5 weeks
     web, journal, _ = app(tmp_path)
     _traded_journal(journal, snapshots=False)
-    body = get(web, "/report").body
+    body = get(web, "/results").body
     assert "No equity snapshots in this window" in body and "Realized P&amp;L" in body
     from datetime import date
 

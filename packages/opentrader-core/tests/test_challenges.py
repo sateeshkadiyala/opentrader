@@ -483,11 +483,11 @@ def post(app, path, body):
 def test_challenges_page(tmp_path):
     journal = Journal(check_same_thread=False)
     app = web(tmp_path, journal)
-    assert 'href="/report/challenges"' in get(app, "/report").body
-    page = get(app, "/report/challenges").body
+    assert 'href="/results/challenges"' in get(app, "/results").body
+    page = get(app, "/results/challenges").body
     assert '<form method="post" action="/challenges/start"' in page
     assert '<option value="swing">swing</option>' in page
-    assert 'href="/report" class="here"' in page  # Results stays lit in the menu
+    assert 'href="/results" class="here"' in page  # Results stays lit in the menu
     said = post(app, "/challenges/start", "name=Oct+Swing&goal=5&days=30&max_drawdown=5")
     assert "a name is 1 to 40 letters" in said.lower()
     said = post(app, "/challenges/start", "name=oct&goal=abc&days=30")
@@ -499,12 +499,12 @@ def test_challenges_page(tmp_path):
     (c,) = challenges(journal)
     assert c.max_risk_pct is None and c.max_drawdown_pct is None and c.playbook == "swing"
     assert c.require_stop
-    page = get(app, "/report/challenges").body
+    page = get(app, "/results/challenges").body
     assert 'role="progressbar"' in page and 'aria-valuenow="0"' in page
     assert "trade only with the swing playbook" in page and "/challenges/start" not in page
     said = post(app, "/challenges/stop", "name=oct")
     assert "Challenge stopped" in said
-    page = get(app, "/report/challenges").body
+    page = get(app, "/results/challenges").body
     assert "<h2>Past challenges</h2>" in page and "Stopped early" in page
     assert "/challenges/start" in page  # a new one can start
     assert "already over" in post(app, "/challenges/stop", "name=oct")
@@ -513,7 +513,7 @@ def test_challenges_page(tmp_path):
 def test_challenges_need_a_paper_account(tmp_path):
     journal = Journal(check_same_thread=False)
     live = web(tmp_path, journal, mode="live")
-    page = get(live, "/report/challenges").body
+    page = get(live, "/results/challenges").body
     assert "Challenges run on a paper account" in page and "/challenges/start" not in page
     assert "paper account only" in post(live, "/challenges/start", "name=x&goal=5&days=30")
     assert challenges(journal) == []
@@ -521,7 +521,7 @@ def test_challenges_need_a_paper_account(tmp_path):
 
 def test_challenge_form_messages(tmp_path):
     journal = Journal(check_same_thread=False)
-    page = get(web(tmp_path, journal, mode="live"), "/report/challenges").body
+    page = get(web(tmp_path, journal, mode="live"), "/results/challenges").body
     assert "<code>--broker alpaca:paper</code>" in page
     said = post(web(tmp_path, journal), "/challenges/start", "name=oct&goal=5&days=abc")
     assert said.endswith("Check the numbers: whole days, percentages 0 to 100.")

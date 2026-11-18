@@ -78,7 +78,6 @@ from .html import _page
 from .market import _code
 from .parts import (
     _REAL_MONEY,
-    _RESUME_ASK,
     _day_label,
     _empty,
     _mask,
@@ -165,9 +164,9 @@ class DeskPages(AppBase):
             return ""
         i = o.intent
         journal = (
-            f"/journal?ticket={quote(event.ticket_id)}"
+            f"/trades?ticket={quote(event.ticket_id)}"
             if event.ticket_id
-            else f"/journal?symbol={quote(i.instrument.symbol)}"
+            else f"/trades?symbol={quote(i.instrument.symbol)}"
         )
         in_journal = f'the <a href="{escape(journal)}">Journal</a>'
         desk = '<a href="/">Desk</a>'
@@ -223,21 +222,9 @@ class DeskPages(AppBase):
     def _dashboard(self, query: dict[str, str]) -> tuple[str, str]:
         now = datetime.now(UTC)
         session = self.calendar.session(now)
-        market = "open" if session.open else "closed"
-        why = f" ({escape(session.reason)})" if session.reason else ""
-        halted = self.halt_path.exists()
-        switch = (
-            '<form method="post" action="/resume" class="switch"><span class="bad">Kill switch '
-            f"on: no new orders.</span> {_RESUME_ASK}<button>Resume trading</button></form>"
-            if halted
-            else '<form method="post" action="/halt" class="switch"><span class="muted">Trading '
-            'allowed.</span> <button class="danger">Halt all trading</button></form>'
-        )
-        dot = "good" if session.open else "muted"
-        parts = [
-            f'<div class="bar"><span><span class="dot {dot}"></span>The market is {market}'
-            f"{why}.</span>{switch}</div>"
-        ]
+        parts = []
+        if not session.open and session.reason:  # the status line says closed; this says why
+            parts.append(f'<p class="muted">{escape(session.reason.capitalize())}.</p>')
         snap = self.snapshot()
         if not (self.journal.count("onboarding_hidden") or self.journal.count("onboarding_done")):
             steps = self._onboarding(snap)
@@ -278,9 +265,9 @@ class DeskPages(AppBase):
         rate = f", {month.win_rate:.0f}% won" if month.win_rate is not None else ""
         parts.append(
             f'<p class="muted">Last 30 days: {_count(month.trades, "closed trade")}{rate}, P&amp;L '
-            f'{_signed(month.pnl)}. <a href="/report">Results</a></p>'
+            f'{_signed(month.pnl)}. <a href="/results">Results</a></p>'
         )
-        return "Desk", "\n".join(parts)
+        return "Home", "\n".join(parts)
 
     def _stops_not_placed(self, snap: Snapshot, now: datetime) -> str:
         """A warning for each crypto buy whose stop-loss the gate couldn't place, while the
@@ -339,7 +326,7 @@ class DeskPages(AppBase):
             + _table(["When", "What happened", "Cash"], rows, num=(2,))
             + '<p class="muted">Options held past the close on their expiry day are exercised '
             "or assigned when a cent or more in the money, and expire worthless otherwise. "
-            '<a href="/journal">Journal</a></p>'
+            '<a href="/trades">Journal</a></p>'
         )
 
     def _tiles(self, snap: Snapshot, now: datetime) -> str:
@@ -510,7 +497,7 @@ class DeskPages(AppBase):
             parts.append(self._event_table(mentions[:15]))
             if len(mentions) > 15:
                 parts.append(
-                    f'<p><a href="/journal?symbol={quote(symbol)}">Everything about {symbol} '
+                    f'<p><a href="/trades?symbol={quote(symbol)}">Everything about {symbol} '
                     "in the journal</a></p>"
                 )
         else:

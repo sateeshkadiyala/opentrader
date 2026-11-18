@@ -12,13 +12,13 @@ from ..chat import (
     Entry,
     WebChat,
     missing_key,
-    shorten,
 )
 from ..markdown import render as markdown
 from ..runner import RunnerState
 from .assets import _CSS
-from .common import THEMES, _count
+from .common import THEMES
 from .forms import _ticket_body
+from .frame import Strategies, nav, switcher
 from .parts import (
     _ADD_PLUGIN,
     _CODE_BOX,
@@ -31,18 +31,6 @@ from .parts import (
     _back_field,
 )
 
-_NAV = [
-    ("/", "Desk"),
-    ("/inbox", "Inbox"),
-    ("/signals", "Signals"),
-    ("/activity", "Activity"),
-    ("/journal", "Journal"),
-    ("/report", "Results"),
-    ("/backtest", "Backtest"),
-    ("/marketplace", "Marketplace"),
-    ("/settings", "Settings"),
-]
-
 
 def _page(
     title: str,
@@ -52,9 +40,11 @@ def _page(
     chat: str = "",
     live: bool = False,
     waiting: int = 0,
+    top: str = "",
 ) -> str:
-    """A whole page. `waiting` tickets in the inbox show in the tab's title, "(2) Desk ·
-    opentrader", which the script keeps current."""
+    """A whole page. `waiting` tickets in the inbox show in the tab's title, "(2) Home ·
+    opentrader", which the script keeps current. `top` is the status line and the tab's
+    pages, above the title."""
     solo = "" if side else " solo"
     script = '<script src="/app.js"></script>' if chat or side else ""
     badge = f"({waiting}) " if waiting else ""
@@ -63,7 +53,7 @@ def _page(
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{badge}{escape(title)} · opentrader</title><style>{_CSS}</style></head>"
         f'<body><div class="app{solo}">{side}'
-        f'<main class="center" data-live="{int(live)}"><div class="inner">'
+        f'<main class="center" data-live="{int(live)}">{top}<div class="inner">'
         f"<h1>{escape(title)}</h1>{body}</div></main>{chat}</div>{script}</body></html>"
     )
 
@@ -75,13 +65,13 @@ _NO_SIGNALS = (
     '<div class="empty">No signals yet. Signals are trade calls from your sources (set up on '
     '<a href="/activity">Activity</a>) or from the form above. Orders from a symbol\'s order '
     'ticket aren\'t signals: they wait in the <a href="/inbox">Inbox</a>, then show in the '
-    '<a href="/journal">Journal</a>.</div>'
+    '<a href="/trades">Journal</a>.</div>'
 )
 
 
 _ORDERS_ELSEWHERE = (
     "Orders from a symbol's order ticket don't go through the loop: find them in the "
-    '<a href="/inbox">Inbox</a> and the <a href="/journal">Journal</a>.'
+    '<a href="/inbox">Inbox</a> and the <a href="/trades">Journal</a>.'
 )
 
 
@@ -92,8 +82,8 @@ _SHEET = "#chat"  # on a phone, a chat form's redirect comes back to the open ch
 
 
 _HALTED = (
-    '<div class="halted" role="alert"><strong>Trading is halted.</strong> Every new order is '
-    'blocked until you resume trading on the <a href="/">Desk</a>.</div>'
+    '<div class="halted" role="alert"><strong>Trading is stopped.</strong> Every new order, in '
+    "every strategy, is blocked until you press Resume trading above.</div>"
 )
 
 
@@ -108,53 +98,25 @@ def _side(
     mode: str | None = None,
     older: int = 0,
     theme: str = "",
+    strategies: Strategies | None = None,
 ) -> str:
-    links = []
+    """The sidebar: the strategy and its switcher, the four tabs, Marketplace and Settings,
+    this strategy's chats, and the theme. (`halted` and `loop` show in the status line.)"""
     settings = here == "/risk" or here.startswith("/settings")
-    for href, name in _NAV:
-        badge = ""
-        if href == "/inbox" and waiting:
-            label = f"{_count(waiting, 'ticket')} waiting"
-            badge = f'<span class="badge" aria-label="{label}" title="{label}">{waiting}</span>'
-        chosen = (
-            href == here
-            or (href == "/settings" and settings)
-            or (href == "/report" and here.startswith("/report/"))
-            or (href == "/marketplace" and here.startswith("/marketplace/"))
-        )
-        cls = ' class="here" aria-current="page"' if chosen else ""
-        links.append(f'<a href="{href}"{cls}><span>{name}</span>{badge}</a>')
+    links = nav(here.split("?", 1)[0], waiting, settings)
     if chat is not None:  # on a phone the chat is a sheet over the page; this opens it
-        links.append('<a href="#chat" class="chat-tab"><span>Chat</span></a>')
-    status = (
-        '<span class="bad">● Trading halted</span>'
-        if halted
-        else '<span class="good">●</span> Trading allowed'
-    )
-    if loop is not None:
-        status += "<br>" + _loop_status(loop)
-    search = (
-        '<form method="get" action="/symbol" class="search" role="search"><input name="s" '
-        'placeholder="Symbol" maxlength="10" aria-label="Symbol to open" '
-        'autocomplete="off"><button class="small" aria-label="Open symbol">Go</button></form>'
-    )
+        links += '<a href="#chat" class="chat-tab"><span>Ask</span></a>'
     convo = ""
     if chat is not None:
         convo = (
-            '<div class="section"><span>Chats</span><form method="post" action="/chat/new">'
-            f'{_back_field(back)}<button class="small">New</button></form></div>'
-            f'<ul class="chats">{_chat_items(chats, chat, back)}'
+            '<div class="section"><span>Asked before</span><form method="post" '
+            f'action="/chat/new">{_back_field(back)}<button class="small">New</button></form>'
+            f'</div><ul class="chats">{_chat_items(chats, chat, back)}'
             f"{_more_chats(older, len(chats))}</ul>"
         )
-    pill = (
-        f'<span class="pill {"live" if mode == "live" else ""}">{escape(mode)}</span>'
-        if mode
-        else '<span class="pill none" title="The broker could not be opened">no broker</span>'
-    )
     return (
-        f'<aside class="side"><div class="brand"><strong>opentrader</strong>{pill}</div>'
-        f'{search}<nav>{"".join(links)}</nav>{convo}<div class="status">{status}'
-        f"{_theme_switch(theme, back)}</div></aside>"
+        f'<aside class="side">{switcher(strategies, mode, back)}<nav>{links}</nav>{convo}'
+        f'<div class="status">{_theme_switch(theme, back)}</div></aside>'
     )
 
 
@@ -169,29 +131,6 @@ def _theme_switch(theme: str, back: str) -> str:
     return (
         f'<form method="post" action="/theme" class="theme" aria-label="Colour theme">'
         f"{_back_field(back)}<span>Theme</span>{buttons}</form>"
-    )
-
-
-def _loop_status(loop: RunnerState) -> str:
-    """The signal loop in the sidebar: running (and whether its last pass worked), off or
-    stopped."""
-    summary = loop.summary
-    if summary == "running":
-        failed = loop.last_failure
-        if failed:
-            return (
-                f'<a href="/activity" class="loop" title="{escape(shorten(failed, 300))}">'
-                '<span class="warn">●</span> Signal loop running, last pass failed: '
-                f'<span class="why">{escape(shorten(failed, 60))}</span></a>'
-            )
-        return (
-            '<a href="/activity" class="loop" title="running">'
-            '<span class="good">●</span> Signal loop running</a>'
-        )
-    word = "off" if summary == "off" else "stopped"
-    return (
-        f'<a href="/activity" class="loop" title="{escape(summary)}">'
-        f'<span class="bad">●</span> Signal loop {word}</a>'
     )
 
 
@@ -227,9 +166,11 @@ def _chat_pane(
     playbooks: Sequence[str] = (),
     chats: str = "",
     teams: Sequence[str] = (),
+    strategy: str = "",
 ) -> str:
     """The chat. `chats` is the list of saved chats (HTML), shown in the pane on a phone,
-    where the sidebar's list doesn't fit. `teams` fills the team picker."""
+    where the sidebar's list doesn't fit. `teams` fills the team picker. `strategy` is the
+    one it asks for: its chats are its own."""
     uses = state.uses or state.model
     nokey = missing_key(uses)
     model = escape(uses) if uses else "Default model"
@@ -298,9 +239,10 @@ def _chat_pane(
         if chats
         else ""
     )
+    scope = f'<span class="scope muted">{escape(strategy)}</span>' if strategy else ""
     return f"""
-<section class="chat" id="chat" aria-label="Chat with the agent">
-  <div class="chat-head"><strong>Agent</strong>{settings}
+<section class="chat" id="chat" aria-label="Ask the agent">
+  <div class="chat-head"><strong>Ask</strong>{scope}{settings}
     <form method="post" action="/chat/new{_SHEET}">{
         back_field
     }<button class="small">New chat</button>
