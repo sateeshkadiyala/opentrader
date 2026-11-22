@@ -56,10 +56,10 @@ def test_old_addresses_go_to_the_new_ones(tmp_path):
     web = app(tmp_path)
     for old, new in (
         ("/inbox", "/signals"),  # the inbox is the top of Signals
-        ("/journal?ticket=t-1", "/trades?ticket=t-1"),
+        ("/journal?ticket=t-1", "/results/log?ticket=t-1"),
         ("/report?days=7", "/results?days=7"),
         ("/report/challenges", "/results/challenges"),
-        ("/journal", "/trades"),
+        ("/journal", "/results/log"),
     ):
         resp = get(web, old)
         assert resp.status == 301 and dict(resp.headers)["Location"] == new, old

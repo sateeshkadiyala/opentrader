@@ -46,7 +46,7 @@ from .common import (
     _order_sentence,
     _when,
 )
-from .frame import MOVED, Strategies
+from .frame import MOVED, Strategies, StrategyCard
 from .parts import _table
 
 
@@ -188,6 +188,11 @@ class AppBase:
             for token, d in drafts
             if d.preview.ticket is not None and now - d.created <= REVIEW_FOR
         ]
+
+    def _strategy_title(self) -> str:
+        if self.strategies is None:
+            return ""
+        return StrategyCard(self.strategies.current(), "").title
 
     def _event_table(self, events: Sequence[JournalEvent]) -> str:
         return _table(

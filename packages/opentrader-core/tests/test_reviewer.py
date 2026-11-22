@@ -823,7 +823,7 @@ def test_the_inbox_card_shows_the_verdict(tmp_path):
     assert '<p class="reviewer bad" role="note"><strong>REJECT</strong>' in page
     assert "‹b›wrong‹/b› side" in page and "<b>wrong" not in page
     assert "Advise mode: you can still approve it." in page
-    journal_page = get(web, "/trades").body
+    journal_page = get(web, "/results/log").body
     assert "ticket_reviewed" in journal_page and "says don&#x27;t place it" in journal_page
 
 

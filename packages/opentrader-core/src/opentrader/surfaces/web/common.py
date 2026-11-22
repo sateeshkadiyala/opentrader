@@ -236,7 +236,7 @@ class Draft:
 
 @dataclass(frozen=True)
 class _JournalFilter:
-    """The Journal page's filters, from its query string: one kind, a symbol, a range of
+    """The Log page's filters, from its query string: one kind, a symbol, a range of
     market-time days, and whether model turns and tool runs show."""
 
     kind: str | None = None
@@ -312,11 +312,11 @@ class _JournalFilter:
         if newer is None and older is None:
             return ""
         links = [
-            f'<a href="/trades?{self.query(newer=str(newer))}" rel="prev">&larr; Newer</a>'
+            f'<a href="/results/log?{self.query(newer=str(newer))}" rel="prev">&larr; Newer</a>'
             if newer is not None
             else '<span class="muted">&larr; Newer</span>',
-            f'<a href="/trades?{self.query()}">Newest</a>' if newer is not None else "",
-            f'<a href="/trades?{self.query(older=str(older))}" rel="next">Older &rarr;</a>'
+            f'<a href="/results/log?{self.query()}">Newest</a>' if newer is not None else "",
+            f'<a href="/results/log?{self.query(older=str(older))}" rel="next">Older &rarr;</a>'
             if older is not None
             else '<span class="muted">Older &rarr;</span>',
         ]
@@ -331,16 +331,16 @@ class _JournalFilter:
             for k in self.kinds
         )
         checked = " checked" if self.everything else ""
-        clear = ' <a href="/trades">Clear</a>' if self.active or self.everything else ""
+        clear = ' <a href="/results/log">Clear</a>' if self.active or self.everything else ""
         return (
-            '<form method="get" action="/trades" class="filters">'
+            '<form method="get" action="/results/log" class="filters">'
             f'<label>Kind <select name="kind">{options}</select></label>'
             f'<label>Symbol <input name="symbol" value="{escape(self.symbol or "")}" '
             'maxlength="20" placeholder="any" autocomplete="off"></label>'
             f'<label>From <input type="date" name="from" value="{self.start or ""}"></label>'
             f'<label>To <input type="date" name="to" value="{self.end or ""}"></label>'
             f'<label class="check"><input type="checkbox" name="all" value="1"{checked}> '
-            "Model turns and tool runs</label>"
+            "The agent's steps</label>"
             f'<button class="primary">Filter</button>{clear}</form>'
         )
 
@@ -359,7 +359,7 @@ class Response:
 
 def _link_ticket(ticket_id: str | None) -> str:
     t = escape(ticket_id or "")
-    return f'<a href="/trades?ticket={quote(ticket_id or "")}">{t}</a>'
+    return f'<a href="/trades/story?ticket={quote(ticket_id or "")}">{t}</a>'
 
 
 _EVENT_NAMES = {

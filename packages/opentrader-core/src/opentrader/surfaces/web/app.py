@@ -59,9 +59,10 @@ from .parts import _order_text, _quote_inner, _quote_price
 from .results import ResultPages
 from .settings import SettingsPages
 from .signals import SignalPages, changed_intent
+from .trades import TradePages
 
 
-class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
+class WebApp(DeskPages, SignalPages, TradePages, SettingsPages, ResultPages, MarketPages):
     """The pages and actions, as a plain function from request to response, so tests need
     no sockets. `snapshot` and `place` reach the broker; the CLI supplies both, and
     `broker_mode` says which account that is (paper or live; None when there's no broker).
@@ -309,8 +310,10 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
             "/": self._dashboard,
             "/start": self._start_page,
             "/signals": self._signals,
-            "/trades": self._journal,
+            "/trades": self._trades,
+            "/trades/story": self._story,
             "/results": self._report,
+            "/results/log": self._log,
             "/results/challenges": self._challenges,
             "/risk": self._risk,
             "/symbol": self._symbol,
@@ -431,11 +434,6 @@ class WebApp(DeskPages, SignalPages, SettingsPages, ResultPages, MarketPages):
         top += subtabs(path)
         whole = _page(title, html, side=side, chat=chat, live=live, waiting=waiting, top=top)
         return Response(200, whole)
-
-    def _strategy_title(self) -> str:
-        if self.strategies is None:
-            return ""
-        return StrategyCard(self.strategies.current(), "").title
 
     def _post(self, path: str, form: dict[str, str]) -> Response:
         if path in ("/inbox/approve", "/inbox/decline", "/inbox/change"):

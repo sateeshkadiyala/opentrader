@@ -1,10 +1,13 @@
-"""Trading results from the journal: closed trades, win rate and P&L, by playbook and team.
+"""Trading results from the journal: closed trades, win rate and P&L, by playbook and team,
+by strategy, by source and by month.
 
 Every fill the order gate saw is in the journal with its order, so results need no broker
 call. Buys open lots and sells close them first in, first out, per account and symbol. A sell
 with no lot to close (shares bought before opentrader, say) is counted but not scored. A
 trade belongs to the playbook (and team) of the ticket that bought it, and when that buy carried a
 stop-loss its result is also given in R: the P&L divided by what the stop put at risk.
+A trade's strategy is the one its opening ticket ran in, and its source where that ticket's
+idea came from: the signal's source ("telegram:main"), a job, a playbook, the chat or you.
 `review_summary` says what the reviewer flagged and how the flagged trades went.
 
 Options count per contract (100 shares). A bought option is risked in full, so its R is the
@@ -30,6 +33,7 @@ from decimal import Decimal
 from typing import Any
 
 from ..core.options import SETTLEMENT_SOURCES
+from ..core.paths import MAIN
 from .sqlite import Journal, JournalEvent
 
 ZERO = Decimal(0)
@@ -54,6 +58,10 @@ class Trade:
     fees: Decimal = ZERO  # commissions paid on both fills (backtests; the journal has none)
     ticket_id: str | None = None  # the ticket that opened it
     team: str | None = None  # the team whose lead proposed the opening ticket
+    strategy: str = MAIN  # the strategy the opening ticket ran in
+    source: str = ""  # where the opening ticket's idea came from, in words (see source_words)
+    stop: Decimal | None = None  # the opening order's stop-loss
+    close_ticket_id: str | None = None  # the ticket whose fill closed it
 
     @property
     def pnl(self) -> Decimal:
@@ -76,6 +84,17 @@ class OpenLot:
     opened_at: datetime
     playbook: str | None
     team: str | None = None
+    ticket_id: str | None = None
+    stop: Decimal | None = None  # the opening order's stop-loss
+    strategy: str = MAIN
+    source: str = ""
+
+    @property
+    def risk(self) -> Decimal | None:
+        """Dollars between the entry and the stop-loss, as a closed trade's `risk`."""
+        if self.stop is None or self.quantity <= 0 or self.stop >= self.price:
+            return None
+        return (self.price - self.stop) * self.quantity
 
 
 @dataclass(frozen=True)
@@ -145,6 +164,24 @@ class Results:
             groups[t.team].append(t)
         return {name: summarize(ts) for name, ts in groups.items()}
 
+    def by_strategy(self) -> dict[str, Summary]:
+        """Per strategy, as `by_playbook` is per playbook."""
+        return self._by(lambda t: t.strategy)
+
+    def by_source(self) -> dict[str, Summary]:
+        """Per source ("telegram:main", "job friday-review", "chat", "you")."""
+        return self._by(lambda t: t.source or "unknown")
+
+    def by_month(self, tz: tzinfo) -> dict[str, Summary]:
+        """Per month the trades closed in, in `tz`, as "2026-11"."""
+        return self._by(lambda t: t.closed_at.astimezone(tz).strftime("%Y-%m"))
+
+    def _by(self, key: Any) -> dict[Any, Summary]:
+        groups: dict[Any, list[Trade]] = defaultdict(list)
+        for t in self.trades:
+            groups[key(t)].append(t)
+        return {name: summarize(ts) for name, ts in groups.items()}
+
     def by_symbol(self) -> dict[str, Summary]:
         """Per symbol (an option contract is its own), as `by_playbook` is per playbook."""
         groups: dict[str, list[Trade]] = defaultdict(list)
@@ -172,6 +209,8 @@ class _Lot:
     ticket_id: str | None = None
     team: str | None = None
     spread: bool = False  # opened as a leg of a spread
+    strategy: str = MAIN
+    source: str = ""
 
 
 def fill_time(fill: JournalEvent) -> datetime:
@@ -245,6 +284,15 @@ def trade_results(
     playbooks = {e.ticket_id: e.payload.get("playbook") for e in proposals}
     # "desk" is what journals written before teams were renamed call it
     teams = {e.ticket_id: e.payload.get("team") or e.payload.get("desk") for e in proposals}
+    strategies = {e.ticket_id: e.strategy for e in proposals}
+    signal_sources = {
+        str(e.payload["signal"].get("signal_id")): str(e.payload["signal"].get("source") or "")
+        for e in journal.events(kind="signal")
+    }
+    sources = {
+        e.ticket_id: source_words(e.payload.get("intent", {}).get("source"), signal_sources)
+        for e in proposals
+    }
 
     lots: dict[tuple[str, str], deque[_Lot]] = defaultdict(deque)
     held: dict[tuple[str, str], Decimal] = defaultdict(Decimal)  # before book_since, signed
@@ -290,6 +338,10 @@ def trade_results(
                     short=lot.short,
                     ticket_id=lot.ticket_id,
                     team=lot.team,
+                    strategy=lot.strategy,
+                    source=lot.source,
+                    stop=lot.stop,
+                    close_ticket_id=fill.ticket_id,
                 )
             )
             lot.quantity -= used
@@ -315,6 +367,8 @@ def trade_results(
                     ticket_id=fill.ticket_id,
                     team=teams.get(fill.ticket_id),
                     spread=spread,
+                    strategy=strategies.get(fill.ticket_id, fill.strategy),
+                    source=sources.get(fill.ticket_id, ""),
                 )
             )
         else:
@@ -335,12 +389,28 @@ def trade_results(
             lot.opened_at,
             lot.playbook,
             lot.team,
+            lot.ticket_id,
+            None if lot.short or lot.spread else lot.stop,
+            lot.strategy,
+            lot.source,
         )
         for (acct, sym), book in lots.items()
         for lot in book
         if wanted(lot.playbook)
     )
     return Results(closed, still_open, unmatched)
+
+
+def source_words(source: Any, signals: dict[str, str] | None = None) -> str:
+    """Where an order's idea came from, as the user reads it, from its intent's `source`:
+    a signal's source ("telegram:main"), "job NAME", "playbook NAME", "chat" or "you"."""
+    text = str(source or "")
+    kind, _, name = text.partition(":")
+    if kind == "signal":
+        return (signals or {}).get(name) or "a signal"
+    if kind in ("job", "playbook") and name:
+        return f"{kind} {name}"
+    return {"agent": "chat", "user": "you", "": "unknown"}.get(text, text)
 
 
 def _exit_kind(order: dict[str, Any]) -> str:

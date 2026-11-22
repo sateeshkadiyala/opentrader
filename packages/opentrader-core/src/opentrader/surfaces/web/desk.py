@@ -152,7 +152,7 @@ class DeskPages(AppBase):
 
     def _where(self, order_id: str) -> str:
         """Where a placed order shows now, with links, from the order the journal recorded:
-        " It's on the Desk under Positions and in the Journal." "" when it isn't known."""
+        " It's in Trades under open trades, with its story." "" when it isn't known."""
         if not order_id:
             return ""
         try:
@@ -163,24 +163,24 @@ class DeskPages(AppBase):
         except (KeyError, TypeError, ValueError):
             return ""
         i = o.intent
-        journal = (
-            f"/trades?ticket={quote(event.ticket_id)}"
+        story = (
+            f"/trades/story?ticket={quote(event.ticket_id)}"
             if event.ticket_id
-            else f"/trades?symbol={quote(i.instrument.symbol)}"
+            else f"/results/log?symbol={quote(i.instrument.symbol)}"
         )
-        in_journal = f'the <a href="{escape(journal)}">Journal</a>'
-        desk = '<a href="/">Desk</a>'
+        trades = '<a href="/trades">Trades</a>'
+        its_story = f'its <a href="{escape(story)}">story</a>'
         exits = i.stop_loss is not None or i.take_profit is not None
         if o.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and i.side == Side.BUY:
-            under = "Positions"
+            under = "open trades"
             if o.status == OrderStatus.PARTIALLY_FILLED:
-                under += " and Open orders"
+                under += " and working orders"
             elif exits:
-                under += " (its exits under Open orders)"
-            return f" It's on the {desk} under {under} and in {in_journal}."
+                under += " (its exits under working orders)"
+            return f" It's in {trades} under {under}, with {its_story}."
         if o.status in _CLOSED:
-            return f" It's in {in_journal}."
-        return f" It's on the {desk} under Open orders and in {in_journal}."
+            return f" See {its_story}."
+        return f" It's in {trades} under working orders, with {its_story}."
 
     def _preview_trade(self, form: dict[str, str]) -> Response:
         assert self.trading is not None
@@ -326,7 +326,7 @@ class DeskPages(AppBase):
             + _table(["When", "What happened", "Cash"], rows, num=(2,))
             + '<p class="muted">Options held past the close on their expiry day are exercised '
             "or assigned when a cent or more in the money, and expire worthless otherwise. "
-            '<a href="/trades">Journal</a></p>'
+            '<a href="/results/log">Log</a></p>'
         )
 
     def _tiles(self, snap: Snapshot, now: datetime) -> str:
@@ -497,8 +497,8 @@ class DeskPages(AppBase):
             parts.append(self._event_table(mentions[:15]))
             if len(mentions) > 15:
                 parts.append(
-                    f'<p><a href="/trades?symbol={quote(symbol)}">Everything about {symbol} '
-                    "in the journal</a></p>"
+                    f'<p><a href="/results/log?symbol={quote(symbol)}">Everything about {symbol} '
+                    "in the log</a></p>"
                 )
         else:
             parts.append(_empty(f"Nothing in the journal about {symbol} yet."))

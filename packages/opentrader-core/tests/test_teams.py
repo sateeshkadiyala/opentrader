@@ -890,7 +890,7 @@ def test_the_web_chat_folds_consults_into_cards(monkeypatch, tmp_path, isolated_
     assert "Tools: get_account, get_positions · fake:lead · " in card
     assert "ask_risk(" not in page  # the card stands in for the tool line
     assert [e.payload["role"] for e in journal.events(kind="team_consult")] == ["risk"]
-    assert "asked the risk on fake:lead (test-team team)" in get(web, "/trades").body
+    assert "asked the risk on fake:lead (test-team team)" in get(web, "/results/log").body
 
     # the picker: another team, or none; an unknown one is refused
     resp = post(web, "/chat/settings", "model=&playbook=&team=nope")
