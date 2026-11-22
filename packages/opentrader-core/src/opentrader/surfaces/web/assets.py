@@ -108,7 +108,8 @@ form.theme button.on { background: var(--accent-soft); border-color: var(--accen
   text-align: left; cursor: pointer; min-height: 44px; box-sizing: border-box; }
 .switcher button.item:hover { background: var(--hover); }
 .switcher .item.here { background: var(--hover); cursor: default; }
-.switcher .new { margin: 6px 8px 4px; font-size: 12.5px; overflow-wrap: anywhere; }
+.switcher .new { margin: 6px 8px 4px; font-size: 13px; display: flex; gap: 14px;
+  flex-wrap: wrap; }
 .side nav .nav-gap { height: 10px; }
 .side nav a.foot { color: var(--muted); }
 .side nav a.foot.here { color: var(--fg); }
@@ -269,6 +270,62 @@ td button.link { text-align: left; }
 .windows .chosen { color: var(--fg); border-bottom: 2px solid var(--accent); }
 .windows .sep { display: inline-block; width: 1px; height: 14px; margin: 0 12px;
   background: var(--line); vertical-align: middle; }
+.strat-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin: -6px 0 16px; }
+.strat-head .muted { font-size: 14px; }
+.ready { margin-bottom: 16px; }
+.ready-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.ready-head h2 { margin: 0; font-size: 16px; }
+.ready .meter { flex: 1; max-width: 300px; height: 6px; background: var(--line);
+  border-radius: 3px; display: flex; overflow: hidden; }
+.ready .meter span { background: var(--accent); border-radius: 3px; }
+.todo { list-style: none; padding: 0; margin: 10px 0 0; display: flex; flex-direction: column;
+  gap: 8px; }
+.todo li { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.ready p.good { margin: 10px 0 0; }
+.strat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+  align-items: start; margin-bottom: 16px; }
+.strat-grid .rules { grid-row: span 2; }
+.strat-grid .card h2, .money h2 { margin: 0 0 10px; font-size: 16px; }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.card-head h2 { margin: 0 0 10px; }
+.card-head > a, .card-head > .button, .card-head > form { white-space: nowrap; flex: none; }
+.rules-form { display: flex; flex-direction: column; gap: 10px; }
+.rules-form label:not(.check) { display: flex; flex-direction: column; gap: 4px;
+  font-size: 13px; color: var(--muted); }
+.rules-form input:not([type=checkbox]), .rules-form textarea { color: var(--fg); }
+.rules-form textarea { width: 100%; box-sizing: border-box; font: inherit; font-size: 13.5px; }
+.rules-form .primary { align-self: flex-start; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; margin: 0;
+  font-size: 14px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.money { display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  flex-wrap: wrap; border-color: var(--bad-soft); }
+.money.live { border-color: var(--bad); }
+.money p { margin: 0; max-width: 640px; }
+.archive { position: relative; }
+.archive summary { list-style: none; cursor: pointer; }
+.archive summary::-webkit-details-marker { display: none; }
+.archive .confirm-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  margin-top: 10px; max-width: 420px; font-size: 13.5px; }
+.filetext { white-space: pre-wrap; background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 16px; font-size: 13px; overflow-x: auto; }
+.newstrat h2 { font-size: 16px; margin: 22px 0 10px; }
+.choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px; }
+.choice { display: flex; flex-direction: column; gap: 6px; background: var(--card);
+  border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; cursor: pointer;
+  position: relative; }
+.choice input { position: absolute; opacity: 0; }
+.choice span { font-size: 13px; color: var(--muted); }
+.choice:has(input:checked) { border: 2px solid var(--accent); background: var(--accent-soft);
+  padding: 13px 15px; }
+.choice:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.newstrat .acts { margin-top: 16px; display: flex; justify-content: flex-end; gap: 10px; }
+@media (max-width: 900px) {
+  .strat-grid { grid-template-columns: 1fr; }
+  .strat-grid .rules { grid-row: auto; } }
 .acts { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; justify-content: flex-end;
   align-items: center; }
 .story { list-style: none; padding: 0; margin: 16px 0; background: var(--card);

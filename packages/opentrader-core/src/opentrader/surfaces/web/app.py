@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from html import escape
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from ...core.ports import Notification
 from ...governance.live import is_live_ref
@@ -59,10 +59,13 @@ from .parts import _order_text, _quote_inner, _quote_price
 from .results import ResultPages
 from .settings import SettingsPages
 from .signals import SignalPages, changed_intent
+from .strategy import StrategyPages
 from .trades import TradePages
 
 
-class WebApp(DeskPages, SignalPages, TradePages, SettingsPages, ResultPages, MarketPages):
+class WebApp(
+    DeskPages, SignalPages, TradePages, StrategyPages, SettingsPages, ResultPages, MarketPages
+):
     """The pages and actions, as a plain function from request to response, so tests need
     no sockets. `snapshot` and `place` reach the broker; the CLI supplies both, and
     `broker_mode` says which account that is (paper or live; None when there's no broker).
@@ -243,6 +246,8 @@ class WebApp(DeskPages, SignalPages, TradePages, SettingsPages, ResultPages, Mar
             what = "resume trading"
         elif path == "/marketplace/desk" and form.get("on") == "1":
             what = "add plugin"  # its code runs, with full access to this computer
+        elif path == "/strategy/new":
+            what = "new strategy"  # its template may add plugins, as above
         elif path == "/orders/cancel" and self._live_order(form.get("order", "")[:100]):
             what = "live cancel"
         else:
@@ -260,6 +265,8 @@ class WebApp(DeskPages, SignalPages, TradePages, SettingsPages, ResultPages, Mar
             return _back("/settings/mcp", text)
         if path == "/marketplace/desk":
             return _back(_href(form.get("id", "")[:80]) if form.get("id") else "/marketplace", text)
+        if path == "/strategy/new":
+            return _back(f"/strategy/new?from={quote(form.get('from', '')[:80])}", text)
         if path == "/inbox/approve":
             return _back("/signals", text)
         if path == "/positions/close":
@@ -312,6 +319,9 @@ class WebApp(DeskPages, SignalPages, TradePages, SettingsPages, ResultPages, Mar
             "/signals": self._signals,
             "/trades": self._trades,
             "/trades/story": self._story,
+            "/strategy": self._strategy_page,
+            "/strategy/new": self._new_strategy_page,
+            "/strategy/rules": self._rules_text,
             "/results": self._report,
             "/results/log": self._log,
             "/results/challenges": self._challenges,
@@ -493,6 +503,8 @@ class WebApp(DeskPages, SignalPages, TradePages, SettingsPages, ResultPages, Mar
             if why:
                 return _back(back, f"Still on {self._strategy_title()}: {why}")
             return _back(back, f"Now on {StrategyCard(name, '').title}.")
+        if path in ("/strategy/new", "/strategy/rules", "/strategy/archive"):
+            return self._post_strategy(path, form)
         if path == "/marketplace/desk":
             return _back(*self._post_desk(form))
         if path == "/marketplace/automation":

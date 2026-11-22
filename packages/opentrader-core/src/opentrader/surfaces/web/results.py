@@ -432,8 +432,10 @@ equity now.</p>"""
             f'<option value="{n}"{" selected" * (n == chosen)}>{n}</option>'
             for n in [*STRATEGIES, "signals"]
         )
+        book = query.get("playbook") or last.get("playbook") or ""  # a strategy's Test it
         playbooks = '<option value="">none</option>' + "".join(
-            f'<option value="{escape(p)}">{escape(p)}</option>' for p in self.playbooks
+            f'<option value="{escape(p)}"{" selected" * (p == book)}>{escape(p)}</option>'
+            for p in self.playbooks
         )
         symbols = symbol if SYMBOL.match(symbol) else " ".join(last.get("symbols") or [])
         today = datetime.now(UTC).date()

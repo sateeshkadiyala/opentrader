@@ -32,6 +32,7 @@ from ..market_ui import MarketPanel
 from ..mcp_ui import McpPanel
 from ..remote import RemoteAuth
 from ..runner import SignalRunner
+from ..strategy_ui import StrategyPanel
 from ..trading import UiTrader
 from .common import (
     _ORDER_IS,
@@ -89,6 +90,7 @@ class AppBase:
         market: MarketPanel | None = None,
         kits: KitPanel | None = None,
         strategies: Strategies | None = None,
+        strategy_pages: StrategyPanel | None = None,
         change: ChangeTicket | None = None,
         key: str | None = None,
         port: int = 0,
@@ -128,6 +130,7 @@ class AppBase:
         self.market = market  # the Marketplace; None: off here
         self.kits = kits  # starter kits on Get started; None: off here
         self.strategies = strategies  # the switcher's strategies; None: no switcher
+        self.strategy_pages = strategy_pages  # the strategy page, New strategy; None: off
         self.change = change  # Change on a waiting ticket; None: only approve or reject
         self._drafts: dict[str, Draft] = {}  # orders under review, by a one-off token
         self._drafts_lock = threading.Lock()  # pages and actions read and change them side by side
