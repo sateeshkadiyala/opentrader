@@ -427,7 +427,7 @@ equity now.</p>"""
             parts.append(_backtest_result(run.data))
         symbol = query.get("s", "").strip().upper()
         last = run.data if run is not None else {}
-        chosen = last.get("strategy") or "breakout"
+        chosen = query.get("rule") or last.get("strategy") or "breakout"  # a scan's Test
         options = "".join(
             f'<option value="{n}"{" selected" * (n == chosen)}>{n}</option>'
             for n in [*STRATEGIES, "signals"]
@@ -438,6 +438,9 @@ equity now.</p>"""
             for p in self.playbooks
         )
         symbols = symbol if SYMBOL.match(symbol) else " ".join(last.get("symbols") or [])
+        if query.get("symbols"):
+            symbols = " ".join(w for w in query["symbols"].upper().split() if SYMBOL.match(w))
+        settings = query.get("settings", "")[:300]
         today = datetime.now(UTC).date()
         start = last.get("start") or (today - timedelta(days=3 * 365)).isoformat()
         help_rows = "".join(
@@ -458,7 +461,8 @@ open with 5 bps slippage. History, not a forecast.</p>
   <label>To <input name="end" type="date" value="{today.isoformat()}"></label>
   <label>Starting equity <input name="equity" inputmode="decimal" value="100000"></label>
   <label>Playbook <select name="playbook">{playbooks}</select></label>
-  <label>Settings <input name="settings" placeholder="fast=10 slow=30" maxlength="300"></label>
+  <label>Settings <input name="settings" placeholder="fast=10 slow=30" maxlength="300"
+    value="{escape(settings)}"></label>
   <label>Signal source <input name="source" placeholder="telegram or a group"
     maxlength="100"></label>
   <button class="primary">Run backtest</button>

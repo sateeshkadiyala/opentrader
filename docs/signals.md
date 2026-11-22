@@ -145,6 +145,44 @@ applies once the run is started again. A filter only narrows what the agent sees
 guardrails still check every order, and an idea with no price passes the price limits (the
 agent looks the price up, and the guardrails check it).
 
+## Scans: your rules on your symbols
+
+A scan runs one of the backtest's rules on a list of symbols once a day, after the close.
+When the rule would buy on the day that just closed, that is an idea from `scan:NAME`, with
+the close as its entry and the rule's stop and target. When it would sell, that is an idea
+only for a symbol this strategy holds. Add one on the strategy page (**Scans**), or:
+
+```bash
+opentrader scans add breakouts --rule breakout --watchlist techs --set lookback=20
+opentrader scans try breakouts        # what it finds today; nothing is queued
+opentrader scans                      # this strategy's scans
+opentrader scans remove breakouts
+```
+
+which writes this into the strategy's automation.toml:
+
+```toml
+[[scans]]
+name = "breakouts"
+rule = "breakout"              # sma-cross, breakout or rsi-dip (`opentrader backtest --help`)
+watchlist = "techs"            # its symbols; or symbols = ["AAPL", "MSFT"], or both
+at = "16:15"                   # New York time (the default)
+days = "market"                # market, weekdays, daily, or a weekday such as fridays
+settings = { lookback = 20 }   # the rule's settings, as in a backtest
+```
+
+Its ideas go where every idea goes: your filter, then the agent, then Signals for you to
+approve. **Test on the past** next to a scan runs the same rule, on the same symbols, as a
+backtest. A scan reads daily bars from the same feed as a backtest (`--data`, else your
+broker's data, else Yahoo Finance), at most 50 symbols. Before the close today's bar is still
+moving, so a scan during market hours reads the day before. Each day's idea for a symbol
+comes once, however often the scan runs. A scan that can't read any of its symbols is tried
+again a few times in its half-hour window and alerts as a failure. Scans added on the page
+apply while `opentrader run` keeps going.
+
+TradingView alerts are another way to scan: an alert on any indicator you can draw there
+becomes an idea for the strategy it was added in.
+
 ## Discord and Telegram groups
 
 `opentrader run` can also read trade calls from chat groups. Three connectors do it:

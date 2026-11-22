@@ -47,6 +47,7 @@ from ..triggers.alerts import Outbox, safe_error
 from ..triggers.config import ALERT_KINDS
 from ..triggers.filters import SignalFilter
 from ..triggers.notify import ChangeTicket, PlaceTicket, drifted
+from ..triggers.scans import Scan
 from ..triggers.signals import signal_instrument
 from .alerts import build_brief, open_destinations, open_feeds, start_webhook
 from .common import (
@@ -57,6 +58,7 @@ from .common import (
     _stamp,
     ask_ticket,
     desk_jobs,
+    desk_scans,
     format_ticket,
     halt_path,
     open_connectors,
@@ -521,6 +523,25 @@ def fresh_filter(path: Path, first: SignalFilter) -> Callable[[], SignalFilter]:
     return criteria
 
 
+def fresh_scans(path: Path, first: list[Scan]) -> Callable[[], list[Scan]]:
+    """The scans, read again when automation.toml changes (the strategy page adds them while
+    the loop runs). A file that doesn't read keeps the last good list."""
+    stamp = [_stamp_of(path)]
+    last = [first]
+
+    def scans() -> list[Scan]:
+        now = _stamp_of(path)
+        if now != stamp[0]:
+            stamp[0] = now
+            try:
+                last[0] = desk_scans(AutomationConfig.load(path))
+            except (ValueError, OSError):
+                pass
+        return last[0]
+
+    return scans
+
+
 def _stamp_of(path: Path) -> tuple[int, int] | None:
     try:
         st = path.stat()
@@ -646,6 +667,13 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     if config is None:
         return 2
     config = desk_jobs(config)  # skips jobs whose plugin is off, adds their watchlists
+    scans = desk_scans(config)  # each with its watchlist's symbols
+
+    def daily_bars() -> Any:  # opened on the first scan, which may be added while it runs
+        from .results import open_data
+
+        return open_data(args.data, args.data_dir, args.broker)
+
     inbox = Inbox(journal, ttl=config.inbox_ttl)
 
     def make_agent(playbook: str | None, model: str | None, origin: str, budget: int) -> Agent:
@@ -704,6 +732,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         on_signal=call_arrived,
         asset_classes=kinds,
         criteria=fresh_filter(path, config.filter),
+        data=daily_bars,
+        scans=fresh_scans(path, scans),
     )
     destinations = open_destinations(config, feeds)
     if destinations is None:
@@ -741,6 +771,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
     jobs = ", ".join(j.name for j in config.jobs) or "none"
     for source, _feed in feeds:
         print(f"reading {len(source.chats)} chat(s) from {source.ref}")
+    for scan in scans:
+        print(f"scan {scan.name}: {scan.describe()}")
     if approvals is not None:
         how = "with Approve and Decline buttons" if approvals.buttons else "to read"
         print(f"sending tickets to {approvals.ref} {how}")
@@ -766,6 +798,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
                 elif outcome.tickets:
                     tickets = ", ".join(outcome.tickets)
                     print(f"{stamp}  {outcome.origin}: {tickets} waiting in `opentrader inbox`")
+                elif outcome.origin.startswith("scan:"):
+                    print(f"{stamp}  {outcome.origin}: {outcome.answer}")
                 elif outcome.answer.strip():
                     print(f"{stamp}  {outcome.origin}: no order. {outcome.answer.strip()[:300]}")
                 else:

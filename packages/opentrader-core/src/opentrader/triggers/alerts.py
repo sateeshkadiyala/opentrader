@@ -52,6 +52,7 @@ _WATCHED = (
     "risk_check",
     "signal_handled",
     "job_run",
+    "scan_run",
     "halted",
     "resumed",
     "protective_stop",
@@ -344,6 +345,22 @@ class Outbox:
                         f"Job {job} failed",
                         f"The scheduled job {job} failed: {safe_error(p['error'])}. It is "
                         "tried again while its start window lasts.",
+                        "warning",
+                    ),
+                    event_id=e.id,
+                )
+            ]
+        if e.kind == "scan_run" and p.get("error"):
+            scan = str(p.get("scan", "?"))
+            day = e.ts.astimezone(MARKET_TZ).date()
+            return [  # once a day, like a job
+                Alert(
+                    "failures",
+                    f"scan:{scan}:{day}",
+                    Notification(
+                        f"Scan {scan} failed",
+                        f"The scan {scan} couldn't read its symbols: {safe_error(p['error'])}. "
+                        "It is tried again while its start window lasts.",
                         "warning",
                     ),
                     event_id=e.id,

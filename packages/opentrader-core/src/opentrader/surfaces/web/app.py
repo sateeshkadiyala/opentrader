@@ -511,6 +511,8 @@ class WebApp(
             "/strategy/new",
             "/strategy/rules",
             "/strategy/filter",
+            "/strategy/scan",
+            "/strategy/scan/remove",
             "/strategy/archive",
             "/strategy/account",
             "/strategy/live",

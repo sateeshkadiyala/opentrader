@@ -644,6 +644,31 @@ def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") 
             "it; the ones it leaves out show as Skipped in Signals."
         )
 
+    def add_scan(name: str, form: Mapping[str, str]) -> str:
+        from ..triggers.jobsfile import JobsFileError
+        from ..triggers.jobsfile import add_scan as write_scan
+        from ..triggers.scans import scan_from_form
+
+        scan = scan_from_form(form)
+        try:
+            write_scan(automation_file(name), scan)
+        except JobsFileError as exc:
+            raise ValueError(str(exc)) from None
+        return (
+            f"Added the {scan.name} scan: {scan.describe()}. Each idea it finds shows in "
+            "Signals and goes to the agent; nothing is placed without you."
+        )
+
+    def remove_scan(name: str, scan: str) -> str:
+        from ..triggers.jobsfile import JobsFileError
+        from ..triggers.jobsfile import remove_scan as drop_scan
+
+        try:
+            gone = drop_scan(automation_file(name), scan)
+        except JobsFileError as exc:
+            raise ValueError(str(exc)) from None
+        return f"Took out the {scan} scan." if gone else f"There's no {scan} scan."
+
     def real_money(name: str) -> RealMoney:
         ref = summary(name)["broker"]
         flag = broker if broker and name == strategy() and broker != ref else ""
@@ -722,6 +747,8 @@ def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") 
         archive=None if is_hosted else (lambda name: archive_strategy(name, journal_path)),
         save_rules=None if is_hosted else rules,
         save_filter=None if is_hosted else save_filter,
+        add_scan=None if is_hosted else add_scan,
+        remove_scan=None if is_hosted else remove_scan,
         playbook=playbook,
         templates=lambda: list(kits().values()),
         checklist=checklist,

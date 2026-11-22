@@ -42,6 +42,12 @@ ref = "email:me"            # SMTP over TLS (`opentrader connect email:me`)
 to = "you@example.com"
 brief = "08:30"
 
+[[scans]]                   # a backtest rule run on your symbols daily (see triggers.scans)
+name = "breakouts"
+rule = "breakout"           # sma-cross, breakout or rsi-dip
+watchlist = "techs"         # or symbols = ["AAPL", "MSFT"]
+at = "16:15"                # New York time
+
 [[jobs]]
 name = "morning-review"
 at = "09:45"                # New York time
@@ -75,6 +81,7 @@ from typing import Any
 
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from .filters import FILTER_KEYS, SignalFilter, parse_filter
+from .scans import Scan, parse_scan
 
 # market (trading days), weekdays, daily, or one weekday's trading days, such as fridays
 Days = str
@@ -147,7 +154,7 @@ ALERT_KINDS = {
     "fills": "orders that filled",
     "exits": "stop-losses and take-profits that filled",
     "expiries": "options exercised, assigned or expired",
-    "failures": "signals, jobs, the signal loop and crypto stop-losses failing",
+    "failures": "signals, jobs, scans, the signal loop and crypto stop-losses failing",
     "halts": "trading halted or resumed",
     "loss_limit": "the daily loss limit blocking buys",
     "usage": "the monthly model usage cap nearly or fully used",
@@ -220,6 +227,7 @@ class AutomationConfig:
     notify: Notify | None = None  # the Telegram destination, whose chat takes the taps
     notifiers: tuple[Notify, ...] = ()  # every destination, Telegram's too
     filter: SignalFilter = SignalFilter()  # your criteria for every idea from any source
+    scans: tuple[Scan, ...] = ()  # backtest rules run on your symbols once a day
 
     def __post_init__(self) -> None:
         # either may be given: a config built in code with only `notify` sends there
@@ -238,7 +246,8 @@ class AutomationConfig:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AutomationConfig:
-        unknown = set(data) - {"signals", "inbox", "run", "jobs", "sources", "notify", "filter"}
+        sections = {"signals", "inbox", "run", "jobs", "sources", "notify", "filter", "scans"}
+        unknown = set(data) - sections
         if unknown:
             raise ValueError(f"unknown sections: {', '.join(sorted(unknown))}")
         signals = _table(data, "signals", {"playbook", "model", "team", "desk"})
@@ -255,7 +264,15 @@ class AutomationConfig:
         if len(refs) != len(set(refs)):
             raise ValueError("list each source once, with all its chats")
         criteria = _table(data, "filter", set(FILTER_KEYS))
+        raw_scans = data.get("scans", [])
+        if not isinstance(raw_scans, list):
+            raise ValueError("scans must be [[scans]] entries")
+        scans = tuple(parse_scan(s) for s in raw_scans)
+        scan_names = [s.name for s in scans]
+        if len(scan_names) != len(set(scan_names)):
+            raise ValueError("scan names must be unique")
         return cls(
+            scans=scans,
             filter=parse_filter(criteria, "[filter]"),
             signal_playbook=_text(signals, "playbook"),
             signal_model=_text(signals, "model"),
