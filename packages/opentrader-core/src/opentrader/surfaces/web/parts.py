@@ -908,6 +908,7 @@ _LOOSEN_BOX = (
 _ADD_PLUGIN = '<input type="hidden" name="on" value="1">'  # Add to this desk: may run code
 # New strategy: its template may put plugins on, whose code runs
 _NEW_STRATEGY = '<input type="hidden" name="new_strategy" value="1">'
+_GO_LIVE = '<input type="hidden" name="go_live" value="1">'
 _TRUST_BOX = (
     '<label class="check"><input type="checkbox" name="confirm" value="1"> '
     "Let it run without asking</label>"

@@ -248,6 +248,8 @@ class WebApp(
             what = "add plugin"  # its code runs, with full access to this computer
         elif path == "/strategy/new":
             what = "new strategy"  # its template may add plugins, as above
+        elif path == "/strategy/live" and form.get("on") == "1":
+            what = "real money on"
         elif path == "/orders/cancel" and self._live_order(form.get("order", "")[:100]):
             what = "live cancel"
         else:
@@ -267,6 +269,8 @@ class WebApp(
             return _back(_href(form.get("id", "")[:80]) if form.get("id") else "/marketplace", text)
         if path == "/strategy/new":
             return _back(f"/strategy/new?from={quote(form.get('from', '')[:80])}", text)
+        if path == "/strategy/live":
+            return _back("/strategy", f"Real money is still off: {why[:1].lower()}{why[1:]}")
         if path == "/inbox/approve":
             return _back("/signals", text)
         if path == "/positions/close":
@@ -503,7 +507,13 @@ class WebApp(
             if why:
                 return _back(back, f"Still on {self._strategy_title()}: {why}")
             return _back(back, f"Now on {StrategyCard(name, '').title}.")
-        if path in ("/strategy/new", "/strategy/rules", "/strategy/archive"):
+        if path in (
+            "/strategy/new",
+            "/strategy/rules",
+            "/strategy/archive",
+            "/strategy/account",
+            "/strategy/live",
+        ):
             return self._post_strategy(path, form)
         if path == "/marketplace/desk":
             return _back(*self._post_desk(form))

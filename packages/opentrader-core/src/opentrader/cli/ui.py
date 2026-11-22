@@ -13,6 +13,7 @@ import threading
 import time as clock
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -72,6 +73,7 @@ from .common import (
     UI_URL_ENV,
     SetupError,
     _confirm,
+    _open,
     _path,
     connector_registry,
     extras,
@@ -534,7 +536,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     )
 
     strategies = Strategies(strategy, lambda: strategy_cards(journal, args.broker))
-    strategy_pages = strategy_panel(args.broker, hosted())
+    strategy_pages = strategy_panel(args.broker, hosted(), journal_path)
 
     return WebApp(
         journal,
@@ -577,14 +579,23 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
 _INBOXES: dict[tuple[str, str], Inbox] = {}  # each strategy's, kept: it reads only what's new
 
 
-def strategy_panel(broker: str | None, is_hosted: bool) -> StrategyPanel:
+def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") -> StrategyPanel:
     """The strategy page and New strategy, on the same commands as `opentrader strategy`. A
     hosted desk shows its strategies but doesn't make, archive or edit them."""
+    from ..core.ports import Port
+    from ..governance.live import LiveAccounts, paper_only
     from ..playbooks.loader import PlaybookError
     from ..playbooks.rules import read_form, save_rules
-    from ..surfaces.strategy_ui import StrategyPanel
+    from ..surfaces.strategy_ui import LiveCheck, RealMoney, StrategyPanel
     from .kits import checklist, kits
-    from .strategies import archive_strategy, make_strategy, strategy_info, summary
+    from .strategies import (
+        archive_strategy,
+        live_off,
+        make_strategy,
+        set_account,
+        strategy_info,
+        summary,
+    )
 
     def accounts() -> list[str]:
         found = [DEFAULT_BROKER]
@@ -597,7 +608,7 @@ def strategy_panel(broker: str | None, is_hosted: bool) -> StrategyPanel:
         return list(dict.fromkeys(found))
 
     def create(name: str, template: str | None, copy: str | None, account: str | None) -> list[str]:
-        return make_strategy(name, template, copy, account)
+        return make_strategy(name, template, copy, account, journal_path)
 
     def playbook(name: str) -> Any:
         try:
@@ -614,15 +625,92 @@ def strategy_panel(broker: str | None, is_hosted: bool) -> StrategyPanel:
             "chat keeps the old ones until New chat."
         )
 
+    def real_money(name: str) -> RealMoney:
+        ref = summary(name)["broker"]
+        flag = broker if broker and name == strategy() and broker != ref else ""
+        if not is_live_ref(ref) or not journal_path:
+            return RealMoney(ref, is_live_ref(ref), flag=flag)
+        found = LiveAccounts(Journal(journal_path, strategy=name)).get(ref, name)
+        if found is None:
+            return RealMoney(ref, True, flag=flag)
+        caps = f"orders up to ${found.max_order_notional:,.2f}, {found.max_orders_per_day} a day"
+        return RealMoney(ref, True, True, caps, f"{found.enabled_at:%Y-%m-%d %H:%M} UTC", flag)
+
+    def account_choices() -> list[str]:
+        found = list(accounts())
+        for d in connector_registry().descriptors():
+            if Port.BROKER in d.ports and d.id != "paper":
+                found += [f"{d.id}:{mode}" for mode in ("paper", "live") if mode in d.modes]
+        return list(dict.fromkeys(found))
+
+    def move(name: str, ref: str) -> list[str]:
+        return set_account(name, ref, journal_path)
+
+    def live_check(name: str) -> LiveCheck:
+        ref = summary(name)["broker"]
+        if not is_live_ref(ref):
+            raise ValueError(f"{ref} is a paper account; move this strategy to a real one first")
+        if paper_only():
+            raise ValueError("this opentrader is paper-only")
+        try:
+            opened = _open(connector_registry(), ref, {})
+            account = opened.account()
+        except Exception as exc:  # noqa: BLE001 - said on the page
+            raise ValueError(f"couldn't open {ref}: {type(exc).__name__}: {exc}") from None
+        if getattr(opened, "mode", "paper") != "live":
+            raise ValueError(f"{ref} opened a paper account; there's nothing to turn on")
+        number = account.account_number or "live"
+        return LiveCheck(ref, number, f"${account.equity:,.2f}", f"${account.cash:,.2f}")
+
+    def go_live(name: str, max_order: str, per_day: str, typed: str) -> str:
+        if not journal_path:
+            raise ValueError("real money is turned on in the journal, which is off")
+        try:
+            cap = Decimal(max_order.strip().lstrip("$").replace(",", ""))
+            count = int(per_day.strip())
+        except (InvalidOperation, ValueError):
+            raise ValueError("the caps must be numbers") from None
+        if not cap.is_finite():
+            raise ValueError("the caps must be numbers")
+        check = live_check(name)  # the broker's word now, not what the page showed
+        if typed.strip() != check.number:
+            raise ValueError(f"type {check.number} exactly to turn it on")
+        found = LiveAccounts(Journal(journal_path, strategy=name)).enable(
+            check.account,
+            None if check.number == "live" else check.number,
+            cap,
+            count,
+            by="web:local",
+            strategy=name,
+        )
+        return (
+            f"Real money is on for {StrategyCard(name, '').title} on {check.account}: "
+            f"orders up to ${found.max_order_notional:,.2f}, {found.max_orders_per_day} a day. "
+            "Every order asks you first."
+        )
+
+    def stop_live(name: str) -> str:
+        refs = live_off(name, journal_path)
+        title = StrategyCard(name, "").title
+        if not refs:
+            return f"Real money was already off for {title}."
+        return f"Real money is off for {title}; its orders on {', '.join(refs)} are blocked."
+
     return StrategyPanel(
         strategy_info,
         accounts,
         create=None if is_hosted else create,
-        archive=None if is_hosted else archive_strategy,
+        archive=None if is_hosted else (lambda name: archive_strategy(name, journal_path)),
         save_rules=None if is_hosted else rules,
         playbook=playbook,
         templates=lambda: list(kits().values()),
         checklist=checklist,
+        real_money=real_money,
+        set_account=None if is_hosted else move,
+        account_choices=account_choices,
+        live_check=None if is_hosted else live_check,
+        go_live=None if is_hosted else go_live,
+        stop_live=stop_live,
     )
 
 
@@ -893,7 +981,9 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
         print("signal loop started: signals become inbox tickets (see Activity in the UI)")
     raw = getattr(args, "raw_argv", None)
     if raw is not None and app.strategies is not None:
-        app.strategies.switch = strategy_switcher(server, raw, journal_path, remote, loop_env)
+        switch = strategy_switcher(server, raw, journal_path, remote, loop_env)
+        app.strategies.switch = switch
+        app.strategies.reload = lambda: switch(strategy(), again=True)
     print(f"opentrader UI at {server.login_url}")
     if args.gateway_socket:
         print(f"behind the hosted gateway, on {args.gateway_socket} · Ctrl-C stops")
@@ -934,7 +1024,7 @@ def serve_ui(args: argparse.Namespace, journal_path: str | None) -> int:
 
 def strategy_switcher(
     server: Any, raw: list[str], journal_path: str, remote: Any, loop_env: dict[str, str]
-) -> Callable[[str], str | None]:
+) -> Callable[..., str | None]:
     """Switching the UI to another strategy: its settings fill this process's defaults, the
     UI is built again for it (its account, playbook, plugins, chats and signal loop), and the
     server serves that from the next request. The tab, the sign-in and the key stay. Flags
@@ -947,13 +1037,13 @@ def strategy_switcher(
 
     lock = threading.Lock()
 
-    def switch(name: str) -> str | None:
+    def switch(name: str, again: bool = False) -> str | None:
         with lock:
             if name not in strategy_names():
                 return f"there is no strategy {name!r}"
             old = server.app
             before = strategy()
-            if name == before:
+            if name == before and not again:
                 return None
             try:  # its own files, before anything changes: a broken one keeps the UI here
                 read_desk(strategy_home(name))
@@ -988,6 +1078,7 @@ def strategy_switcher(
             if remote is not None:  # sign-ins are recorded in the open journal
                 remote.record = new.journal.record
             new.strategies.switch = old.strategies.switch
+            new.strategies.reload = old.strategies.reload
             if old.runner is not None:
                 old.runner.stop()
             server.app = new

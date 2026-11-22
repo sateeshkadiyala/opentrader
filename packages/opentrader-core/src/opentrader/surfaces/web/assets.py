@@ -300,10 +300,20 @@ td button.link { text-align: left; }
   font-size: 14px; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
-.money { display: flex; justify-content: space-between; align-items: center; gap: 16px;
+.money { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;
   flex-wrap: wrap; border-color: var(--bad-soft); }
-.money.live { border-color: var(--bad); }
+.money.on { border-color: var(--bad); }
 .money p { margin: 0; max-width: 640px; }
+.money-body { display: flex; flex-direction: column; gap: 12px; flex: 1 1 420px; min-width: 0; }
+.money form.golive, .money form.move { display: flex; flex-wrap: wrap; gap: 10px;
+  align-items: flex-end; max-width: 640px; }
+.money form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px;
+  color: var(--muted); }
+.money form input { width: 9em; }
+.money form select { max-width: 16em; }
+.money form.confirm { padding: 12px; border: 1px solid var(--bad); border-radius: 10px; }
+.money form.confirm p, .money form.confirm ul { flex-basis: 100%; margin: 0; }
+.money form.confirm ul { padding-left: 18px; font-size: 13.5px; color: var(--muted); }
 .archive { position: relative; }
 .archive summary { list-style: none; cursor: pointer; }
 .archive summary::-webkit-details-marker { display: none; }

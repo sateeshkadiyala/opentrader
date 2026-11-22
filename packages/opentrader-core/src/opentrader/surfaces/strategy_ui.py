@@ -1,8 +1,9 @@
 """What the web UI's strategy pages need from the rest of opentrader, as plain callables.
 
-`opentrader ui` builds a StrategyPanel from the CLI's strategy commands (cli.strategies), so
-the pages and the terminal make, copy and archive strategies the same way. A hosted
-customer's UI gets one without `create` and `archive`: the operator does that.
+`opentrader ui` builds a StrategyPanel from the CLI's strategy commands (cli.strategies) and
+`opentrader live` (cli.risk), so the pages and the terminal make, copy, archive, move and turn
+real money on the same way. A hosted customer's UI gets one without `create`, `archive`,
+`set_account` and `go_live`: the operator does that, and hosted desks are paper-only.
 """
 
 from __future__ import annotations
@@ -35,6 +36,28 @@ class StrategyInfo:
     problems: tuple[str, ...] = ()  # files that couldn't be read
 
 
+@dataclass(frozen=True)
+class RealMoney:
+    """Whether a strategy trades real money: on its account, and turned on for it."""
+
+    account: str
+    live_account: bool  # the account is a real-money one
+    on: bool = False  # real money is turned on for this strategy there
+    caps: str = ""  # "orders up to $1,000.00, 5 a day"
+    since: str = ""  # when it was turned on, "2026-11-22 14:05 UTC"
+    flag: str = ""  # the account `opentrader ui --broker` forces, when it isn't this one
+
+
+@dataclass(frozen=True)
+class LiveCheck:
+    """A real-money account, as its broker reports it, before the confirm."""
+
+    account: str
+    number: str  # what to type: the account number, or "live" when the broker gives none
+    equity: str
+    cash: str
+
+
 @dataclass
 class StrategyPanel:
     info: Callable[[str], StrategyInfo]
@@ -47,3 +70,12 @@ class StrategyPanel:
     playbook: Callable[[str], Any] = lambda name: None  # a Playbook, or None if not installed
     templates: Callable[[], Sequence[Any]] = lambda: ()  # the starter kits, as Kit
     checklist: Callable[[Any], Sequence[Any]] = lambda kit: ()  # a Kit's Items, for this one
+    real_money: Callable[[str], RealMoney | None] = lambda name: None
+    # (name, account) -> what was done, in lines; raises ValueError
+    set_account: Callable[[str, str], list[str]] | None = None
+    account_choices: Callable[[], Sequence[str]] = lambda: ()  # paper and live refs to offer
+    # name -> the account as its broker reports it; raises ValueError
+    live_check: Callable[[str], LiveCheck] | None = None
+    # (name, max order, orders a day, typed confirm) -> what happened; raises ValueError
+    go_live: Callable[[str, str, str, str], str] | None = None
+    stop_live: Callable[[str], str] | None = None  # name -> what happened

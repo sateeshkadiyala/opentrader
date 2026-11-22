@@ -17,11 +17,11 @@ from ...governance.live import is_live_ref
 from ...kits import Item, Kit
 from ...playbooks.rules import RULE_FIELDS, rule_values
 from ..chat import missing_key
-from ..strategy_ui import StrategyInfo
+from ..strategy_ui import RealMoney, StrategyInfo
 from .base import AppBase
 from .common import Response, _back, _count
 from .frame import StrategyCard
-from .parts import _NEW_STRATEGY
+from .parts import _GO_LIVE, _NEW_STRATEGY
 
 # What an open checklist item's button says and where it goes, by the item's key (or its
 # prefix, before the colon).
@@ -76,7 +76,7 @@ class StrategyPages(AppBase):
         parts.append(self._where_card(info))
         parts.append(self._test_card(info))
         parts.append("</div>")
-        parts.append(self._money_card(info, live))
+        parts.append(self._money_card(info, query))
         return title, "\n".join(parts)
 
     def _kit_of(self, info: StrategyInfo) -> Kit | None:
@@ -268,34 +268,132 @@ a blank limit leaves it to them.</p>{shared}
             f"sent to the broker.</p>{last}</section>"
         )
 
-    def _money_card(self, info: StrategyInfo, live: bool) -> str:
-        if live:
-            words = (
-                f"On. {escape(info.account)} trades real money, inside your real-money caps. "
-                "Every order still waits for your Approve unless a standing rule says otherwise."
-            )
-        else:
-            words = (
-                "Off. This strategy trades paper money. Real money needs a real account "
-                "connected and switched on with <code>opentrader live enable</code>, which asks "
-                "you to type a confirm. Your other strategies don't change."
-            )
-        actions = [f'<a class="btn" href="/strategy/new?copy={quote(info.name)}">Duplicate</a>']
+    def _money_card(self, info: StrategyInfo, query: dict[str, str]) -> str:
+        """Real money for this strategy: its state, moving it to another account, turning
+        real money on (check the account, then type its number) or off, Duplicate and
+        Archive."""
         panel = self.strategy_pages
+        state = None
+        if panel is not None:
+            try:
+                state = panel.real_money(info.name)
+            except Exception:  # noqa: BLE001 - the card says what it can
+                state = None
+        on = state is not None and state.on
+        body = [f'<p class="muted">{self._money_words(info, state)}</p>']
+        if state is not None and state.flag:
+            body.append(
+                f'<p class="bad">This UI was started with --broker {escape(state.flag)}, which '
+                "it trades on instead of this strategy's account.</p>"
+            )
+        if panel is not None and state is not None:
+            if on and panel.stop_live is not None:
+                body.append(
+                    '<form method="post" action="/strategy/live" class="inline">'
+                    '<input type="hidden" name="on" value="0">'
+                    '<button class="danger">Turn real money off</button></form>'
+                )
+            elif state.live_account and panel.go_live is not None:
+                body.append(self._go_live_form(info, query))
+            if panel.set_account is not None:
+                body.append(self._move_form(info, state.account))
+        actions = [f'<a class="btn" href="/strategy/new?copy={quote(info.name)}">Duplicate</a>']
         if info.name != MAIN and panel is not None and panel.archive is not None:
             actions.append(
                 '<details class="archive"><summary class="btn">Archive</summary>'
                 '<form method="post" action="/strategy/archive" class="confirm-row">'
                 f'<input type="hidden" name="name" value="{escape(info.name)}">'
                 f"<span>Put {escape(StrategyCard(info.name, '').title)} away? Its trades stay "
-                "in Results; its files move to strategies/.archived.</span>"
+                "in Results, real money turns off for it, and its files move to "
+                "strategies/.archived.</span>"
                 '<button class="danger">Archive it</button></form></details>'
             )
-        cls = "card money live" if live else "card money"
+        cls = "card money on" if on else "card money"
         return (
-            f'<section class="{cls}" aria-labelledby="money-h"><div><h2 id="money-h">Real '
-            f'money</h2><p class="muted">{words}</p></div>'
+            f'<section class="{cls}" aria-labelledby="money-h"><div class="money-body">'
+            f'<h2 id="money-h">Real money</h2>{"".join(body)}</div>'
             f'<div class="acts">{"".join(actions)}</div></section>'
+        )
+
+    @staticmethod
+    def _money_words(info: StrategyInfo, state: RealMoney | None) -> str:
+        account = escape(state.account if state is not None else info.account)
+        if state is None or not state.live_account:
+            return (
+                f"Off. This strategy trades paper money on {account}. To trade real money, "
+                "move it to a real-money account below, then turn real money on for it. Your "
+                "other strategies don't change."
+            )
+        if not state.on:
+            return (
+                f"Off. {account} is a real-money account, but real money is off for this "
+                "strategy, so its orders are blocked. Turning it on asks you to type the "
+                "account's number; your other strategies don't change."
+            )
+        return (
+            f"On since {escape(state.since)}. {account} trades real money: "
+            f"{escape(state.caps)}, inside your guardrails. Every order asks you first; a "
+            "standing rule, an unattended run or a Telegram tap never approves one."
+        )
+
+    def _go_live_form(self, info: StrategyInfo, query: dict[str, str]) -> str:
+        """Step one: the caps, then Check the account (it opens the broker). Step two, once
+        checked: what the broker says, and type its number to turn real money on."""
+        panel = self.strategy_pages
+        max_order = escape(query.get("max", "1000")[:12])
+        per_day = escape(query.get("per_day", "5")[:4])
+        caps = (
+            f'<label>Largest order ($)<input name="max" value="{max_order}" inputmode="decimal" '
+            'maxlength="12" required></label>'
+            f'<label>Orders a day<input name="per_day" value="{per_day}" inputmode="numeric" '
+            'maxlength="4" required></label>'
+        )
+        if query.get("live") != "check" or panel is None or panel.live_check is None:
+            return (
+                '<form method="get" action="/strategy" class="golive">'
+                f'<input type="hidden" name="live" value="check">{caps}'
+                "<button>Check the account</button></form>"
+            )
+        try:
+            check = panel.live_check(info.name)
+        except ValueError as exc:
+            return f'<p class="bad">Can\'t turn it on: {escape(str(exc))}.</p>'
+        number = escape(check.number)
+        return (
+            '<form method="post" action="/strategy/live" class="golive confirm">'
+            f"{_GO_LIVE}"
+            '<input type="hidden" name="on" value="1">'
+            f"<p><strong>{escape(check.account)} is a REAL-MONEY account: {number}</strong>. "
+            f"Equity {escape(check.equity)}, cash {escape(check.cash)}.</p>"
+            '<ul class="plain"><li>Each order is at most the largest order below, and one of '
+            "at most that many a day, on top of your guardrails.</li>"
+            "<li>Each order asks you first: tick Real money to approve it.</li>"
+            "<li>A standing rule, an unattended run or a Telegram tap never approves one."
+            "</li></ul>"
+            f"{caps}"
+            f'<label>Type {number} to turn it on<input name="typed" autocomplete="off" '
+            'maxlength="40" required></label>'
+            '<button class="danger">Turn real money on</button> '
+            '<a class="btn" href="/strategy">Cancel</a></form>'
+        )
+
+    def _move_form(self, info: StrategyInfo, account: str) -> str:
+        panel = self.strategy_pages
+        try:
+            choices = list(panel.account_choices()) if panel is not None else []
+        except Exception:  # noqa: BLE001 - just the one it has
+            choices = []
+        if account not in choices:
+            choices.insert(0, account)
+        options = "".join(
+            f'<option value="{escape(c)}"{" selected" * (c == account)}>{escape(c)}'
+            f"{' (real money)' if is_live_ref(c) else ''}</option>"
+            for c in choices
+        )
+        return (
+            '<form method="post" action="/strategy/account" class="move">'
+            '<label>Account<select name="account">'
+            f"{options}</select></label><button>Move</button></form>"
         )
 
     def _rules_text(self, query: dict[str, str]) -> tuple[str, str]:
@@ -405,6 +503,38 @@ its page. A template never changes your guardrails or keys.</p>
                     return _back("/strategy", f"Made {title}. This is its page.")
                 return _back("/strategy", f"Made {title}, but couldn't open it: {why}")
             return _back("/strategy", f"Made {title}. Switch to it with the strategy menu.")
+        if path == "/strategy/account":
+            if panel.set_account is None:
+                return _back("/strategy", "This UI can't move strategies.")
+            name = self._here()
+            try:
+                lines = panel.set_account(name, form.get("account", "").strip()[:80])
+            except ValueError as exc:
+                return _back("/strategy", f"Not moved: {exc}.")
+            said = " ".join(line.strip() for line in lines[:2])
+            if self.strategies is not None and self.strategies.reload is not None:
+                why = self.strategies.reload()
+                if why is not None:
+                    return _back("/strategy", f"{said}. Restart the UI to use it: {why}")
+            return _back("/strategy", f"{said[:1].upper()}{said[1:]}.")
+        if path == "/strategy/live":
+            name = self._here()
+            if form.get("on") == "1":
+                if panel.go_live is None:
+                    return _back("/strategy", "This UI can't turn real money on.")
+                try:
+                    said = panel.go_live(
+                        name,
+                        form.get("max", "")[:12],
+                        form.get("per_day", "")[:4],
+                        form.get("typed", "")[:40],
+                    )
+                except ValueError as exc:
+                    return _back("/strategy", f"Real money is still off: {exc}.")
+                return _back("/strategy", said)
+            if panel.stop_live is None:
+                return _back("/strategy", "This UI can't change real money.")
+            return _back("/strategy", panel.stop_live(name))
         if path == "/strategy/archive":
             if panel.archive is None:
                 return _back("/strategy", "This UI can't archive strategies.")

@@ -159,7 +159,7 @@ def test_the_strategy_page_says_what_it_needs_and_how_it_decides(isolated_home, 
     page = get(app, "/strategy")
     assert "<title>Main" in page and "Ready: " in page
     assert "Something to bring ideas" in page and 'href="/settings/automation">Add a source' in page
-    assert "No playbook" in page and "Off. This strategy trades paper money." in page
+    assert "No playbook" in page and "Off. This strategy trades paper money on paper" in page
     assert "Archive" not in page  # main can't be archived
     assert 'href="/strategy/new?copy=main">Duplicate' in page
     # on the wheel: its template's checklist, its rules as a form, its schedule

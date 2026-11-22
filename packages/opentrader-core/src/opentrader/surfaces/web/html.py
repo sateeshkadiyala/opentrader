@@ -22,6 +22,7 @@ from .frame import Strategies, nav, switcher
 from .parts import (
     _ADD_PLUGIN,
     _CODE_BOX,
+    _GO_LIVE,
     _LIVE_CANCEL,
     _LOOSEN_BOX,
     _NEW_STRATEGY,
@@ -369,13 +370,13 @@ _POST_FORM = re.compile(r'(<form method="post"[^>]*>)')
 def _remote_html(html: str, csrf: str) -> str:
     """A page or the chat log as remote mode serves it: the CSRF token in every form that
     posts and in a meta tag (for the script's own posts), and a code box after each Real
-    money box, tool approval, loosening confirm, Resume trading, a live order's Cancel and
-    New strategy."""
+    money box, tool approval, loosening confirm, Resume trading, a live order's Cancel, New
+    strategy and turning real money on."""
     token = escape(csrf)
     html = html.replace("<head>", f'<head><meta name="csrf" content="{token}">', 1)
     html = _POST_FORM.sub(rf'\1<input type="hidden" name="_csrf" value="{token}">', html)
     boxes = (_REAL_MONEY, _LOOSEN_BOX, _TRUST_BOX, _TOOL_ASK, _RESUME_ASK, _LIVE_CANCEL)
-    for box in (*boxes, _ADD_PLUGIN, _NEW_STRATEGY):
+    for box in (*boxes, _ADD_PLUGIN, _NEW_STRATEGY, _GO_LIVE):
         html = html.replace(box, box + _CODE_BOX)
     return html
 
