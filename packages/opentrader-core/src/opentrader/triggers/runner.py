@@ -24,6 +24,7 @@ from ..journal import Journal, scoped
 from ..runtime.engine import Engine, Session, TurnResult
 from .chat import message_signal, parse_call
 from .config import AutomationConfig, Job, Source
+from .filters import SignalFilter
 from .signals import SignalQueue, signal_prompt
 
 SIGNAL_TRIES = 3  # a run that fails (model down, broker unreachable) is retried on later passes
@@ -60,10 +61,13 @@ class Automation:
         feeds: Sequence[tuple[Source, SignalSource]] = (),
         on_signal: Callable[[Signal], None] | None = None,
         asset_classes: frozenset[AssetClass] | None = None,
+        criteria: Callable[[], SignalFilter] | None = None,
     ) -> None:
         """`asset_classes` are risk.toml's, when known: a signal for any other kind of
         instrument is still handed to the agent, told that the risk checks refuse it."""
         self.asset_classes = asset_classes
+        # your [filter], read again when the file changes (the run command passes one that does)
+        self.criteria = criteria or (lambda: config.filter)
         self.feeds = list(feeds)
         self.on_signal = on_signal
         self.journal = scoped(journal)  # this strategy's events only
@@ -85,6 +89,11 @@ class Automation:
                 error = "interrupted after queuing a ticket"
                 self.signals.mark_handled(signal, error, queued)
                 outcomes.append(RunOutcome(origin, tuple(queued), "", error))
+                continue
+            why = self.criteria().why_not(signal)
+            if why is not None:  # your criteria leave it out: the model never sees it
+                self.signals.mark_handled(signal, "filtered", [], filtered=why)
+                outcomes.append(RunOutcome(origin, (), f"left out by your filter: {why}"))
                 continue
             outcome = self._run(
                 self.config.signal_playbook,
@@ -142,7 +151,12 @@ class Automation:
                 if call is None:
                     continue
                 signal = message_signal(message, call)
-                if self.signals.submit(signal) and self.on_signal:
+                if not self.signals.submit(signal):
+                    continue
+                why = source.filter.why_not(signal)
+                if why is not None:  # this source's own criteria
+                    self.signals.mark_handled(signal, "filtered", [], filtered=why)
+                elif self.on_signal:
                     self.on_signal(signal)
         return failures
 

@@ -291,6 +291,13 @@ td button.link { text-align: left; }
 .card-head h2 { margin: 0 0 10px; }
 .card-head > a, .card-head > .button, .card-head > form { white-space: nowrap; flex: none; }
 .rules-form { display: flex; flex-direction: column; gap: 10px; }
+.rules-form fieldset.sides { border: 0; padding: 0; margin: 0; display: flex; gap: 16px;
+  align-items: center; }
+.rules-form fieldset.sides legend { float: left; margin-right: 8px; color: var(--muted);
+  font-size: 13px; }
+.rules-form .pair { display: flex; gap: 10px; }
+.rules-form .pair label { flex: 1; min-width: 0; }
+.card .small { font-size: 12.5px; }
 .rules-form label:not(.check) { display: flex; flex-direction: column; gap: 4px;
   font-size: 13px; color: var(--muted); }
 .rules-form input:not([type=checkbox]), .rules-form textarea { color: var(--fg); }

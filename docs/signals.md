@@ -74,11 +74,15 @@ automations added.
 ## TradingView alerts
 
 A TradingView alert can send a signal straight to `opentrader run`. Each alert gets its own
-name and secret:
+name and secret, and belongs to the strategy you add it in:
 
 ```shell
 opentrader alerts add nvda-breakout --symbol NVDA --note "20-day high"
+opentrader --strategy wheel alerts add wheel-puts   # this one feeds the wheel strategy
 ```
+
+Every alert posts to the same webhook address; its name says which strategy's ideas it goes
+to. An alert of an archived strategy is refused.
 
 This prints the secret once, inside the alert message to paste into TradingView:
 
@@ -117,6 +121,29 @@ like any other signal's. Repeats of the same alert (same name, time, ticker and 
 ignored. Only a hash of each secret is kept, and the message text reaches the model as
 untrusted data. `opentrader alerts` lists the alerts, and `opentrader alerts revoke
 nvda-breakout` turns one off; adding it again gives it a new secret.
+
+## Your filter: which ideas a strategy looks at
+
+A strategy can leave ideas out before the agent sees them: on its page (**Ideas it looks at**)
+or in its automation.toml. A left-out idea shows as Skipped in Signals with the reason, and
+costs no model call. Ideas you send yourself (`opentrader signal`) are never filtered.
+
+```toml
+[filter]                       # every idea this strategy gets, from any source
+symbols = ["AAPL", "MSFT"]     # only these
+skip_symbols = ["GME"]         # never these
+sides = ["buy"]                # buy, sell, or both (left out)
+keywords = ["breakout"]        # the message must mention one of these (whole words)
+skip_keywords = ["lotto"]      # and none of these
+min_price = 5                  # the idea's entry price, when it gives one
+max_price = 500
+```
+
+The same keys go on a `[[sources]]` entry to filter that chat source alone. A filter saved on
+the page applies from the next idea, while `opentrader run` keeps going; a source's own filter
+applies once the run is started again. A filter only narrows what the agent sees: your
+guardrails still check every order, and an idea with no price passes the price limits (the
+agent looks the price up, and the guardrails check it).
 
 ## Discord and Telegram groups
 
