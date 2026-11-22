@@ -1,4 +1,5 @@
-"""Adding and taking out the `[[jobs]]` entries an automation writes into automation.toml.
+"""Adding and taking out the `[[jobs]]` entries an automation writes into automation.toml,
+and writing its `[filter]` (the strategy page's criteria form).
 
 The file is yours, so it is edited as text: a new entry is added at the end, and taking one
 out removes only its own lines. Your comments and layout stay. Each change is checked by
@@ -16,10 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from .config import AutomationConfig, Job
+from .filters import SignalFilter
 
 _JOBS = re.compile(r"^[ \t]*\[\[[ \t]*jobs[ \t]*\]\]")
 _HEADER = re.compile(r"^[ \t]*\[")
 _FILLER = re.compile(r"^[ \t]*(#.*)?$")
+_FILTER_NOTE = "# which ideas this strategy looks at (its strategy page writes this)"
+_FILTER = re.compile(r"^[ \t]*\[[ \t]*filter[ \t]*\]")
 
 
 class JobsFileError(ValueError):
@@ -94,6 +98,50 @@ def remove_jobs(path: Path, which: Callable[[Job], bool]) -> list[str]:
         raise JobsFileError(f"couldn't take the jobs out of {path}: edit it by hand")
     _write(path, new)
     return [current.jobs[i].name for i in drop]
+
+
+def set_filter(path: Path, criteria: SignalFilter) -> None:
+    """Make automation.toml's `[filter]` say `criteria` (an empty one takes the table out).
+    Everything else in the file stays as it was."""
+    text = _read(path)
+    _parse(text, path)
+    lines = text.splitlines(keepends=True)
+    starts = [n for n, line in enumerate(lines) if _FILTER.match(line)]
+    if len(starts) > 1:
+        raise JobsFileError(f"{path} has more than one [filter]: edit it by hand")
+    if starts:
+        start = starts[0]
+        end = next((n for n in range(start + 1, len(lines)) if _HEADER.match(lines[n])), len(lines))
+        while end > start + 1 and _FILLER.match(lines[end - 1]):
+            end -= 1
+        if start > 0 and lines[start - 1].rstrip("\r\n") == _FILTER_NOTE:
+            start -= 1
+        del lines[start:end]
+    rest = "".join(lines).rstrip("\n")
+    fields = criteria.to_toml()
+    table = ""
+    if fields:
+        body = "\n".join(f"{k} = {_value(v)}" for k, v in fields.items())
+        table = f"{_FILTER_NOTE}\n[filter]\n{body}\n"
+    new = rest + "\n\n" + table if rest and table else rest + "\n" if rest else table
+    after = _parse(new, path, "the filter would make the file unreadable")
+    if after.filter != criteria:
+        raise JobsFileError(f"couldn't write the filter into {path}: edit it by hand")
+    before = tomllib.loads(text)
+    before.pop("filter", None)
+    written = tomllib.loads(new)
+    written.pop("filter", None)
+    if written != before:  # everything else exactly as it was
+        raise JobsFileError(f"couldn't write the filter into {path}: edit it by hand")
+    _write(path, new)
+
+
+def _value(value: Any) -> str:
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml(str(v)) for v in value) + "]"
+    if isinstance(value, int | float):
+        return str(value)
+    return _toml(str(value))
 
 
 def _fields(job: Job) -> Mapping[str, Any]:

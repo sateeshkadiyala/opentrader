@@ -510,6 +510,7 @@ class WebApp(
         if path in (
             "/strategy/new",
             "/strategy/rules",
+            "/strategy/filter",
             "/strategy/archive",
             "/strategy/account",
             "/strategy/live",

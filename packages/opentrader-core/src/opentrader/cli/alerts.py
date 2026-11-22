@@ -101,7 +101,10 @@ def list_alerts(journal_path: str | None) -> int:
     for a in alerts:
         symbols = ", ".join(sorted(a.symbols)) or "any symbol"
         note = f" ({a.note})" if a.note else ""
-        print(f"  {a.name}: {symbols}, added {a.created_at.astimezone():%Y-%m-%d}{note}")
+        print(
+            f"  {a.name}: {symbols}, for the {a.strategy} strategy, added "
+            f"{a.created_at.astimezone():%Y-%m-%d}{note}"
+        )
     return 0
 
 
@@ -117,7 +120,10 @@ def add_alert(args: argparse.Namespace, journal_path: str | None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(f"alert {args.name} added. Its secret is shown only now; keep it out of chats.\n")
+    print(
+        f"alert {args.name} added for the {journal.strategy} strategy. Its secret is shown "
+        "only now; keep it out of chats.\n"
+    )
     print("Paste this as the alert's message in TradingView (fill in stop and target, or")
     print("leave them empty):\n")
     print("  " + message_template(args.name, secret, args.side))

@@ -73,6 +73,7 @@ class StrategyPages(AppBase):
         parts.append(self._ready(info, kit))
         parts.append('<div class="strat-grid">')
         parts.append(self._rules_card(info))
+        parts.append(self._filter_card(info))
         parts.append(self._where_card(info))
         parts.append(self._test_card(info))
         parts.append("</div>")
@@ -208,6 +209,68 @@ a blank limit leaves it to them.</p>{shared}
             return self.strategy_pages.info(name).playbook
         except ValueError:
             return ""
+
+    def _filter_card(self, info: StrategyInfo) -> str:
+        """Your criteria for which ideas reach the agent: the strategy's [filter], as a form
+        when this UI can save it."""
+        panel = self.strategy_pages
+        criteria = info.criteria
+        head = '<h2 id="filter-h">Ideas it looks at</h2>'
+        said = criteria.describe() if criteria is not None else []
+        summary = (
+            f'<p class="muted">{escape("; ".join(said)[:1].upper() + "; ".join(said)[1:])}. '
+            "Ideas it leaves out show as Skipped in Signals, and never reach the agent.</p>"
+            if said
+            else '<p class="muted">Every idea your sources send reaches the agent. Narrow it '
+            "down here: what's left out shows as Skipped in Signals and costs nothing.</p>"
+        )
+        extra = "".join(
+            f'<p class="muted small">{escape(line)}</p>' for line in info.source_filters
+        )
+        if panel is None or panel.save_filter is None or criteria is None:
+            return (
+                f'<section class="card filter" aria-labelledby="filter-h">{head}{summary}'
+                f"{extra}</section>"
+            )
+        sides = criteria.sides
+        buy = " checked" if not sides or any(s.value == "buy" for s in sides) else ""
+        sell = " checked" if not sides or any(s.value == "sell" for s in sides) else ""
+
+        def field(key: str, label: str, value: str, hint: str = "") -> str:
+            return (
+                f'<label>{escape(label)}<input name="{key}" value="{escape(value)}" '
+                f'maxlength="400" placeholder="{escape(hint)}" autocomplete="off"></label>'
+            )
+
+        def price(value: object) -> str:
+            return "" if value is None else f"{value}"
+
+        body = "".join(
+            [
+                field("symbols", "Only these symbols", ", ".join(sorted(criteria.symbols)), "any"),
+                field(
+                    "skip_symbols", "Never these symbols", ", ".join(sorted(criteria.skip_symbols))
+                ),
+                '<fieldset class="sides"><legend>Take</legend>'
+                f'<label class="check"><input type="checkbox" name="side_buy" value="1"{buy}> '
+                "Buys</label>"
+                f'<label class="check"><input type="checkbox" name="side_sell" value="1"{sell}>'
+                " Sells</label></fieldset>",
+                field("keywords", "Must mention one of", ", ".join(criteria.keywords), "breakout"),
+                field("skip_keywords", "Skip if it mentions", ", ".join(criteria.skip_keywords)),
+                '<div class="pair">',
+                field("min_price", "Lowest price ($)", price(criteria.min_price)),
+                field("max_price", "Highest price ($)", price(criteria.max_price)),
+                "</div>",
+            ]
+        )
+        return (
+            f'<section class="card filter" aria-labelledby="filter-h">{head}{summary}{extra}'
+            '<form method="post" action="/strategy/filter" class="rules-form">'
+            f'{body}<p class="muted small">Commas between words. A filter only narrows what '
+            "the agent sees: your guardrails still check every order.</p>"
+            "<div><button>Save filter</button></div></form></section>"
+        )
 
     def _where_card(self, info: StrategyInfo) -> str:
         jobs = ", ".join(f"{j.name} ({j.when})" for j in info.jobs) or "None"
@@ -503,6 +566,14 @@ its page. A template never changes your guardrails or keys.</p>
                     return _back("/strategy", f"Made {title}. This is its page.")
                 return _back("/strategy", f"Made {title}, but couldn't open it: {why}")
             return _back("/strategy", f"Made {title}. Switch to it with the strategy menu.")
+        if path == "/strategy/filter":
+            if panel.save_filter is None:
+                return _back("/strategy", "The filter is read-only in this UI.")
+            try:
+                said = panel.save_filter(self._here(), form)
+            except ValueError as exc:
+                return _back("/strategy", f"Not saved: {exc}.")
+            return _back("/strategy", said)
         if path == "/strategy/account":
             if panel.set_account is None:
                 return _back("/strategy", "This UI can't move strategies.")

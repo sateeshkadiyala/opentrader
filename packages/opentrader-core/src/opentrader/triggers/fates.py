@@ -194,6 +194,8 @@ def _signal_fate(
     if done is None:
         return "working", "The signal loop hands it to the agent next."
     outcome = str(done.get("outcome") or "")
+    if done.get("filtered"):
+        return "skipped", f"Left out by your filter: {_sentence(str(done['filtered']))}"
     if done.get("skipped"):
         return "skipped", "Skipped: the monthly model usage cap was reached. Retry it later."
     if done.get("failed"):

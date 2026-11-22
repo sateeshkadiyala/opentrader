@@ -45,6 +45,7 @@ from ..triggers import (
 )
 from ..triggers.alerts import Outbox, safe_error
 from ..triggers.config import ALERT_KINDS
+from ..triggers.filters import SignalFilter
 from ..triggers.notify import ChangeTicket, PlaceTicket, drifted
 from ..triggers.signals import signal_instrument
 from .alerts import build_brief, open_destinations, open_feeds, start_webhook
@@ -500,6 +501,34 @@ def _run_words(raw: list[str]) -> list[str]:
     return []
 
 
+def fresh_filter(path: Path, first: SignalFilter) -> Callable[[], SignalFilter]:
+    """The [filter] as automation.toml says now, so a filter saved on the strategy page (or
+    by hand) applies from the next signal without a restart. A file that stops reading
+    keeps the last filter that read."""
+    last = [first]
+    stamp = [_stamp_of(path)]
+
+    def criteria() -> SignalFilter:
+        now = _stamp_of(path)
+        if now != stamp[0]:
+            stamp[0] = now
+            try:
+                last[0] = AutomationConfig.load(path).filter
+            except (ValueError, OSError):
+                pass
+        return last[0]
+
+    return criteria
+
+
+def _stamp_of(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
 def run_every_strategy(names: list[str], raw: list[str]) -> int:
     """`opentrader run` with more than one strategy and none picked: one loop for each, as
     its own process, as if `opentrader --strategy NAME run` were typed for every NAME. Their
@@ -674,6 +703,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         feeds=feeds,
         on_signal=call_arrived,
         asset_classes=kinds,
+        criteria=fresh_filter(path, config.filter),
     )
     destinations = open_destinations(config, feeds)
     if destinations is None:

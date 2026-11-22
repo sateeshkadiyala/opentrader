@@ -115,10 +115,16 @@ def summary(name: str) -> dict[str, str]:
     return out
 
 
-def _jobs(name: str) -> AutomationConfig | None:
-    path = strategy_home(name) / "automation.toml"
+def automation_file(name: str) -> Path:
+    """Strategy `name`'s automation.toml (OPENTRADER_AUTOMATION for the current one, when
+    set)."""
     if os.environ.get("OPENTRADER_AUTOMATION") and name == strategy():
-        path = Path(os.environ["OPENTRADER_AUTOMATION"]).expanduser()
+        return Path(os.environ["OPENTRADER_AUTOMATION"]).expanduser()
+    return strategy_home(name) / "automation.toml"
+
+
+def _jobs(name: str) -> AutomationConfig | None:
+    path = automation_file(name)
     try:
         return AutomationConfig.load(path)
     except (ValueError, OSError):
@@ -159,6 +165,12 @@ def strategy_info(name: str) -> StrategyInfo:
         len(config.notifiers),
         lists,
         tuple(problems),
+        config.filter,
+        tuple(
+            f"{src.ref}: {'; '.join(src.filter.describe())}"
+            for src in config.sources
+            if not src.filter.empty
+        ),
     )
 
 

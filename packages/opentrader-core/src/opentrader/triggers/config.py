@@ -11,11 +11,15 @@ ttl_minutes = 120           # an unapproved ticket expires after this long
 [run]
 token_budget = 200000       # per signal or job, so one runaway run can't spend a fortune
 
+[filter]                    # your criteria for every idea (see triggers.filters)
+skip_symbols = ["GME"]      # also symbols, sides, keywords, skip_keywords, min/max_price
+
 [[sources]]                 # chat groups to read trade calls from
 ref = "telegram:main"       # a connector added with `opentrader connect`
 chats = ["-1001234567890"]  # only these chats or channels are read
 authors = ["@caller"]       # optional: only these usernames or numeric user ids
 crypto = true               # optional: a bare $BTC or ETH here is the coin, not a stock
+keywords = ["entry"]        # optional: the [filter] keys, for this source alone
 
 [[notify]]                  # where alerts and the morning brief go; repeat for each
 ref = "telegram:main"       # a Telegram bot connector
@@ -70,6 +74,7 @@ from pathlib import Path
 from typing import Any
 
 from ..governance.calendar import MARKET_TZ, MarketCalendar
+from .filters import FILTER_KEYS, SignalFilter, parse_filter
 
 # market (trading days), weekdays, daily, or one weekday's trading days, such as fridays
 Days = str
@@ -124,6 +129,7 @@ class Source:
     chats: frozenset[str]
     authors: frozenset[str] = frozenset()  # usernames or user ids; empty reads everyone
     crypto: bool = False  # a crypto group: a bare coin ticker ($BTC, ETH) means the coin
+    filter: SignalFilter = SignalFilter()  # your criteria for this source's calls
 
     def accepts(self, chat_id: str, author_handle: str | None) -> bool:
         """`author_handle` is the poster's username or id as the app gives it, never a
@@ -213,6 +219,7 @@ class AutomationConfig:
     sources: tuple[Source, ...] = field(default_factory=tuple)
     notify: Notify | None = None  # the Telegram destination, whose chat takes the taps
     notifiers: tuple[Notify, ...] = ()  # every destination, Telegram's too
+    filter: SignalFilter = SignalFilter()  # your criteria for every idea from any source
 
     def __post_init__(self) -> None:
         # either may be given: a config built in code with only `notify` sends there
@@ -231,7 +238,7 @@ class AutomationConfig:
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AutomationConfig:
-        unknown = set(data) - {"signals", "inbox", "run", "jobs", "sources", "notify"}
+        unknown = set(data) - {"signals", "inbox", "run", "jobs", "sources", "notify", "filter"}
         if unknown:
             raise ValueError(f"unknown sections: {', '.join(sorted(unknown))}")
         signals = _table(data, "signals", {"playbook", "model", "team", "desk"})
@@ -247,7 +254,9 @@ class AutomationConfig:
         refs = [s.ref for s in sources]
         if len(refs) != len(set(refs)):
             raise ValueError("list each source once, with all its chats")
+        criteria = _table(data, "filter", set(FILTER_KEYS))
         return cls(
+            filter=parse_filter(criteria, "[filter]"),
             signal_playbook=_text(signals, "playbook"),
             signal_model=_text(signals, "model"),
             # `desk` is what it was called before teams were renamed
@@ -322,7 +331,7 @@ def _job(raw: Any) -> Job:
 def _source(raw: Any) -> Source:
     if not isinstance(raw, Mapping):
         raise ValueError("each [[sources]] entry must be a table")
-    unknown = set(raw) - {"ref", "chats", "authors", "crypto"}
+    unknown = set(raw) - {"ref", "chats", "authors", "crypto", *FILTER_KEYS}
     if unknown:
         raise ValueError(f"unknown source settings: {', '.join(sorted(unknown))}")
     ref = raw.get("ref")
@@ -335,7 +344,13 @@ def _source(raw: Any) -> Source:
     crypto = raw.get("crypto", False)
     if not isinstance(crypto, bool):
         raise ValueError(f"source {ref}: crypto must be true or false")
-    return Source(ref, frozenset(chats), frozenset(a.lower().lstrip("@") for a in authors), crypto)
+    return Source(
+        ref,
+        frozenset(chats),
+        frozenset(a.lower().lstrip("@") for a in authors),
+        crypto,
+        parse_filter(raw, f"source {ref}"),
+    )
 
 
 def _names(value: Any, what: str) -> list[str]:

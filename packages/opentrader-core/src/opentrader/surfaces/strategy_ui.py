@@ -34,6 +34,8 @@ class StrategyInfo:
     notify: int = 0  # places its alerts go
     watchlists: tuple[str, ...] = ()
     problems: tuple[str, ...] = ()  # files that couldn't be read
+    criteria: Any = None  # its [filter], a SignalFilter (None: unread)
+    source_filters: tuple[str, ...] = ()  # "discord:main: skip if it mentions yolo"
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,8 @@ class StrategyPanel:
     archive: Callable[[str], str] | None = None
     # (playbook, posted form) -> what happened; raises ValueError
     save_rules: Callable[[str, Mapping[str, str]], str] | None = None
+    # (strategy, posted form) -> what happened; raises ValueError
+    save_filter: Callable[[str, Mapping[str, str]], str] | None = None
     playbook: Callable[[str], Any] = lambda name: None  # a Playbook, or None if not installed
     templates: Callable[[], Sequence[Any]] = lambda: ()  # the starter kits, as Kit
     checklist: Callable[[Any], Sequence[Any]] = lambda kit: ()  # a Kit's Items, for this one

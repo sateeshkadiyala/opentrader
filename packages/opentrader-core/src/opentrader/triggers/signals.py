@@ -72,10 +72,12 @@ class SignalQueue:
         failed: bool = False,
         skipped: bool = False,
         reason: str = "",
+        filtered: str = "",
     ) -> None:
         """`failed` marks a signal given up on after its last try failed: the user may retry
         it. `skipped` marks one the usage cap kept from the model (failed too, to retry).
-        `reason` is the agent's own answer, which says why it traded or didn't."""
+        `reason` is the agent's own answer, which says why it traded or didn't. `filtered`
+        is why your filter left it out, before the agent saw it."""
         payload: dict[str, Any] = {
             "signal_id": signal.signal_id,
             "outcome": outcome,
@@ -87,6 +89,8 @@ class SignalQueue:
             payload["failed"] = True
         if skipped:
             payload["skipped"] = "usage_cap"
+        if filtered:
+            payload["filtered"] = _clip(filtered, MAX_REASON)
         self.journal.record("signal_handled", payload)
 
     def retryable(self) -> set[str]:

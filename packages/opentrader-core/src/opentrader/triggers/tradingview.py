@@ -1,6 +1,9 @@
 """TradingView alerts in, as signals: a small local web server TradingView posts to.
 
-Each alert gets its own name and secret (`opentrader alerts add`). TradingView sends the alert
+Each alert gets its own name and secret (`opentrader alerts add`), and belongs to the strategy
+it was added in: its signals go to that strategy's ideas, through the one webhook that
+`opentrader run --webhook` (main's process) listens on. An alert of an archived strategy is
+refused. TradingView sends the alert
 message, a JSON body the user pastes into the alert, to the webhook; the server checks the
 secret, turns the body into a `Signal` and drops it in the signal queue, where `opentrader
 run` picks it up. Nothing here places or approves an order: a signal can only start a run,
@@ -42,6 +45,7 @@ from typing import Any
 from ..core.crypto import crypto_pair
 from ..core.models import OptionRight, Side, Signal
 from ..core.options import is_option_symbol, occ_symbol, parse_occ, resolve_instrument
+from ..core.paths import MAIN, strategy_names
 from ..journal import Journal
 from .chat import COINS
 from .signals import SignalQueue
@@ -85,6 +89,7 @@ class Alert:
     created_at: datetime
     symbols: frozenset[str] = frozenset()  # empty allows any symbol
     note: str = ""
+    strategy: str = MAIN  # the strategy it was added in, whose ideas it feeds
 
 
 class Alerts:
@@ -121,6 +126,10 @@ class Alerts:
     def active(self) -> list[Alert]:
         return [alert for alert, _ in self._live().values()]
 
+    def get(self, name: str) -> Alert | None:
+        found = self._live().get(name)
+        return found[0] if found is not None else None
+
     def verify(self, name: str, secret: str) -> Alert | None:
         found = self._live().get(name)
         if found is None:
@@ -138,7 +147,13 @@ class Alerts:
             if e.kind == "tv_alert_revoked":
                 live.pop(p["name"], None)
                 continue
-            alert = Alert(p["name"], e.ts, frozenset(p.get("symbols") or ()), p.get("note", ""))
+            alert = Alert(
+                p["name"],
+                e.ts,
+                frozenset(p.get("symbols") or ()),
+                p.get("note", ""),
+                e.strategy or MAIN,
+            )
             live[p["name"]] = (alert, p["secret_hash"])
         return live
 
@@ -427,7 +442,13 @@ class WebhookServer:
             limit = self._limits.setdefault(signal.source, RateLimit(self.per_minute))
             if not limit.allow():
                 return 429, "too many alerts this minute"
-            fresh = SignalQueue(journal).submit(signal)
+            alert = Alerts(journal).get(signal.source.partition(":")[2])
+            owner = alert.strategy if alert is not None else MAIN
+            if owner not in strategy_names():
+                if self.on_refused:
+                    self.on_refused(f"alert for the archived strategy {owner}")
+                return 410, f"strategy {owner} is archived; add the alert in another"
+            fresh = SignalQueue(journal.view(owner)).submit(signal)
         if self.on_signal:
             self.on_signal(signal, fresh)
         return 200, "queued" if fresh else "already received"

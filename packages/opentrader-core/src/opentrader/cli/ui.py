@@ -576,7 +576,9 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     )
 
 
-_INBOXES: dict[tuple[str, str], Inbox] = {}  # each strategy's, kept: it reads only what's new
+# each strategy's inbox, kept: it reads only what's new. Kept with the journal it reads, so a
+# UI rebuilt for another strategy (with its own journal; the old one is closed) gets new ones.
+_INBOXES: dict[tuple[str, str], tuple[Journal, Inbox]] = {}
 
 
 def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") -> StrategyPanel:
@@ -590,6 +592,7 @@ def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") 
     from .kits import checklist, kits
     from .strategies import (
         archive_strategy,
+        automation_file,
         live_off,
         make_strategy,
         set_account,
@@ -623,6 +626,22 @@ def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") 
         return (
             f"Saved your copy of the {name} rules. New chats and signals use them; an open "
             "chat keeps the old ones until New chat."
+        )
+
+    def save_filter(name: str, form: Mapping[str, str]) -> str:
+        from ..triggers.filters import filter_from_form
+        from ..triggers.jobsfile import JobsFileError, set_filter
+
+        criteria = filter_from_form(form)
+        try:
+            set_filter(automation_file(name), criteria)
+        except JobsFileError as exc:
+            raise ValueError(str(exc)) from None
+        if criteria.empty:
+            return "Saved: every idea reaches the agent, as your sources send them."
+        return (
+            f"Saved: {'; '.join(criteria.describe())}. Ideas from now on are checked against "
+            "it; the ones it leaves out show as Skipped in Signals."
         )
 
     def real_money(name: str) -> RealMoney:
@@ -702,6 +721,7 @@ def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") 
         create=None if is_hosted else create,
         archive=None if is_hosted else (lambda name: archive_strategy(name, journal_path)),
         save_rules=None if is_hosted else rules,
+        save_filter=None if is_hosted else save_filter,
         playbook=playbook,
         templates=lambda: list(kits().values()),
         checklist=checklist,
@@ -725,9 +745,10 @@ def strategy_cards(journal: Journal, broker: str | None) -> list[StrategyCard]:
     for name in strategy_names():
         account = (broker if name == current and broker else None) or summary(name)["broker"]
         key = (journal.path, name)
-        inbox = _INBOXES.get(key)
-        if inbox is None:
-            inbox = _INBOXES[key] = Inbox(journal.view(name))
+        kept = _INBOXES.get(key)
+        if kept is None or kept[0] is not journal:
+            kept = _INBOXES[key] = (journal, Inbox(journal.view(name)))
+        inbox = kept[1]
         waiting = len(inbox.pending(now))
         cards.append(StrategyCard(name, account, is_live_ref(account), waiting))
     return cards
