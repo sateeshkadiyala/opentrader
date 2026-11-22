@@ -576,7 +576,9 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     )
 
 
-_INBOXES: dict[tuple[str, str], Inbox] = {}  # each strategy's, kept: it reads only what's new
+# each strategy's inbox, kept: it reads only what's new. Kept with the journal it reads, so a
+# UI rebuilt for another strategy (with its own journal; the old one is closed) gets new ones.
+_INBOXES: dict[tuple[str, str], tuple[Journal, Inbox]] = {}
 
 
 def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") -> StrategyPanel:
@@ -743,9 +745,10 @@ def strategy_cards(journal: Journal, broker: str | None) -> list[StrategyCard]:
     for name in strategy_names():
         account = (broker if name == current and broker else None) or summary(name)["broker"]
         key = (journal.path, name)
-        inbox = _INBOXES.get(key)
-        if inbox is None:
-            inbox = _INBOXES[key] = Inbox(journal.view(name))
+        kept = _INBOXES.get(key)
+        if kept is None or kept[0] is not journal:
+            kept = _INBOXES[key] = (journal, Inbox(journal.view(name)))
+        inbox = kept[1]
         waiting = len(inbox.pending(now))
         cards.append(StrategyCard(name, account, is_live_ref(account), waiting))
     return cards

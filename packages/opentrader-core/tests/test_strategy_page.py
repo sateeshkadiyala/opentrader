@@ -217,3 +217,17 @@ def test_a_new_strategy_from_afar_needs_a_fresh_code():
     page = '<form method="post" action="/strategy/new" class="newstrat">'
     page += '<input type="hidden" name="new_strategy" value="1">'
     assert 'name="code"' in _remote_html(page, "t")
+
+
+def test_the_switcher_reads_the_journal_the_ui_was_rebuilt_with(isolated_home, tmp_path):
+    """Switching strategies builds the UI again with a new journal and closes the old one;
+    the switcher's inbox counts must not keep reading the closed one."""
+    from opentrader.cli.ui import strategy_cards
+
+    make_strategy("wheel")
+    path = str(tmp_path / "journal.db")
+    old = Journal(path, check_same_thread=False)
+    assert [c.name for c in strategy_cards(old, None)] == ["main", "wheel"]
+    old.close()
+    new = Journal(path, check_same_thread=False)
+    assert [c.waiting for c in strategy_cards(new, None)] == [0, 0]
