@@ -11,10 +11,10 @@ import sys
 import textwrap
 import threading
 import time as clock
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..backtest import (
     BacktestError,
@@ -66,6 +66,7 @@ from .alerts import send_tests
 from .automation import tap_placer, ticket_changer
 from .checks import Checkup, UiServer, _plural, doctor
 from .common import (
+    DEFAULT_BROKER,
     DEFAULT_MODEL,
     UI_PORT_ENV,
     UI_URL_ENV,
@@ -76,11 +77,15 @@ from .common import (
     extras,
     format_ticket,
     halt_path,
+    library,
     mcp_path,
     mcp_servers,
     open_connectors,
 )
 from .desk import Desk, build_desk
+
+if TYPE_CHECKING:
+    from ..surfaces.strategy_ui import StrategyPanel
 from .results import backtest_limits, open_data, summarize
 
 
@@ -529,6 +534,7 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
     )
 
     strategies = Strategies(strategy, lambda: strategy_cards(journal, args.broker))
+    strategy_pages = strategy_panel(args.broker, hosted())
 
     return WebApp(
         journal,
@@ -563,11 +569,61 @@ def build_ui(args: argparse.Namespace, journal_path: str, remote: Any = None) ->
         market=market_panel,
         kits=kit_panel,
         strategies=strategies,
+        strategy_pages=strategy_pages,
         remote=remote,
     )
 
 
 _INBOXES: dict[tuple[str, str], Inbox] = {}  # each strategy's, kept: it reads only what's new
+
+
+def strategy_panel(broker: str | None, is_hosted: bool) -> StrategyPanel:
+    """The strategy page and New strategy, on the same commands as `opentrader strategy`. A
+    hosted desk shows its strategies but doesn't make, archive or edit them."""
+    from ..playbooks.loader import PlaybookError
+    from ..playbooks.rules import read_form, save_rules
+    from ..surfaces.strategy_ui import StrategyPanel
+    from .kits import checklist, kits
+    from .strategies import archive_strategy, make_strategy, strategy_info, summary
+
+    def accounts() -> list[str]:
+        found = [DEFAULT_BROKER]
+        if broker and not is_live_ref(broker):
+            found.append(broker)
+        for name in strategy_names():
+            ref = summary(name)["broker"]
+            if not is_live_ref(ref):
+                found.append(ref)
+        return list(dict.fromkeys(found))
+
+    def create(name: str, template: str | None, copy: str | None, account: str | None) -> list[str]:
+        return make_strategy(name, template, copy, account)
+
+    def playbook(name: str) -> Any:
+        try:
+            return library().get_playbook(name)
+        except PlaybookError:
+            return None
+
+    def rules(name: str, form: Mapping[str, str]) -> str:
+        book = library().get_playbook(name)
+        description, persona, risk = read_form(form)
+        save_rules(book, description, persona, risk, home())
+        return (
+            f"Saved your copy of the {name} rules. New chats and signals use them; an open "
+            "chat keeps the old ones until New chat."
+        )
+
+    return StrategyPanel(
+        strategy_info,
+        accounts,
+        create=None if is_hosted else create,
+        archive=None if is_hosted else archive_strategy,
+        save_rules=None if is_hosted else rules,
+        playbook=playbook,
+        templates=lambda: list(kits().values()),
+        checklist=checklist,
+    )
 
 
 def strategy_cards(journal: Journal, broker: str | None) -> list[StrategyCard]:

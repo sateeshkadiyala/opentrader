@@ -282,7 +282,13 @@ def build_parser() -> argparse.ArgumentParser:
     strat_new = strat_sub.add_parser("new", help="make a strategy, on paper money")
     strat_new.add_argument("name", help="lower case letters, digits and dashes")
     strat_new.add_argument("--template", help="set it up from a starter kit (opentrader kits)")
+    strat_new.add_argument("--copy", metavar="STRATEGY", help="copy another strategy's setup")
+    strat_new.add_argument("--account", help="the paper account it trades on, such as alpaca:paper")
     strat_new.add_argument("--use", action="store_true", help="and work on it from now on")
+    strat_archive = strat_sub.add_parser(
+        "archive", help="put a strategy away; its trades stay in the journal"
+    )
+    strat_archive.add_argument("name")
     strat_use = strat_sub.add_parser("use", help="pick the strategy commands work on")
     strat_use.add_argument("name", help="a strategy, or main")
     strat_show = strat_sub.add_parser("show", help="one strategy's account, plugins and jobs")

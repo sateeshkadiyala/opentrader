@@ -3,9 +3,14 @@ commands work on.
 
 A strategy is one way of trading, with its own account, playbook, plugins, schedule and
 chats (see core.paths). `main` is the opentrader home as it always was; `strategy new NAME`
-makes ~/.opentrader/strategies/NAME/, on the built-in paper account until a template or
-`opentrader kits use` gives it another. What every strategy shares (keys, risk.toml, the
-journal, installed plugins) stays where it is, so a new strategy can never loosen a limit.
+makes ~/.opentrader/strategies/NAME/, on the built-in paper account until a template, a
+copy of another strategy or `opentrader kits use` gives it another. What every strategy
+shares (keys, risk.toml, the journal, installed plugins) stays where it is, so a new
+strategy can never loosen a limit. A new strategy always starts on paper money: a copy of a
+strategy on a real-money account gets the built-in paper account instead.
+
+`strategy archive NAME` moves a strategy's folder to strategies/.archived/, out of every
+list; its trades stay in the journal. Main can't be archived.
 """
 
 from __future__ import annotations
@@ -13,9 +18,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import os
+import shutil
 import sys
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from ..core.paths import (
     CURRENT_FILE,
@@ -34,12 +42,24 @@ from ..plugins.desk import DeskFileError, desk_lock, read_desk, write_desk
 from ..triggers.config import AutomationConfig
 from .common import DEFAULT_BROKER
 
+if TYPE_CHECKING:
+    from ..surfaces.strategy_ui import StrategyInfo
+
 
 def strategy_command(args: argparse.Namespace) -> int:
     what = getattr(args, "strategy_command", None) or "list"
     try:
         if what == "new":
-            return new_strategy(args.name, args.template, args.use)
+            return new_strategy(
+                args.name,
+                args.template,
+                args.use,
+                copy_from=getattr(args, "copy", None),
+                account=getattr(args, "account", None),
+            )
+        if what == "archive":
+            print(archive_strategy(args.name))
+            return 0
         if what == "use":
             return use_strategy(args.name)
         if what == "show":
@@ -95,6 +115,43 @@ def _jobs(name: str) -> AutomationConfig | None:
         return None
 
 
+def strategy_info(name: str) -> StrategyInfo:
+    """What the strategy page shows of strategy `name`, from its files."""
+    from ..surfaces.strategy_ui import Job, StrategyInfo
+    from ..triggers.config import days_words
+
+    folder = strategy_home(name)
+    info = summary(name)
+    problems = []
+    plugins: tuple[str, ...] | None = None
+    try:
+        desk = read_desk(folder)
+        plugins = None if desk.plugins is None else tuple(sorted(desk.plugins))
+    except DeskFileError as exc:
+        problems.append(str(exc))
+    config = _jobs(name)
+    if config is None:
+        problems.append("automation.toml can't be read; `opentrader doctor` says why")
+        config = AutomationConfig()
+    jobs = tuple(
+        Job(j.name, f"{j.at:%H:%M} New York, {days_words(j.days)}", j.automation or "")
+        for j in config.jobs
+    )
+    lists = tuple(dict.fromkeys(j.watchlist for j in config.jobs if j.watchlist))
+    return StrategyInfo(
+        name,
+        info["broker"],
+        info["playbook"],
+        info["kit"],
+        plugins,
+        jobs,
+        tuple(dict.fromkeys(src.ref for src in config.sources)),
+        len(config.notifiers),
+        lists,
+        tuple(problems),
+    )
+
+
 def list_strategies() -> int:
     current = strategy()
     for name in strategy_names():
@@ -141,10 +198,42 @@ def show_strategy(name: str) -> int:
     return 0
 
 
-def new_strategy(name: str, template: str | None, use: bool) -> int:
+COPIED = ("settings.toml", "desk.toml", "automation.toml")  # what a copy takes; not chats
+ARCHIVE_DIR = ".archived"  # under strategies/: a dot name is never a strategy
+
+
+def new_strategy(
+    name: str,
+    template: str | None,
+    use: bool,
+    copy_from: str | None = None,
+    account: str | None = None,
+) -> int:
+    for line in make_strategy(name, template, copy_from, account):
+        print(line)
+    if use:
+        return use_strategy(name)
+    print(f"  work on it with `opentrader strategy use {name}` or `--strategy {name}`")
+    return 0
+
+
+def make_strategy(
+    name: str,
+    template: str | None = None,
+    copy_from: str | None = None,
+    account: str | None = None,
+) -> list[str]:
+    """Make strategy `name`, from a starter kit (`template`), a copy of another strategy's
+    settings, plugins and schedule (`copy_from`), or empty; `account` puts it on that paper
+    account. Returns what was done, in lines. Raises StrategyError, and changes nothing
+    when the name, the template, the copy or the account is wrong."""
+    from ..governance.live import is_live_ref
+
     check_strategy_name(name)
     if name in RESERVED_NAMES:
         raise StrategyError(f"{name!r} is reserved; pick another name")
+    if template and copy_from:
+        raise StrategyError("start from a template or a copy, not both")
     folder = strategies_dir() / name
     if folder.exists() or folder.is_symlink():
         raise StrategyError(f"there is already a strategy {name!r} ({folder})")
@@ -154,36 +243,100 @@ def new_strategy(name: str, template: str | None, use: bool) -> int:
         if template not in kits():
             known = ", ".join(kits()) or "none"
             raise StrategyError(f"no template called {template}; the templates are {known}")
+    source = strategy_home(copy_from) if copy_from else None  # says when there's none
+    if account:
+        account = _account(account)
+        if is_live_ref(account):
+            raise StrategyError(
+                f"{account} is a real-money account; a new strategy starts on paper money, "
+                "and real money is turned on later, on purpose"
+            )
     strategies_dir().mkdir(parents=True, exist_ok=True)
     folder.mkdir(mode=0o700)
-    # the same plugins on as main has, so a plugin main turned off stays off
-    main = strategy_home(MAIN)
-    try:
-        desk = read_desk(main)
-    except DeskFileError as exc:
-        print(f"warning: {exc}; every installed plugin starts on", file=sys.stderr)
-        desk = read_desk(None)
-    if desk.plugins is not None:
-        with desk_lock(folder):
-            write_desk(folder, desk, [])
-    print(f"made the strategy {name} in {folder}")
+    lines = [f"made the strategy {name} in {folder}"]
+    if source is not None:
+        for file in COPIED:
+            if (source / file).is_file() and not (source / file).is_symlink():
+                shutil.copyfile(source / file, folder / file)
+        if copy_from == MAIN:
+            # main's settings.toml also holds what every strategy shares: keep only its own
+            own = {k: v for k, v in settings_of(MAIN).items() if k in ("kit", "broker", "playbook")}
+            (folder / "settings.toml").unlink(missing_ok=True)
+            if own:
+                _write_own(name, own)
+        copied = summary(name)
+        if is_live_ref(copied["broker"]):
+            _write_own(name, {"broker": DEFAULT_BROKER})
+            lines.append(
+                f"  {copy_from} trades real money; this copy is on {DEFAULT_BROKER} (paper money)"
+            )
+        lines.append(f"  copied {copy_from}'s rules, plugins, sources and schedule")
+    else:
+        # the same plugins on as main has, so a plugin main turned off stays off
+        try:
+            desk = read_desk(strategy_home(MAIN))
+        except DeskFileError as exc:
+            lines.append(f"warning: {exc}; every installed plugin starts on")
+            desk = read_desk(None)
+        if desk.plugins is not None:
+            with desk_lock(folder):
+                write_desk(folder, desk, [])
     if template:
         from ..kits import KitError
         from .kits import use_kit
 
         with working_on(name):
             try:
-                for line in use_kit(template, set_env=False):
-                    print(f"  {line}")
+                lines += [f"  {line}" for line in use_kit(template, set_env=False)]
             except KitError as exc:
-                print(f"warning: the {template} template wasn't set up: {exc}", file=sys.stderr)
-    else:
-        print(f"  account {DEFAULT_BROKER} (paper money); `opentrader kits use KIT` sets one up")
-    print("  it shares your keys, risk.toml and journal with every other strategy")
-    if use:
-        return use_strategy(name)
-    print(f"  work on it with `opentrader strategy use {name}` or `--strategy {name}`")
-    return 0
+                lines.append(f"warning: the {template} template wasn't set up: {exc}")
+    if account:
+        _write_own(name, {"broker": account})
+        lines.append(f"  account {account}")
+    elif not template and source is None:
+        lines.append(
+            f"  account {DEFAULT_BROKER} (paper money); `opentrader kits use KIT` sets one up"
+        )
+    lines.append("  it shares your keys, risk.toml and journal with every other strategy")
+    return lines
+
+
+def _account(text: str) -> str:
+    from ..connectors import ConnectorRef
+
+    try:
+        return str(ConnectorRef.parse(text.strip()))
+    except ValueError as exc:
+        raise StrategyError(f"{text!r} isn't an account: {exc}") from None
+
+
+def _write_own(name: str, changes: dict[str, Any]) -> None:
+    from ..firstrun import update_settings
+
+    with working_on(name):
+        update_settings(None, **changes)
+
+
+def archive_strategy(name: str) -> str:
+    """Move strategy `name` out of the way, to strategies/.archived/NAME-DATE. Its trades
+    stay in the journal. Main can't be archived; an archived current strategy hands over
+    to main."""
+    if name == MAIN:
+        raise StrategyError("main is the opentrader home itself and can't be archived")
+    folder = strategy_home(name)
+    shelf = strategies_dir() / ARCHIVE_DIR
+    shelf.mkdir(mode=0o700, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    target = shelf / f"{name}-{stamp}"
+    folder.rename(target)
+    current = strategies_dir() / CURRENT_FILE
+    try:
+        picked = current.read_text(encoding="utf-8").strip()
+    except OSError:
+        picked = ""
+    if picked == name:
+        current.unlink(missing_ok=True)
+    return f"archived {name} to {target}; its trades stay in Results"
 
 
 def use_strategy(name: str) -> int:

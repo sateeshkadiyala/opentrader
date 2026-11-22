@@ -169,8 +169,8 @@ def switcher(strategies: Strategies | None, mode: str | None, back: str) -> str:
                 f'aria-label="Switch to {escape(c.title)}">{body}</button></form></li>'
             )
     new = (
-        '<p class="muted new">Make another with <code>opentrader strategy new NAME</code>; '
-        "it shows here.</p>"
+        '<p class="new"><a href="/strategy">Strategy page</a>'
+        '<a href="/strategy/new">New strategy</a></p>'
     )
     return (
         '<details class="switcher"><summary aria-label="Strategy: switch to another">'
