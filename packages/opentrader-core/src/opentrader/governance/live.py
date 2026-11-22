@@ -1,13 +1,19 @@
-"""Live trading, turned on one account at a time.
+"""Live trading, turned on one strategy and one account at a time.
 
 A broker ref whose account part is `live` (or starts with `live-`), such as `alpaca:live`,
 opens the broker's real-money account. Orders there are blocked until the user runs
-`opentrader live enable <ref>` for that account, which records in the journal:
+`opentrader live enable <ref>` in the strategy that trades it (or turns Real money on from
+that strategy's page), which records in the journal, tagged with that strategy:
 
 - the account ref and the account number the broker reported, so another login under the
   same ref is still refused;
 - a per-order cap and a daily order cap for that account, which tighten risk.toml for its
   orders (the agent sizes trades to them too).
+
+Turning it on for one strategy turns it on for no other, even one on the same account: each
+strategy asks for its own confirm and has its own caps. What every strategy shares stays
+shared: risk.toml, and the daily order count, which counts every strategy's orders on the
+account. Events from before strategies belong to main.
 
 The model has no tool for this, as with standing rules. Live tickets always ask: standing
 rules never approve them, an unattended run only queues them, the terminal wants `live` typed,
@@ -24,6 +30,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 
+from ..core.paths import MAIN
 from ..journal import Journal
 from .risk import RiskLimits
 
@@ -58,12 +65,13 @@ class LiveAccount:
     max_orders_per_day: int
     enabled_at: datetime
     enabled_by: str
+    strategy: str = MAIN
 
     def describe(self) -> str:
         number = f" (account {self.account_number})" if self.account_number else ""
         return (
-            f"{self.account_ref}{number}: orders up to ${self.max_order_notional:,.2f}, "
-            f"{self.max_orders_per_day} a day"
+            f"{self.strategy} on {self.account_ref}{number}: orders up to "
+            f"${self.max_order_notional:,.2f}, {self.max_orders_per_day} a day"
         )
 
     def limits(self, limits: RiskLimits) -> RiskLimits:
@@ -76,10 +84,14 @@ class LiveAccount:
 
 
 class LiveAccounts:
-    """The accounts live trading is on for, kept in the journal (latest event wins)."""
+    """The strategies and accounts live trading is on for, kept in the journal (the latest
+    event for a strategy and account wins). `strategy` defaults to the journal's own."""
 
     def __init__(self, journal: Journal) -> None:
         self.journal = journal
+
+    def _strategy(self, strategy: str | None) -> str:
+        return strategy or self.journal.strategy
 
     def enable(
         self,
@@ -88,7 +100,9 @@ class LiveAccounts:
         max_order_notional: Decimal = DEFAULT_MAX_ORDER,
         max_orders_per_day: int = DEFAULT_MAX_ORDERS_PER_DAY,
         by: str = "user:local",
+        strategy: str | None = None,
     ) -> LiveAccount:
+        strategy = self._strategy(strategy)
         if paper_only():
             raise ValueError("this opentrader is paper-only: live trading can't be turned on")
         if not is_live_ref(account_ref):
@@ -97,7 +111,7 @@ class LiveAccounts:
             raise ValueError(f"the per-order cap must be above $0 and at most ${HARD_MAX_ORDER:,}")
         if not 0 < max_orders_per_day <= HARD_MAX_ORDERS_PER_DAY:
             raise ValueError(f"the daily order cap must be 1 to {HARD_MAX_ORDERS_PER_DAY}")
-        self.journal.record(
+        self.journal.view(strategy).record(
             "live_enabled",
             {
                 "account_number": account_number,
@@ -107,23 +121,36 @@ class LiveAccounts:
             },
             account_ref=account_ref,
         )
-        found = self.get(account_ref)
+        found = self.get(account_ref, strategy)
         assert found is not None
         return found
 
-    def disable(self, account_ref: str, by: str = "user:local") -> bool:
-        if self.get(account_ref) is None:
+    def disable(
+        self, account_ref: str, by: str = "user:local", strategy: str | None = None
+    ) -> bool:
+        """Turn it off for one strategy. Returns False when it wasn't on there."""
+        strategy = self._strategy(strategy)
+        if self.get(account_ref, strategy) is None:
             return False
-        self.journal.record("live_disabled", {"by": by}, account_ref=account_ref)
+        self.journal.view(strategy).record("live_disabled", {"by": by}, account_ref=account_ref)
         return True
 
-    def get(self, account_ref: str) -> LiveAccount | None:
+    def disable_everywhere(self, account_ref: str, by: str = "user:local") -> list[str]:
+        """Turn it off for every strategy on this account. Returns the strategies it was on
+        for."""
+        names = [a.strategy for a in self.all() if a.account_ref == account_ref]
+        for name in names:
+            self.disable(account_ref, by, name)
+        return names
+
+    def get(self, account_ref: str, strategy: str | None = None) -> LiveAccount | None:
         if paper_only():
             return None
+        strategy = self._strategy(strategy)
         events = [
             e
             for e in self.journal.events(account_ref=account_ref, newest_first=True)
-            if e.kind in ("live_enabled", "live_disabled")
+            if e.kind in ("live_enabled", "live_disabled") and (e.strategy or MAIN) == strategy
         ][:1]
         if not events or events[0].kind == "live_disabled":
             return None
@@ -136,12 +163,15 @@ class LiveAccounts:
             max_orders_per_day=int(p["max_orders_per_day"]),
             enabled_at=e.ts,
             enabled_by=p.get("by", ""),
+            strategy=strategy,
         )
 
     def all(self) -> list[LiveAccount]:
-        refs = {
-            e.account_ref
+        """Every strategy and account live trading is on for."""
+        pairs = {
+            (e.strategy or MAIN, e.account_ref)
             for e in self.journal.events(kind="live_enabled")
             if e.account_ref is not None
         }
-        return [a for a in (self.get(r) for r in sorted(refs)) if a is not None]
+        found = (self.get(ref, name) for name, ref in sorted(pairs))
+        return [a for a in found if a is not None]

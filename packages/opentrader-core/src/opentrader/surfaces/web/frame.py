@@ -89,6 +89,8 @@ class Strategies:
     current: Callable[[], str]
     cards: Callable[[], Sequence[StrategyCard]]
     switch: Callable[[str], str | None] | None = None  # None when done, else why not
+    # build this strategy's UI again (after its account changed); None when done, else why not
+    reload: Callable[[], str | None] | None = None
 
 
 def tab_of(path: str) -> str | None:

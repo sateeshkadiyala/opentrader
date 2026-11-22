@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from ..core.paths import strategy, strategy_names
 from ..governance import (
     HARD_LIMITS,
     HARD_MAX_AUTO_NOTIONAL,
@@ -158,7 +159,8 @@ def show_risk(risk_config: str | None, playbook_name: str | None = None) -> int:
 
 
 def live_accounts(journal_path: str, args: argparse.Namespace) -> int:
-    """`opentrader live`: list, turn on or turn off live trading for one account."""
+    """`opentrader live`: list, turn on or turn off real money for one strategy on one
+    account (the current strategy unless --strategy names another)."""
     if not journal_path:
         print(
             "error: live trading is turned on in the journal, which is off; set --journal or "
@@ -166,27 +168,38 @@ def live_accounts(journal_path: str, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    accounts = LiveAccounts(Journal(journal_path))
+    name = getattr(args, "live_strategy", None) or strategy()
+    if args.live_command in ("enable", "disable") and name not in strategy_names():
+        print(f"error: there is no strategy {name!r}", file=sys.stderr)
+        return 2
+    accounts = LiveAccounts(Journal(journal_path, strategy=name))
     if args.live_command == "disable":
-        if accounts.disable(args.ref):
-            print(f"Live trading is off for {args.ref}; its orders are blocked again.")
+        if getattr(args, "all", False):
+            names = accounts.disable_everywhere(args.ref)
+            if names:
+                print(f"Real money is off on {args.ref} for {', '.join(names)}.")
+            else:
+                print(f"Real money was not on for any strategy on {args.ref}.")
+            return 0
+        if accounts.disable(args.ref, strategy=name):
+            print(f"Real money is off for {name} on {args.ref}; its orders are blocked again.")
         else:
-            print(f"Live trading was not on for {args.ref}.")
+            print(f"Real money was not on for {name} on {args.ref}.")
         return 0
     if args.live_command == "enable":
-        return _enable_live(accounts, args)
+        return _enable_live(accounts, args, name)
     found = accounts.all()
     if not found:
-        print("Live trading is off for every account; orders on live accounts are blocked.")
-        print("Turn it on for one with: opentrader live enable alpaca:live")
+        print("Real money is off for every strategy; orders on live accounts are blocked.")
+        print("Turn it on for this strategy with: opentrader live enable alpaca:live")
         return 0
     for a in found:
         print(f"  {a.describe()}, since {a.enabled_at:%Y-%m-%d %H:%M} UTC")
-    print("Turn one off with: opentrader live disable <ref>")
+    print("Turn one off with: opentrader live disable <ref> --strategy <name>")
     return 0
 
 
-def _enable_live(accounts: LiveAccounts, args: argparse.Namespace) -> int:
+def _enable_live(accounts: LiveAccounts, args: argparse.Namespace, name: str) -> int:
     ref = args.ref
     if paper_only():
         print(
@@ -221,7 +234,8 @@ def _enable_live(accounts: LiveAccounts, args: argparse.Namespace) -> int:
     number = account.account_number
     print(f"{ref} is a REAL-MONEY account: {number or 'no account number given'}")
     print(f"  equity ${account.equity:,.2f}, cash ${account.cash:,.2f}")
-    print("Turning live trading on lets the agent propose orders here. Each order:")
+    print(f"Turning real money on lets the {name} strategy's agent propose orders here.")
+    print("Your other strategies stay as they are. Each order:")
     print(f"  - is at most ${max_order:,.2f} and one of at most {per_day} a day,")
     print("    on top of every limit in risk.toml;")
     print("  - asks you first: type live in the terminal, or tick Real money in the web UI;")
@@ -236,12 +250,12 @@ def _enable_live(accounts: LiveAccounts, args: argparse.Namespace) -> int:
         print("Not turned on.")
         return 1
     try:
-        found = accounts.enable(ref, number, max_order, per_day)
+        found = accounts.enable(ref, number, max_order, per_day, strategy=name)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"Live trading is on: {found.describe()}.")
-    print(f"Turn it off with: opentrader live disable {ref}")
+    print(f"Turn it off with: opentrader live disable {ref} --strategy {name}")
     return 0
 
 

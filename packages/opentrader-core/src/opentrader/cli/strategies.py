@@ -9,8 +9,13 @@ shares (keys, risk.toml, the journal, installed plugins) stays where it is, so a
 strategy can never loosen a limit. A new strategy always starts on paper money: a copy of a
 strategy on a real-money account gets the built-in paper account instead.
 
+`strategy account NAME REF` moves a strategy to another account, a real-money one too: that
+alone trades nothing real, since its orders stay blocked until real money is turned on for
+that strategy (`opentrader live enable REF --strategy NAME`, or its page).
+
 `strategy archive NAME` moves a strategy's folder to strategies/.archived/, out of every
-list; its trades stay in the journal. Main can't be archived.
+list, and turns real money off for it; its trades stay in the journal. Main can't be
+archived. A new strategy never inherits real money from an archived one of the same name.
 """
 
 from __future__ import annotations
@@ -56,9 +61,14 @@ def strategy_command(args: argparse.Namespace) -> int:
                 args.use,
                 copy_from=getattr(args, "copy", None),
                 account=getattr(args, "account", None),
+                journal_path=getattr(args, "journal", None),
             )
         if what == "archive":
-            print(archive_strategy(args.name))
+            print(archive_strategy(args.name, getattr(args, "journal", None)))
+            return 0
+        if what == "account":
+            for line in set_account(args.name, args.ref, getattr(args, "journal", None)):
+                print(line)
             return 0
         if what == "use":
             return use_strategy(args.name)
@@ -208,8 +218,9 @@ def new_strategy(
     use: bool,
     copy_from: str | None = None,
     account: str | None = None,
+    journal_path: str | None = None,
 ) -> int:
-    for line in make_strategy(name, template, copy_from, account):
+    for line in make_strategy(name, template, copy_from, account, journal_path):
         print(line)
     if use:
         return use_strategy(name)
@@ -222,6 +233,7 @@ def make_strategy(
     template: str | None = None,
     copy_from: str | None = None,
     account: str | None = None,
+    journal_path: str | None = None,
 ) -> list[str]:
     """Make strategy `name`, from a starter kit (`template`), a copy of another strategy's
     settings, plugins and schedule (`copy_from`), or empty; `account` puts it on that paper
@@ -254,6 +266,8 @@ def make_strategy(
     strategies_dir().mkdir(parents=True, exist_ok=True)
     folder.mkdir(mode=0o700)
     lines = [f"made the strategy {name} in {folder}"]
+    if live_off(name, journal_path):  # a strategy of this name before, archived or deleted by hand
+        lines.append("  real money was on for an earlier strategy of this name: now off")
     if source is not None:
         for file in COPIED:
             if (source / file).is_file() and not (source / file).is_symlink():
@@ -317,10 +331,62 @@ def _write_own(name: str, changes: dict[str, Any]) -> None:
         update_settings(None, **changes)
 
 
-def archive_strategy(name: str) -> str:
-    """Move strategy `name` out of the way, to strategies/.archived/NAME-DATE. Its trades
-    stay in the journal. Main can't be archived; an archived current strategy hands over
-    to main."""
+def _journal_file(journal_path: str | None) -> str | None:
+    """The journal real money is turned on in: `journal_path`, else the default one, when
+    it exists."""
+    if journal_path and journal_path != ":memory:":
+        return journal_path
+    from .parser import defaults
+
+    default = defaults()[2]
+    return default if Path(default).is_file() else None
+
+
+def live_off(name: str, journal_path: str | None = None) -> list[str]:
+    """Turn real money off for strategy `name` on every account. Returns the accounts it
+    was on for."""
+    from ..governance.live import LiveAccounts
+    from ..journal import Journal
+
+    path = _journal_file(journal_path)
+    if path is None:
+        return []
+    live = LiveAccounts(Journal(path, strategy=name))
+    refs = [a.account_ref for a in live.all() if a.strategy == name]
+    for ref in refs:
+        live.disable(ref, strategy=name)
+    return refs
+
+
+def set_account(name: str, ref: str, journal_path: str | None = None) -> list[str]:
+    """Put strategy `name` on account `ref`. Moving to a real-money account trades nothing
+    real until real money is turned on for this strategy; moving off one turns it off."""
+    from ..governance.live import LiveAccounts, is_live_ref
+    from ..journal import Journal
+
+    strategy_home(name)  # says when there's no such strategy
+    ref = _account(ref)
+    old = summary(name)["broker"]
+    _write_own(name, {"broker": ref})
+    lines = [f"{name} now trades on {ref}"]
+    if old != ref and is_live_ref(old):
+        path = _journal_file(journal_path)
+        if path is not None and LiveAccounts(Journal(path, strategy=name)).disable(
+            old, strategy=name
+        ):
+            lines.append(f"  real money is off for {name} on {old}")
+    if is_live_ref(ref):
+        lines.append(
+            "  a real-money account: its orders stay blocked until you turn real money on for "
+            f"this strategy, with `opentrader live enable {ref} --strategy {name}` or its page"
+        )
+    return lines
+
+
+def archive_strategy(name: str, journal_path: str | None = None) -> str:
+    """Move strategy `name` out of the way, to strategies/.archived/NAME-DATE, and turn
+    real money off for it. Its trades stay in the journal. Main can't be archived; an
+    archived current strategy hands over to main."""
     if name == MAIN:
         raise StrategyError("main is the opentrader home itself and can't be archived")
     folder = strategy_home(name)
@@ -336,7 +402,11 @@ def archive_strategy(name: str) -> str:
         picked = ""
     if picked == name:
         current.unlink(missing_ok=True)
-    return f"archived {name} to {target}; its trades stay in Results"
+    said = f"archived {name} to {target}; its trades stay in Results"
+    refs = live_off(name, journal_path)
+    if refs:
+        said += f"; real money is off for it on {', '.join(refs)}"
+    return said
 
 
 def use_strategy(name: str) -> int:

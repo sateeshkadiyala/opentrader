@@ -203,17 +203,17 @@ def test_live_enable_list_and_disable(tmp_path, monkeypatch, capsys):
     answers = iter(["nope", "N1"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     assert cli.main(["live", "--journal", path]) == 0
-    assert "off for every account" in capsys.readouterr().out
+    assert "off for every strategy" in capsys.readouterr().out
     assert cli.main(["live", "--journal", path, "enable", REF]) == 1
     out = capsys.readouterr().out
     assert "REAL-MONEY account: N1" in out and "Not turned on" in out
     assert cli.main(["live", "--journal", path, "enable", REF, "--max-order", "750"]) == 0
     assert "orders up to $750.00, 5 a day" in capsys.readouterr().out
     assert cli.main(["live", "--journal", path]) == 0
-    assert "alpaca:live (account N1)" in capsys.readouterr().out
+    assert "main on alpaca:live (account N1)" in capsys.readouterr().out
     assert cli.main(["live", "--journal", path, "enable", "alpaca:paper"]) == 2
     assert cli.main(["live", "--journal", path, "disable", REF]) == 0
-    assert "off for alpaca:live" in capsys.readouterr().out
+    assert "off for main on alpaca:live" in capsys.readouterr().out
     assert LiveAccounts(Journal(path)).all() == []
 
 

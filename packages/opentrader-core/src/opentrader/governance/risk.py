@@ -514,10 +514,16 @@ def check_account_mode(ctx: RiskContext, limits: RiskLimits) -> CheckResult:
         return CheckResult("account_mode", False, "live trading is off (allow_live = false)")
     live = ctx.live
     if live is None:
+        from ..core.paths import MAIN
+        from ..core.paths import strategy as current_strategy
+
+        name = current_strategy()
+        flag = "" if name == MAIN else f" --strategy {name}"
         return CheckResult(
             "account_mode",
             False,
-            f"live trading is not on for {ref}; run `opentrader live enable {ref}`",
+            f"real money is not on for the {name} strategy on {ref}; turn it on from its "
+            f"Strategy page or run `opentrader live enable {ref}{flag}`",
         )
     number = ctx.account.account_number
     if live.account_number and number != live.account_number:

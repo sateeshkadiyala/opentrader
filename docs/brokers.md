@@ -57,15 +57,23 @@ opentrader the client id and secret once, as `OPENTRADER_ALPACA_OAUTH_CLIENT_ID`
 
 ## Live trading
 
-Live trading is off for every account until you turn it on for one. With Alpaca:
+Real money is off for every strategy until you turn it on for one strategy on one account.
+With Alpaca and a strategy called `swing`:
 
 ```shell
-opentrader connect alpaca:live            # your live API keys, kept apart from paper
-opentrader live enable alpaca:live        # shows the account, asks you to type its number
-opentrader chat --broker alpaca:live
-opentrader live                           # accounts live trading is on for
-opentrader live disable alpaca:live       # blocks its orders again
+opentrader connect alpaca:live                          # your live API keys, kept apart
+opentrader strategy account swing alpaca:live           # its orders stay blocked for now
+opentrader live enable alpaca:live --strategy swing     # shows the account, type its number
+opentrader live                                         # where real money is on
+opentrader live disable alpaca:live --strategy swing    # blocks its orders again
+opentrader live disable alpaca:live --all               # for every strategy on that account
 ```
+
+The strategy's page in the web UI does the same: **Real money** moves it to another account,
+**Check the account** shows what the broker reports, and you type the account number to turn
+it on (on your own server, with a fresh two-factor code too). **Turn real money off** needs
+nothing more. Without `--strategy`, `live enable` and `live disable` work on the current
+strategy.
 
 A broker ref whose account is `live` (or starts with `live-`, such as `alpaca:live-ira`) opens
 the broker's real-money account. Until `live enable`, every order there is blocked. After it:
@@ -73,6 +81,11 @@ the broker's real-money account. Until `live enable`, every order there is block
 - **Caps of its own.** Each order is at most $1,000 and the account places at most 5 a day,
   on top of everything in `risk.toml`. Set them with `--max-order` (up to $25,000) and
   `--max-orders-per-day` (up to 50). The agent sizes trades to them.
+- **Only that strategy.** Turning it on for one strategy turns it on for no other, even one
+  on the same account: each asks for its own confirm and has its own caps. risk.toml and the
+  daily order count stay shared: every strategy's orders on the account count toward the
+  day's cap. Moving a strategy off the account, or archiving it, turns real money off for
+  it, and a new strategy never inherits it from an archived one of the same name.
 - **Only that account.** The account number the broker reported is saved. If the same ref
   later signs in to a different account, its orders are blocked.
 - **Every order asks you.** In the terminal you type `live`; in the web UI you tick Real

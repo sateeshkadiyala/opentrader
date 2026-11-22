@@ -176,11 +176,16 @@ def build_parser() -> argparse.ArgumentParser:
     revoke_cmd = rules_sub.add_parser("revoke", help="remove a standing rule")
     revoke_cmd.add_argument("rule_id")
 
-    live_cmd = sub.add_parser("live", help="list, enable or disable live trading per account")
+    live_cmd = sub.add_parser(
+        "live", help="list, enable or disable real money per strategy and account"
+    )
     live_cmd.add_argument("--journal", default=journal_default)
     live_sub = live_cmd.add_subparsers(dest="live_command")
-    live_on = live_sub.add_parser("enable", help="turn on live trading for one account")
+    live_on = live_sub.add_parser(
+        "enable", help="turn on real money for this strategy (--strategy) on one account"
+    )
     live_on.add_argument("ref", help="the live broker account, such as alpaca:live")
+    live_on.add_argument("--strategy", dest="live_strategy", help="default: the current one")
     live_on.add_argument(
         "--max-order",
         default=str(DEFAULT_LIVE_MAX_ORDER),
@@ -192,8 +197,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_LIVE_ORDERS_PER_DAY),
         help=f"orders a day (default {DEFAULT_LIVE_ORDERS_PER_DAY})",
     )
-    live_off = live_sub.add_parser("disable", help="turn live trading off for one account")
+    live_off = live_sub.add_parser(
+        "disable", help="turn real money off for this strategy (--strategy) on one account"
+    )
     live_off.add_argument("ref")
+    live_off.add_argument("--strategy", dest="live_strategy", help="default: the current one")
+    live_off.add_argument("--all", action="store_true", help="for every strategy on that account")
 
     sub.add_parser("playbooks", help="list installed playbooks (trading personas)")
     sub.add_parser("skills", help="list installed skills")
@@ -285,10 +294,18 @@ def build_parser() -> argparse.ArgumentParser:
     strat_new.add_argument("--copy", metavar="STRATEGY", help="copy another strategy's setup")
     strat_new.add_argument("--account", help="the paper account it trades on, such as alpaca:paper")
     strat_new.add_argument("--use", action="store_true", help="and work on it from now on")
+    strat_new.add_argument("--journal", default=journal_default, help=argparse.SUPPRESS)
     strat_archive = strat_sub.add_parser(
         "archive", help="put a strategy away; its trades stay in the journal"
     )
     strat_archive.add_argument("name")
+    strat_archive.add_argument("--journal", default=journal_default, help=argparse.SUPPRESS)
+    strat_account = strat_sub.add_parser(
+        "account", help="move a strategy to another account (real money stays off)"
+    )
+    strat_account.add_argument("name")
+    strat_account.add_argument("ref", help="the account, such as alpaca:paper or alpaca:live")
+    strat_account.add_argument("--journal", default=journal_default, help=argparse.SUPPRESS)
     strat_use = strat_sub.add_parser("use", help="pick the strategy commands work on")
     strat_use.add_argument("name", help="a strategy, or main")
     strat_show = strat_sub.add_parser("show", help="one strategy's account, plugins and jobs")

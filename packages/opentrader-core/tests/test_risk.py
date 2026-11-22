@@ -69,7 +69,7 @@ def test_live_account_blocked_unless_turned_on_for_that_account():
 
     on = LiveAccount("paper:main", "N1", D("1000"), 5, NOON_ET, "user:local")
     numbered = Account("paper:main", "USD", D(1), D(1), D(1), account_number="N1")
-    assert "not on for paper:main" in failures(ctx(mode="live"))["account_mode"]
+    assert "strategy on paper:main" in failures(ctx(mode="live"))["account_mode"]
     assert "account_mode" not in failures(ctx(mode="live", live=on, account=numbered))
     assert (
         "allow_live"

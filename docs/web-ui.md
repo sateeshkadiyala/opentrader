@@ -88,8 +88,9 @@ Settings has eight pages, and a Get started card that opens the first-run checkl
   writes the file in one step and keeps its comments; the next order (the open chat's too) is
   checked against it. A change that loosens any limit shows each change and waits for a ticked
   confirm box; so does turning the reviewer off or from block to advise. `allow_live` can be
-  turned off here but not back on, and live trading itself is turned on only with
-  `opentrader live enable` in the terminal; the page lists live accounts.
+  turned off here but not back on. Real money itself is turned on per strategy, from the
+  strategy's page (type the account number) or `opentrader live enable`; this page lists
+  where it is on.
 - **Model usage** shows this month's model calls and tokens by model and by where they came
   from, the estimated cost for priced models and what's left of the cap, and sets the monthly
   cap and warning in usage.toml (not with `OPENTRADER_HOSTED=1`: then the cap is the host's).
