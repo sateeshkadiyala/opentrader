@@ -237,7 +237,8 @@ class Outbox:
                     key,
                     Notification(
                         f"Can't read {ref}",
-                        f"The signal loop can't read trade calls from {ref}: "
+                        f"The signal loop can't read "
+                        f"{'headlines' if ref.startswith('news:') else 'trade calls'} from {ref}: "
                         f"{safe_error(error)}. It keeps trying; you'll hear when it fails "
                         "again after reading.",
                         "warning",

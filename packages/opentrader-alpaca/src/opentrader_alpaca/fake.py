@@ -73,6 +73,8 @@ class FakeAlpaca:
         self.client_id, self.client_secret = "fake-client", "fake-client-secret"
         self.codes: dict[str, dict[str, str]] = {}  # code -> what was granted
         self.tokens: dict[str, str] = {}  # access token -> its env (paper or live)
+        # News articles, as Alpaca's news API gives them: a test adds them here
+        self.news: list[dict[str, Any]] = []
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -97,6 +99,8 @@ class FakeAlpaca:
             return self._option_snapshots(request=request)
         if path == "/v2/options/contracts":
             return self._contracts(request)
+        if request.url.host.startswith("data.") and path == "/v1beta1/news":
+            return self._news(request)
         if request.url.host.startswith("data.") and parts[:3] == ["v1beta3", "crypto", "us"]:
             return self._crypto_data(parts[3] if len(parts) > 3 else "", request)
         if request.url.host.startswith("data."):
@@ -442,6 +446,17 @@ class FakeAlpaca:
                 self._try_fill(order)
 
     # -- market data -------------------------------------------------------------------
+    def _news(self, request: httpx.Request) -> httpx.Response:
+        wanted = set(request.url.params.get("symbols", "").split(","))
+        start = request.url.params.get("start", "")
+        rows = [
+            n
+            for n in self.news
+            if wanted & set(n.get("symbols", [])) and n.get("created_at", "") >= start
+        ]
+        rows.sort(key=lambda n: n.get("created_at", ""))
+        return self._json(200, {"news": rows, "next_page_token": None})
+
     def _snapshot(self, symbol: str) -> httpx.Response:
         if symbol not in self.prices:
             return self._json(404, {"message": f"no data for {symbol}"})

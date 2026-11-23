@@ -13,10 +13,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from ..core.models import AssetClass, Signal
+from ..core.models import AssetClass, NewsItem, Signal
 from ..core.ports import MarketDataPort, SignalSource
 from ..governance.calendar import MarketCalendar
 from ..governance.tools import GATE_APPROVED
@@ -25,6 +25,7 @@ from ..runtime.engine import Engine, Session, TurnResult
 from .chat import message_signal, parse_call
 from .config import AutomationConfig, Job, Source
 from .filters import SignalFilter
+from .news import News, about, news_signal
 from .scans import Scan, run_scan
 from .signals import SignalQueue, signal_prompt
 
@@ -65,13 +66,21 @@ class Automation:
         criteria: Callable[[], SignalFilter] | None = None,
         data: MarketDataPort | Callable[[], MarketDataPort] | None = None,
         scans: Sequence[Scan] | Callable[[], Sequence[Scan]] | None = None,
+        news: Sequence[News] | Callable[[], Sequence[News]] | None = None,
+        read_news: Callable[[News, datetime], list[NewsItem]] | None = None,
     ) -> None:
         """`asset_classes` are risk.toml's, when known: a signal for any other kind of
         instrument is still handed to the agent, told that the risk checks refuse it.
 
         `scans` are the config's, with their watchlists' symbols added (the run command passes
         a callable that reads them again when the file changes); `data` is the feed they read
-        daily bars from, or a callable that opens it on the first scan."""
+        daily bars from, or a callable that opens it on the first scan. `news` are the news
+        feeds, likewise, and `read_news(feed, since)` fetches one's latest items."""
+        if news is None:
+            news = config.news
+        self._news = news if callable(news) else (lambda: list(news))
+        self._read_news = read_news
+        self._news_read: dict[str, datetime] = {}  # when each feed was last read
         self._data = data
         if scans is None:
             scans = config.scans
@@ -92,6 +101,7 @@ class Automation:
         """Read the chat groups, handle every waiting signal, then every job that is due now."""
         outcomes = self.read_feeds()
         outcomes += self.run_scans()
+        outcomes += self.read_news()
         for signal in self.signals.unhandled():
             origin = f"signal:{signal.signal_id}"
             queued = self._queued(origin)
@@ -171,6 +181,60 @@ class Automation:
                 elif self.on_signal:
                     self.on_signal(signal)
         return failures
+
+    def read_news(self) -> list[RunOutcome]:
+        """Read each news feed that is due; each new headline about one of its symbols is an
+        idea. A feed that can't be read is a failure, like a chat source's."""
+        now = self._clock()
+        failures = []
+        for feed in self._news():
+            last = self._news_read.get(feed.name)
+            if self._read_news is None or (last is not None and now - last < feed.every):
+                continue
+            self._news_read[feed.name] = now
+            since = now - feed.max_age
+            try:
+                items = self._read_news(feed, since)
+            except Exception as exc:  # a news site being down must not stop the run
+                failures.append(RunOutcome(f"source:{feed.source}", (), "", _error(exc)))
+                continue
+            sent = self._news_sent(feed, now)
+            for item in items:
+                if item.published < since:
+                    continue
+                for symbol in about(item, feed):
+                    signal = news_signal(feed, item, symbol, now)
+                    if not self.signals.submit(signal):
+                        continue
+                    why = feed.filter.why_not(signal)
+                    if why is not None:
+                        self.signals.mark_handled(signal, "filtered", [], filtered=why)
+                        continue
+                    sent += 1
+                    if sent > feed.per_hour:
+                        self.signals.mark_handled(
+                            signal,
+                            f"over {feed.name}'s limit of {feed.per_hour} ideas an hour, so "
+                            "not sent to the agent",
+                            [],
+                        )
+                    elif self.on_signal:
+                        self.on_signal(signal)
+        return failures
+
+    def _news_sent(self, feed: News, now: datetime) -> int:
+        """How many of `feed`'s ideas went to the agent in the last hour."""
+        handled = self.signals.handled()
+        sent = 0
+        for e in self.journal.events(kind="signal", since=now - timedelta(hours=1)):
+            raw = e.payload["signal"]
+            if raw.get("source") != feed.source:
+                continue
+            done = handled.get(str(raw.get("signal_id")), {})
+            if done.get("filtered") or str(done.get("outcome", "")).startswith("over "):
+                continue
+            sent += 1
+        return sent
 
     def run_scans(self) -> list[RunOutcome]:
         """Each scan that is due: its rule on its symbols' daily bars, a signal per hit."""

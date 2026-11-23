@@ -48,6 +48,11 @@ rule = "breakout"           # sma-cross, breakout or rsi-dip
 watchlist = "techs"         # or symbols = ["AAPL", "MSFT"]
 at = "16:15"                # New York time
 
+[[news]]                    # headlines about your symbols (see triggers.news)
+name = "wire"
+from = "alpaca"             # alpaca, rss (url = ...) or sec (forms, user_agent)
+watchlist = "techs"         # or symbols = [...]; the [filter] keys work here too
+
 [[jobs]]
 name = "morning-review"
 at = "09:45"                # New York time
@@ -81,6 +86,7 @@ from typing import Any
 
 from ..governance.calendar import MARKET_TZ, MarketCalendar
 from .filters import FILTER_KEYS, SignalFilter, parse_filter
+from .news import News, parse_news
 from .scans import Scan, parse_scan
 
 # market (trading days), weekdays, daily, or one weekday's trading days, such as fridays
@@ -228,6 +234,7 @@ class AutomationConfig:
     notifiers: tuple[Notify, ...] = ()  # every destination, Telegram's too
     filter: SignalFilter = SignalFilter()  # your criteria for every idea from any source
     scans: tuple[Scan, ...] = ()  # backtest rules run on your symbols once a day
+    news: tuple[News, ...] = ()  # headlines about your symbols
 
     def __post_init__(self) -> None:
         # either may be given: a config built in code with only `notify` sends there
@@ -247,6 +254,7 @@ class AutomationConfig:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> AutomationConfig:
         sections = {"signals", "inbox", "run", "jobs", "sources", "notify", "filter", "scans"}
+        sections.add("news")
         unknown = set(data) - sections
         if unknown:
             raise ValueError(f"unknown sections: {', '.join(sorted(unknown))}")
@@ -271,8 +279,15 @@ class AutomationConfig:
         scan_names = [s.name for s in scans]
         if len(scan_names) != len(set(scan_names)):
             raise ValueError("scan names must be unique")
+        raw_news = data.get("news", [])
+        if not isinstance(raw_news, list):
+            raise ValueError("news must be [[news]] entries")
+        news = tuple(parse_news(n) for n in raw_news)
+        if len({n.name for n in news}) != len(news):
+            raise ValueError("news feed names must be unique")
         return cls(
             scans=scans,
+            news=news,
             filter=parse_filter(criteria, "[filter]"),
             signal_playbook=_text(signals, "playbook"),
             signal_model=_text(signals, "model"),

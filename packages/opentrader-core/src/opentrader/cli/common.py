@@ -68,6 +68,7 @@ from ..tools import BUILTIN_TOOLS, ToolRegistry, ToolSpec
 from ..triggers import (
     AutomationConfig,
 )
+from ..triggers.news import News
 from ..triggers.scans import Scan
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
@@ -522,6 +523,24 @@ def desk_scans(config: AutomationConfig, extra: Extras | None = None) -> list[Sc
     for warning in warnings:
         print(f"warning: {warning}", file=sys.stderr)
     return scans
+
+
+def desk_news(config: AutomationConfig, extra: Extras | None = None) -> list[News]:
+    """The news feeds that run on this strategy, each with its watchlist's symbols added."""
+    from ..triggers.news import with_watchlists
+
+    if not config.news:
+        return []
+    extra = extra if extra is not None else extras()
+
+    def symbols(name: str) -> tuple[str, ...] | None:
+        listed = extra.watchlists.get(name)
+        return None if listed is None else tuple(listed.symbols)
+
+    feeds, warnings = with_watchlists(config.news, symbols)
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    return feeds
 
 
 def team_library() -> TeamLibrary:

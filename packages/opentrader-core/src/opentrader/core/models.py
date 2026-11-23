@@ -280,3 +280,17 @@ class Signal:
     targets: tuple[Decimal, ...] = ()
     author: str | None = None
     raw_text: str = ""
+
+
+@dataclass(frozen=True)
+class NewsItem:
+    """One headline from a news feed: an article, a press release or a filing. Untrusted text,
+    like a signal's: it can start the agent looking, never approve anything."""
+
+    item_id: str  # the feed's own id for it, so the same story is read once
+    headline: str
+    published: datetime
+    symbols: tuple[str, ...] = ()  # the tickers the feed tags it with (empty: none given)
+    summary: str = ""
+    url: str = ""
+    publisher: str = ""  # "Benzinga", "SEC EDGAR", a site's name

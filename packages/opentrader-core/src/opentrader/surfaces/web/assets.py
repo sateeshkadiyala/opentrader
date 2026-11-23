@@ -344,6 +344,8 @@ td button.link { text-align: left; }
   .strat-grid { grid-template-columns: 1fr; }
   .strat-grid .rules { grid-row: auto; } }
 .acts form { margin: 0; }
+.strat-grid > * { min-width: 0; }
+.rules-form select { max-width: 100%; }
 .scans .todo li { flex-wrap: wrap; }
 .scans .acts a { white-space: nowrap; }
 .acts { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; justify-content: flex-end;

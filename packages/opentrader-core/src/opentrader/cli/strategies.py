@@ -158,6 +158,7 @@ def strategy_info(name: str) -> StrategyInfo:
         dict.fromkeys(
             [j.watchlist for j in config.jobs if j.watchlist]
             + [s.watchlist for s in config.scans if s.watchlist]
+            + [n.watchlist for n in config.news if n.watchlist]
         )
     )
     return StrategyInfo(
@@ -177,8 +178,9 @@ def strategy_info(name: str) -> StrategyInfo:
             for src in config.sources
             if not src.filter.empty
         ),
-        config.scans,
-        tuple((n, cls.summary) for n, cls in STRATEGIES.items()),
+        scans=config.scans,
+        news=config.news,
+        rules=tuple((n, cls.summary) for n, cls in STRATEGIES.items()),
     )
 
 

@@ -669,6 +669,31 @@ def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") 
             raise ValueError(str(exc)) from None
         return f"Took out the {scan} scan." if gone else f"There's no {scan} scan."
 
+    def add_news(name: str, form: Mapping[str, str]) -> str:
+        from ..triggers.jobsfile import JobsFileError
+        from ..triggers.jobsfile import add_news as write_news
+        from ..triggers.news import news_from_form
+
+        feed = news_from_form(form)
+        try:
+            write_news(automation_file(name), feed)
+        except JobsFileError as exc:
+            raise ValueError(str(exc)) from None
+        return (
+            f"Added the {feed.name} news feed: {feed.describe()}. Each headline about your "
+            "symbols shows in Signals and goes to the agent to judge."
+        )
+
+    def remove_news(name: str, feed: str) -> str:
+        from ..triggers.jobsfile import JobsFileError
+        from ..triggers.jobsfile import remove_news as drop_news
+
+        try:
+            gone = drop_news(automation_file(name), feed)
+        except JobsFileError as exc:
+            raise ValueError(str(exc)) from None
+        return f"Took out the {feed} news feed." if gone else f"There's no {feed} news feed."
+
     def real_money(name: str) -> RealMoney:
         ref = summary(name)["broker"]
         flag = broker if broker and name == strategy() and broker != ref else ""
@@ -749,6 +774,8 @@ def strategy_panel(broker: str | None, is_hosted: bool, journal_path: str = "") 
         save_filter=None if is_hosted else save_filter,
         add_scan=None if is_hosted else add_scan,
         remove_scan=None if is_hosted else remove_scan,
+        add_news=None if is_hosted else add_news,
+        remove_news=None if is_hosted else remove_news,
         playbook=playbook,
         templates=lambda: list(kits().values()),
         checklist=checklist,

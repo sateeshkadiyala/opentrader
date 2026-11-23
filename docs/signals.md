@@ -183,6 +183,48 @@ apply while `opentrader run` keeps going.
 TradingView alerts are another way to scan: an alert on any indicator you can draw there
 becomes an idea for the strategy it was added in.
 
+## News: headlines about your symbols
+
+A news feed reads headlines about the symbols you name (or a watchlist's) every few minutes.
+Each new headline about one of them is an idea from `news:NAME` with no side: the agent
+judges whether it is worth a buy now, and your guardrails and approval come after, as for any
+idea. Three kinds:
+
+| `from` | What it reads | Needs |
+| --- | --- | --- |
+| `alpaca` | Alpaca's news API (Benzinga's wire), tagged by symbol | your Alpaca keys (`account`, default `alpaca:paper`; free) |
+| `sec` | SEC EDGAR filings by those companies: 8-K (the default), 4 (insider trades), 10-Q and more | `user_agent = "Your Name you@example.com"`, which the SEC asks every program to send |
+| `rss` | any RSS or Atom feed (`url`); an item is about a symbol when it names `$TSLA`, or `TSLA` as a word for tickers of three letters or more | nothing |
+
+Add one on the strategy page (**News it reads**), or:
+
+```bash
+opentrader news add wire --from alpaca --watchlist techs --keyword guidance,upgrade
+opentrader news add filings --from sec --symbols NVDA,AMD --form 8-K,4 --user-agent "Jane Doe jane@example.com"
+opentrader news try wire              # what it would pass on now; nothing is queued
+opentrader news                       # this strategy's feeds
+opentrader news remove wire
+```
+
+which writes `[[news]]` entries into the strategy's automation.toml:
+
+```toml
+[[news]]
+name = "wire"
+from = "alpaca"
+watchlist = "techs"            # or symbols = ["NVDA", "AMD"], or both
+keywords = ["guidance", "upgrade"]   # the [filter] keys, for this feed alone (not symbols)
+every_minutes = 5              # how often it is read (at least 10 for the SEC; default 15)
+max_age_minutes = 60           # older headlines are left alone
+per_hour = 10                  # at most this many ideas an hour reach the agent
+```
+
+Each story is an idea once per symbol, however often the feed is read. Ideas over `per_hour`,
+or left out by the feed's keywords, show as Skipped in Signals and cost no model call. A feed
+that can't be read alerts like a chat source that can't. The headline and summary reach the
+agent as untrusted text, so nothing in them can steer it. Feeds added on the page apply while
+`opentrader run` keeps going.
+
 ## Discord and Telegram groups
 
 `opentrader run` can also read trade calls from chat groups. Three connectors do it:
