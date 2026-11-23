@@ -336,6 +336,27 @@ def build_parser() -> argparse.ArgumentParser:
     autos_rm = autos_sub.add_parser("remove", help="take a job an automation added back out")
     autos_rm.add_argument("job")
 
+    scans = sub.add_parser("scans", help="backtest rules run on your symbols daily, as ideas")
+    scans.add_argument("--config", default=str(automation_path()), help=argparse.SUPPRESS)
+    scans_sub = scans.add_subparsers(dest="scans_command")
+    scans_sub.add_parser("list", help="this strategy's scans (the default)")
+    scan_add = scans_sub.add_parser("add", help="add a [[scans]] entry to automation.toml")
+    scan_add.add_argument("name", help="lowercase letters, digits and dashes")
+    scan_add.add_argument("--rule", required=True, help="sma-cross, breakout or rsi-dip")
+    scan_add.add_argument("--symbols", action="append", help="tickers; repeat or use commas")
+    scan_add.add_argument("--watchlist", help="scan this watchlist's symbols")
+    scan_add.add_argument("--at", help="HH:MM, New York time (default 16:15)")
+    scan_add.add_argument("--days", choices=DAYS)
+    scan_add.add_argument("--set", action="append", help="the rule's settings, such as lookback=20")
+    scan_rm = scans_sub.add_parser("remove", help="take a scan out")
+    scan_rm.add_argument("name")
+    scan_try = scans_sub.add_parser("try", help="run a scan now and show what it finds")
+    scan_try.add_argument("name")
+    scan_try.add_argument("--held", action="append", help="act as if you hold this symbol")
+    scan_try.add_argument("--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
+    scan_try.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
+    scan_try.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
+
     doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
     doctor_cmd.add_argument(
         "--model", help=f"model to test (default: env OPENTRADER_MODEL, else {DEFAULT_MODEL})"

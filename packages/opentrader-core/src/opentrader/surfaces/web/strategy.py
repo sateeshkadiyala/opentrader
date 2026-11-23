@@ -10,7 +10,7 @@ have, or empty, always on paper money. Neither page ever changes the guardrails 
 from __future__ import annotations
 
 from html import escape
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from ...core.paths import MAIN, strategy_names
 from ...governance.live import is_live_ref
@@ -74,6 +74,7 @@ class StrategyPages(AppBase):
         parts.append('<div class="strat-grid">')
         parts.append(self._rules_card(info))
         parts.append(self._filter_card(info))
+        parts.append(self._scans_card(info))
         parts.append(self._where_card(info))
         parts.append(self._test_card(info))
         parts.append("</div>")
@@ -131,7 +132,7 @@ class StrategyPages(AppBase):
             Item(
                 "ideas",
                 "Something to bring ideas: a source or a schedule",
-                bool(info.sources or info.jobs),
+                bool(info.sources or info.jobs or info.scans),
             ),
             Item("notify", "Get alerts somewhere", info.notify > 0, optional=True),
         ]
@@ -270,6 +271,64 @@ a blank limit leaves it to them.</p>{shared}
             f'{body}<p class="muted small">Commas between words. A filter only narrows what '
             "the agent sees: your guardrails still check every order.</p>"
             "<div><button>Save filter</button></div></form></section>"
+        )
+
+    def _scans_card(self, info: StrategyInfo) -> str:
+        """Its [[scans]]: a backtest rule run on symbols after each close, each hit an idea."""
+        panel = self.strategy_pages
+        head = '<h2 id="scans-h">Scans: rules run on your symbols</h2>'
+        rows = []
+        for scan in info.scans:
+            test = "/backtest?" + urlencode(
+                {
+                    "rule": scan.rule,
+                    "symbols": " ".join(scan.symbols),
+                    "settings": " ".join(f"{k}={v:g}" for k, v in scan.settings),
+                }
+            )
+            remove = ""
+            if panel is not None and panel.remove_scan is not None:
+                remove = (
+                    '<form method="post" action="/strategy/scan/remove" class="inline">'
+                    f'<input type="hidden" name="name" value="{escape(scan.name)}">'
+                    f'<button aria-label="Take out the {escape(scan.name)} scan">Take out'
+                    "</button></form>"
+                )
+            rows.append(
+                f"<li><span><strong>{escape(scan.name)}</strong>: {escape(scan.describe())}"
+                f'</span><span class="acts"><a href="{escape(test)}">Test on the past</a>'
+                f"{remove}</span></li>"
+            )
+        listed = (
+            f'<ul class="todo">{"".join(rows)}</ul>'
+            if rows
+            else '<p class="muted">None yet. A scan runs a backtest rule on your symbols after '
+            "each close; when the rule would buy, that's an idea for the agent.</p>"
+        )
+        if panel is None or panel.add_scan is None:
+            return f'<section class="card scans" aria-labelledby="scans-h">{head}{listed}</section>'
+        options = "".join(
+            f'<option value="{escape(n)}">{escape(n)}: {escape(about)}</option>'
+            for n, about in info.rules
+        )
+        lists = "".join(f'<option value="{escape(w)}">' for w in info.watchlists)
+        form = f"""<details{" open" * (not rows)}><summary>Add a scan</summary>
+<form method="post" action="/strategy/scan" class="rules-form">
+<label>Name<input name="name" required maxlength="40" pattern="[a-z0-9][a-z0-9-]*"
+  placeholder="breakouts" autocomplete="off"></label>
+<label>Rule<select name="rule">{options}</select></label>
+<label>Symbols<input name="symbols" maxlength="400" placeholder="AAPL, MSFT, NVDA"
+  autocomplete="off"></label>
+<label>Or a watchlist<input name="watchlist" list="scan-lists" maxlength="40"
+  autocomplete="off"></label><datalist id="scan-lists">{lists}</datalist>
+<div class="pair"><label>At (New York)<input name="at" type="time" value="16:15"></label>
+<label>Settings<input name="settings" maxlength="200" placeholder="lookback=20"
+  autocomplete="off"></label></div>
+<p class="muted small">Runs on market days, on each symbol's daily bars. A hit is an idea:
+your filter, the agent and your approval still come before any order.</p>
+<div><button>Add scan</button></div></form></details>"""
+        return (
+            f'<section class="card scans" aria-labelledby="scans-h">{head}{listed}{form}</section>'
         )
 
     def _where_card(self, info: StrategyInfo) -> str:
@@ -573,6 +632,22 @@ its page. A template never changes your guardrails or keys.</p>
                 said = panel.save_filter(self._here(), form)
             except ValueError as exc:
                 return _back("/strategy", f"Not saved: {exc}.")
+            return _back("/strategy", said)
+        if path == "/strategy/scan":
+            if panel.add_scan is None:
+                return _back("/strategy", "Scans are read-only in this UI.")
+            try:
+                said = panel.add_scan(self._here(), form)
+            except ValueError as exc:
+                return _back("/strategy", f"Not added: {exc}.")
+            return _back("/strategy", said)
+        if path == "/strategy/scan/remove":
+            if panel.remove_scan is None:
+                return _back("/strategy", "Scans are read-only in this UI.")
+            try:
+                said = panel.remove_scan(self._here(), form.get("name", "")[:40])
+            except ValueError as exc:
+                return _back("/strategy", f"Not taken out: {exc}.")
             return _back("/strategy", said)
         if path == "/strategy/account":
             if panel.set_account is None:

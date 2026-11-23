@@ -36,6 +36,8 @@ class StrategyInfo:
     problems: tuple[str, ...] = ()  # files that couldn't be read
     criteria: Any = None  # its [filter], a SignalFilter (None: unread)
     source_filters: tuple[str, ...] = ()  # "discord:main: skip if it mentions yolo"
+    scans: tuple[Any, ...] = ()  # its [[scans]], as Scan
+    rules: tuple[tuple[str, str], ...] = ()  # the rules a scan can run: (name, what it does)
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,9 @@ class StrategyPanel:
     save_rules: Callable[[str, Mapping[str, str]], str] | None = None
     # (strategy, posted form) -> what happened; raises ValueError
     save_filter: Callable[[str, Mapping[str, str]], str] | None = None
+    # (strategy, posted form) -> what happened; raises ValueError
+    add_scan: Callable[[str, Mapping[str, str]], str] | None = None
+    remove_scan: Callable[[str, str], str] | None = None  # (strategy, scan) -> what happened
     playbook: Callable[[str], Any] = lambda name: None  # a Playbook, or None if not installed
     templates: Callable[[], Sequence[Any]] = lambda: ()  # the starter kits, as Kit
     checklist: Callable[[Any], Sequence[Any]] = lambda kit: ()  # a Kit's Items, for this one

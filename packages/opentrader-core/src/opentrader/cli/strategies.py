@@ -133,6 +133,7 @@ def _jobs(name: str) -> AutomationConfig | None:
 
 def strategy_info(name: str) -> StrategyInfo:
     """What the strategy page shows of strategy `name`, from its files."""
+    from ..backtest.strategies import STRATEGIES
     from ..surfaces.strategy_ui import Job, StrategyInfo
     from ..triggers.config import days_words
 
@@ -153,7 +154,12 @@ def strategy_info(name: str) -> StrategyInfo:
         Job(j.name, f"{j.at:%H:%M} New York, {days_words(j.days)}", j.automation or "")
         for j in config.jobs
     )
-    lists = tuple(dict.fromkeys(j.watchlist for j in config.jobs if j.watchlist))
+    lists = tuple(
+        dict.fromkeys(
+            [j.watchlist for j in config.jobs if j.watchlist]
+            + [s.watchlist for s in config.scans if s.watchlist]
+        )
+    )
     return StrategyInfo(
         name,
         info["broker"],
@@ -171,6 +177,8 @@ def strategy_info(name: str) -> StrategyInfo:
             for src in config.sources
             if not src.filter.empty
         ),
+        config.scans,
+        tuple((n, cls.summary) for n, cls in STRATEGIES.items()),
     )
 
 

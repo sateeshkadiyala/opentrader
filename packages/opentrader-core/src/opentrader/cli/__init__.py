@@ -294,6 +294,10 @@ def _main(argv: list[str] | None) -> int:
         return list_watchlists(args.name)
     if args.command == "automations":
         return automations_command(args)
+    if args.command == "scans":
+        from .scans import scans_command
+
+        return scans_command(args)
     if args.command == "doctor":
         return doctor(
             args.model,

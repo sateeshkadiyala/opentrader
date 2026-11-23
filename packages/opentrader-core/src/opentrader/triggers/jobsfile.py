@@ -1,5 +1,5 @@
 """Adding and taking out the `[[jobs]]` entries an automation writes into automation.toml,
-and writing its `[filter]` (the strategy page's criteria form).
+the `[[scans]]` the strategy page adds, and writing its `[filter]` (the criteria form).
 
 The file is yours, so it is edited as text: a new entry is added at the end, and taking one
 out removes only its own lines. Your comments and layout stay. Each change is checked by
@@ -18,8 +18,10 @@ from typing import Any
 
 from .config import AutomationConfig, Job
 from .filters import SignalFilter
+from .scans import Scan
 
 _JOBS = re.compile(r"^[ \t]*\[\[[ \t]*jobs[ \t]*\]\]")
+_SCANS = re.compile(r"^[ \t]*\[\[[ \t]*scans[ \t]*\]\]")
 _HEADER = re.compile(r"^[ \t]*\[")
 _FILLER = re.compile(r"^[ \t]*(#.*)?$")
 _FILTER_NOTE = "# which ideas this strategy looks at (its strategy page writes this)"
@@ -98,6 +100,65 @@ def remove_jobs(path: Path, which: Callable[[Job], bool]) -> list[str]:
         raise JobsFileError(f"couldn't take the jobs out of {path}: edit it by hand")
     _write(path, new)
     return [current.jobs[i].name for i in drop]
+
+
+def add_scan(path: Path, scan: Scan) -> None:
+    """Add `scan` at the end of automation.toml (made if missing). Refuses a name in use."""
+    text = _read(path)
+    current = _parse(text, path)
+    if any(s.name == scan.name for s in current.scans):
+        raise JobsFileError(f"a scan called {scan.name} is already there; pick another name")
+    lines = ["[[scans]]"]
+    for key, value in scan.to_toml().items():
+        if isinstance(value, dict):
+            inner = ", ".join(f"{k} = {_value(v)}" for k, v in value.items())
+            lines.append(f"{key} = {{ {inner} }}")
+        else:
+            lines.append(f"{key} = {_value(value)}")
+    if not text or text.endswith("\n\n"):
+        sep = ""
+    else:
+        sep = "\n" if text.endswith("\n") else "\n\n"
+    new = text + sep + "\n".join(lines) + "\n"
+    after = _parse(new, path, f"adding {scan.name} would make the file unreadable")
+    if list(after.scans) != [*current.scans, scan]:
+        raise JobsFileError(f"couldn't add the scan {scan.name} to {path}: add it by hand")
+    _write(path, new)
+
+
+def remove_scan(path: Path, name: str) -> bool:
+    """Take the scan called `name` out of automation.toml; False when there is none."""
+    if not path.exists():
+        return False
+    text = _read(path)
+    current = _parse(text, path)
+    index = next((i for i, s in enumerate(current.scans) if s.name == name), None)
+    if index is None:
+        return False
+    lines = text.splitlines(keepends=True)
+    starts = [n for n, line in enumerate(lines) if _SCANS.match(line)]
+    if len(starts) != len(current.scans):
+        raise JobsFileError(f"{path} lists its scans in a way opentrader can't edit: remove {name}")
+    start = starts[index]
+    end = next((n for n in range(start + 1, len(lines)) if _HEADER.match(lines[n])), len(lines))
+    while end > start + 1 and _FILLER.match(lines[end - 1]):
+        end -= 1
+    while (
+        end < len(lines) and not lines[end].strip() and (start == 0 or not lines[start - 1].strip())
+    ):
+        end += 1
+    del lines[start:end]
+    new = "".join(lines)
+    new = new.rstrip("\n") + "\n" if new.strip() else ""
+    _parse(new, path, "taking the scan out would make the file unreadable")
+    before = tomllib.loads(text)
+    before["scans"] = [s for n, s in enumerate(before.get("scans", [])) if n != index]
+    if not before["scans"]:
+        del before["scans"]
+    if tomllib.loads(new) != before:  # everything else exactly as it was
+        raise JobsFileError(f"couldn't take the scan out of {path}: edit it by hand")
+    _write(path, new)
+    return True
 
 
 def set_filter(path: Path, criteria: SignalFilter) -> None:

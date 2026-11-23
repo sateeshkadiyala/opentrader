@@ -343,6 +343,9 @@ td button.link { text-align: left; }
 @media (max-width: 900px) {
   .strat-grid { grid-template-columns: 1fr; }
   .strat-grid .rules { grid-row: auto; } }
+.acts form { margin: 0; }
+.scans .todo li { flex-wrap: wrap; }
+.scans .acts a { white-space: nowrap; }
 .acts { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; justify-content: flex-end;
   align-items: center; }
 .story { list-style: none; padding: 0; margin: 16px 0; background: var(--card);

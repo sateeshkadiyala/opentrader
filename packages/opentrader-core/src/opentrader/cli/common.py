@@ -68,6 +68,7 @@ from ..tools import BUILTIN_TOOLS, ToolRegistry, ToolSpec
 from ..triggers import (
     AutomationConfig,
 )
+from ..triggers.scans import Scan
 
 DEFAULT_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_DATA = "yfinance"
@@ -502,6 +503,25 @@ def desk_jobs(config: AutomationConfig, extra: Extras | None = None) -> Automati
             job = replace(job, prompt=f"{job.prompt}\n\n{listed.line()}")
         jobs.append(job)
     return replace(config, jobs=tuple(jobs))
+
+
+def desk_scans(config: AutomationConfig, extra: Extras | None = None) -> list[Scan]:
+    """The scans that run on this strategy, each with its watchlist's symbols added; one whose
+    watchlist isn't on the strategy is skipped with a warning."""
+    from ..triggers.scans import with_watchlists
+
+    if not config.scans:
+        return []
+    extra = extra if extra is not None else extras()
+
+    def symbols(name: str) -> tuple[str, ...] | None:
+        listed = extra.watchlists.get(name)
+        return None if listed is None else tuple(listed.symbols)
+
+    scans, warnings = with_watchlists(config.scans, symbols)
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    return scans
 
 
 def team_library() -> TeamLibrary:

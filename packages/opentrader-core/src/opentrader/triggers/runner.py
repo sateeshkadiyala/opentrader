@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ..core.models import AssetClass, Signal
-from ..core.ports import SignalSource
+from ..core.ports import MarketDataPort, SignalSource
 from ..governance.calendar import MarketCalendar
 from ..governance.tools import GATE_APPROVED
 from ..journal import Journal, scoped
@@ -25,6 +25,7 @@ from ..runtime.engine import Engine, Session, TurnResult
 from .chat import message_signal, parse_call
 from .config import AutomationConfig, Job, Source
 from .filters import SignalFilter
+from .scans import Scan, run_scan
 from .signals import SignalQueue, signal_prompt
 
 SIGNAL_TRIES = 3  # a run that fails (model down, broker unreachable) is retried on later passes
@@ -62,9 +63,19 @@ class Automation:
         on_signal: Callable[[Signal], None] | None = None,
         asset_classes: frozenset[AssetClass] | None = None,
         criteria: Callable[[], SignalFilter] | None = None,
+        data: MarketDataPort | Callable[[], MarketDataPort] | None = None,
+        scans: Sequence[Scan] | Callable[[], Sequence[Scan]] | None = None,
     ) -> None:
         """`asset_classes` are risk.toml's, when known: a signal for any other kind of
-        instrument is still handed to the agent, told that the risk checks refuse it."""
+        instrument is still handed to the agent, told that the risk checks refuse it.
+
+        `scans` are the config's, with their watchlists' symbols added (the run command passes
+        a callable that reads them again when the file changes); `data` is the feed they read
+        daily bars from, or a callable that opens it on the first scan."""
+        self._data = data
+        if scans is None:
+            scans = config.scans
+        self._scans = scans if callable(scans) else (lambda: list(scans))
         self.asset_classes = asset_classes
         # your [filter], read again when the file changes (the run command passes one that does)
         self.criteria = criteria or (lambda: config.filter)
@@ -80,6 +91,7 @@ class Automation:
     def run_once(self) -> list[RunOutcome]:
         """Read the chat groups, handle every waiting signal, then every job that is due now."""
         outcomes = self.read_feeds()
+        outcomes += self.run_scans()
         for signal in self.signals.unhandled():
             origin = f"signal:{signal.signal_id}"
             queued = self._queued(origin)
@@ -159,6 +171,95 @@ class Automation:
                 elif self.on_signal:
                     self.on_signal(signal)
         return failures
+
+    def run_scans(self) -> list[RunOutcome]:
+        """Each scan that is due: its rule on its symbols' daily bars, a signal per hit."""
+        now = self._clock()
+        outcomes = []
+        for scan in self._scans():
+            job = scan.job()
+            if not job.due(now, self._last_scan(scan), self.calendar):
+                continue
+            if not self._may_rescan(scan, job.scheduled_for(now, self.calendar)):
+                continue
+            outcomes.append(self._scan(scan, now))
+        return outcomes
+
+    def _scan(self, scan: Scan, now: datetime) -> RunOutcome:
+        origin = f"scan:{scan.name}"
+        try:
+            data = self._bars_feed()
+            if data is None:
+                raise RuntimeError("no market data to read daily bars from")
+            result = run_scan(scan, data, now, self._held())
+        except Exception as exc:  # one bad scan must not stop the loop
+            failed = _error(exc)
+            self.journal.record("scan_run", {"scan": scan.name, "signals": [], "error": failed})
+            return RunOutcome(origin, (), "", failed)
+        error: str | None = None
+        if not result.looked and result.problems:
+            error = "no symbol could be read: " + "; ".join(result.problems[:5])
+        found = []
+        for signal in result.signals:
+            if self.signals.submit(signal):
+                found.append(signal)
+                if self.on_signal:
+                    self.on_signal(signal)
+        self.journal.record(
+            "scan_run",
+            {
+                "scan": scan.name,
+                "looked": result.looked,
+                "signals": [s.signal_id for s in found],
+                "problems": list(result.problems),
+                "error": error,
+            },
+        )
+        if error:
+            return RunOutcome(origin, (), "", error)
+        hits = ", ".join(
+            f"{s.side.value if s.side else 'idea'} {s.instrument.symbol}" for s in found
+        )
+        answer = (
+            f"{len(found)} new idea{'s' if len(found) != 1 else ''}: {hits}"
+            if found
+            else (f"the {scan.rule} rule fired on none of {result.looked} symbols")
+        )
+        if result.problems:
+            answer += f" ({'; '.join(result.problems[:3])})"
+        return RunOutcome(origin, (), answer)
+
+    def _bars_feed(self) -> MarketDataPort | None:
+        if callable(self._data) and not hasattr(self._data, "bars"):
+            self._data = self._data()  # opened once, on the first scan
+        return self._data  # type: ignore[return-value]
+
+    def _held(self) -> set[str]:
+        """The symbols this strategy holds, as its journal's fills say: a rule's sell is an
+        idea only for those."""
+        from ..journal.results import trade_results
+
+        try:
+            lots = trade_results(self.journal).open_lots
+        except Exception:  # an odd journal must not stop a scan's buys
+            return set()
+        return {lot.symbol for lot in lots if lot.quantity > 0}
+
+    def _last_scan(self, scan: Scan) -> datetime | None:
+        runs = [
+            e
+            for e in self.journal.events(kind="scan_run")
+            if e.payload["scan"] == scan.name and not e.payload.get("error")
+        ]
+        return runs[-1].ts if runs else None
+
+    def _may_rescan(self, scan: Scan, when: datetime | None) -> bool:
+        failed = [
+            e
+            for e in self.journal.events(kind="scan_run", since=when)
+            if e.payload["scan"] == scan.name and e.payload.get("error")
+        ]
+        return len(failed) < SIGNAL_TRIES
 
     def last_run(self, job: Job) -> datetime | None:
         """When the job last ran without failing. A failed run is tried again on later
