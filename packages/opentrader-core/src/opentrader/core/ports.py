@@ -18,6 +18,7 @@ from .models import (
     Bar,
     ChatMessage,
     Instrument,
+    NewsItem,
     Order,
     OrderStatus,
     Position,
@@ -97,6 +98,15 @@ class ReportsSettlements(Protocol):
         """Recent exercises, assignments and expiries as filled orders: the contract's
         closing order carries `broker_payload["option_event"]` (see `builtin.paper`), and
         it and any share order name the contract in `broker_payload["contract"]`."""
+        ...
+
+
+@runtime_checkable
+class NewsPort(Protocol):
+    """Headlines for symbols, as a broker's or data vendor's news API gives them."""
+
+    def news(self, symbols: list[str], since: datetime) -> list[NewsItem]:
+        """Items about any of `symbols` published at or after `since`, oldest first."""
         ...
 
 

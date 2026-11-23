@@ -75,6 +75,7 @@ class StrategyPages(AppBase):
         parts.append(self._rules_card(info))
         parts.append(self._filter_card(info))
         parts.append(self._scans_card(info))
+        parts.append(self._news_card(info))
         parts.append(self._where_card(info))
         parts.append(self._test_card(info))
         parts.append("</div>")
@@ -132,7 +133,7 @@ class StrategyPages(AppBase):
             Item(
                 "ideas",
                 "Something to bring ideas: a source or a schedule",
-                bool(info.sources or info.jobs or info.scans),
+                bool(info.sources or info.jobs or info.scans or info.news),
             ),
             Item("notify", "Get alerts somewhere", info.notify > 0, optional=True),
         ]
@@ -329,6 +330,63 @@ your filter, the agent and your approval still come before any order.</p>
 <div><button>Add scan</button></div></form></details>"""
         return (
             f'<section class="card scans" aria-labelledby="scans-h">{head}{listed}{form}</section>'
+        )
+
+    def _news_card(self, info: StrategyInfo) -> str:
+        """Its [[news]] feeds: headlines about its symbols, each one an idea to judge."""
+        panel = self.strategy_pages
+        head = '<h2 id="news-h">News it reads</h2>'
+        rows = []
+        for feed in info.news:
+            remove = ""
+            if panel is not None and panel.remove_news is not None:
+                remove = (
+                    '<form method="post" action="/strategy/news/remove" class="inline">'
+                    f'<input type="hidden" name="name" value="{escape(feed.name)}">'
+                    f'<button aria-label="Take out the {escape(feed.name)} news feed">Take out'
+                    "</button></form>"
+                )
+            rows.append(
+                f"<li><span><strong>{escape(feed.name)}</strong>: {escape(feed.describe())}"
+                f'</span><span class="acts">{remove}</span></li>'
+            )
+        listed = (
+            f'<ul class="todo">{"".join(rows)}</ul>'
+            if rows
+            else '<p class="muted">None yet. A news feed reads headlines about your symbols; '
+            "the agent judges each one, and you approve any trade.</p>"
+        )
+        if panel is None or panel.add_news is None:
+            return f'<section class="card scans" aria-labelledby="news-h">{head}{listed}</section>'
+        lists = "".join(f'<option value="{escape(w)}">' for w in info.watchlists)
+        forms = "".join(
+            f'<label class="check"><input type="checkbox" name="form_{f}" value="1"'
+            f"{' checked' * (f == '8-K')}> {f}</label>"
+            for f in ("8-K", "4")
+        )
+        form = f"""<details{" open" * (not rows)}><summary>Add a news feed</summary>
+<form method="post" action="/strategy/news" class="rules-form">
+<label>Name<input name="name" required maxlength="40" pattern="[a-z0-9][a-z0-9-]*"
+  placeholder="wire" autocomplete="off"></label>
+<label>From<select name="from"><option value="alpaca">Alpaca news (your Alpaca keys)</option>
+<option value="sec">SEC filings (EDGAR)</option><option value="rss">An RSS or Atom feed</option>
+</select></label>
+<label>Symbols<input name="symbols" maxlength="400" placeholder="AAPL, MSFT, NVDA"
+  autocomplete="off"></label>
+<label>Or a watchlist<input name="watchlist" list="news-lists" maxlength="40"
+  autocomplete="off"></label><datalist id="news-lists">{lists}</datalist>
+<label>Must mention one of (optional)<input name="keywords" maxlength="400"
+  placeholder="guidance, upgrade" autocomplete="off"></label>
+<label>RSS: the feed's address<input name="url" type="url" maxlength="400"
+  placeholder="https://example.com/feed.xml" autocomplete="off"></label>
+<fieldset class="sides"><legend>SEC: forms</legend>{forms}</fieldset>
+<label>SEC: your name and email (the SEC asks for them)<input name="user_agent"
+  maxlength="120" placeholder="Jane Doe jane@example.com" autocomplete="off"></label>
+<p class="muted small">Read every few minutes. Headlines older than an hour are left alone,
+and at most 10 an hour reach the agent; the rest show as Skipped.</p>
+<div><button>Add news feed</button></div></form></details>"""
+        return (
+            f'<section class="card scans" aria-labelledby="news-h">{head}{listed}{form}</section>'
         )
 
     def _where_card(self, info: StrategyInfo) -> str:
@@ -646,6 +704,22 @@ its page. A template never changes your guardrails or keys.</p>
                 return _back("/strategy", "Scans are read-only in this UI.")
             try:
                 said = panel.remove_scan(self._here(), form.get("name", "")[:40])
+            except ValueError as exc:
+                return _back("/strategy", f"Not taken out: {exc}.")
+            return _back("/strategy", said)
+        if path == "/strategy/news":
+            if panel.add_news is None:
+                return _back("/strategy", "News feeds are read-only in this UI.")
+            try:
+                said = panel.add_news(self._here(), form)
+            except ValueError as exc:
+                return _back("/strategy", f"Not added: {exc}.")
+            return _back("/strategy", said)
+        if path == "/strategy/news/remove":
+            if panel.remove_news is None:
+                return _back("/strategy", "News feeds are read-only in this UI.")
+            try:
+                said = panel.remove_news(self._here(), form.get("name", "")[:40])
             except ValueError as exc:
                 return _back("/strategy", f"Not taken out: {exc}.")
             return _back("/strategy", said)

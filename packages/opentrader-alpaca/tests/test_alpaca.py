@@ -813,3 +813,33 @@ def test_settlements_are_read_at_most_every_few_minutes():
         "OPEXP",
         "OPTRD",
     }
+
+
+def test_news_reads_headlines_for_symbols_since_a_time():
+    a, fake = adapter()
+    fake.news = [
+        {
+            "id": 1,
+            "headline": "Old story",
+            "created_at": "2026-11-20T13:00:00Z",
+            "symbols": ["NVDA"],
+            "source": "benzinga",
+        },
+        {
+            "id": 2,
+            "headline": "NVIDIA raises guidance",
+            "summary": "Above estimates.",
+            "url": "https://example.com/2",
+            "created_at": "2026-11-20T15:00:00Z",
+            "symbols": ["NVDA", "AMD"],
+            "source": "benzinga",
+        },
+        {"id": 3, "headline": "Apple", "created_at": "2026-11-20T15:00:00Z", "symbols": ["AAPL"]},
+    ]
+    [item] = a.news(["NVDA", "AMD"], datetime(2026, 11, 20, 14, 0, tzinfo=UTC))
+    assert item.item_id == "alpaca-2" and item.symbols == ("NVDA", "AMD")
+    assert item.headline == "NVIDIA raises guidance" and item.publisher == "Benzinga"
+    request = fake.requests[-1]
+    assert request.url.path == "/v1beta1/news"
+    assert request.url.params["symbols"] == "NVDA,AMD"
+    assert request.url.params["start"] == "2026-11-20T14:00:00Z"

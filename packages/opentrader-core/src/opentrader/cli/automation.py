@@ -46,6 +46,7 @@ from ..triggers import (
 from ..triggers.alerts import Outbox, safe_error
 from ..triggers.config import ALERT_KINDS
 from ..triggers.filters import SignalFilter
+from ..triggers.news import News
 from ..triggers.notify import ChangeTicket, PlaceTicket, drifted
 from ..triggers.scans import Scan
 from ..triggers.signals import signal_instrument
@@ -58,6 +59,7 @@ from .common import (
     _stamp,
     ask_ticket,
     desk_jobs,
+    desk_news,
     desk_scans,
     format_ticket,
     halt_path,
@@ -526,20 +528,54 @@ def fresh_filter(path: Path, first: SignalFilter) -> Callable[[], SignalFilter]:
 def fresh_scans(path: Path, first: list[Scan]) -> Callable[[], list[Scan]]:
     """The scans, read again when automation.toml changes (the strategy page adds them while
     the loop runs). A file that doesn't read keeps the last good list."""
+    return _fresh(path, first, lambda config: desk_scans(config))
+
+
+def fresh_news(path: Path, first: list[News]) -> Callable[[], list[News]]:
+    """The news feeds, read again when automation.toml changes, like the scans."""
+    return _fresh(path, first, lambda config: desk_news(config))
+
+
+def _fresh(path: Path, first: Any, read: Callable[[AutomationConfig], Any]) -> Callable[[], Any]:
     stamp = [_stamp_of(path)]
     last = [first]
 
-    def scans() -> list[Scan]:
+    def current() -> Any:
         now = _stamp_of(path)
         if now != stamp[0]:
             stamp[0] = now
             try:
-                last[0] = desk_scans(AutomationConfig.load(path))
+                last[0] = read(AutomationConfig.load(path))
             except (ValueError, OSError):
                 pass
         return last[0]
 
-    return scans
+    return current
+
+
+def news_reader(broker: str | None) -> Callable[[News, datetime], list[Any]]:
+    """Fetches a feed's latest items: Alpaca's through its connector (opened once, with your
+    saved keys), RSS and the SEC over plain HTTPS."""
+    from ..triggers.news import read_rss, read_sec
+    from .common import _open, connector_registry
+
+    opened: dict[str, Any] = {}
+
+    def read(feed: News, since: datetime) -> list[Any]:
+        if feed.kind == "rss":
+            return read_rss(feed)
+        if feed.kind == "sec":
+            return read_sec(feed)
+        ref = feed.account or (broker if broker and broker.startswith("alpaca:") else "")
+        ref = ref or "alpaca:paper"
+        if ref not in opened:
+            opened[ref] = _open(connector_registry(), ref, {})
+        adapter = opened[ref]
+        if not hasattr(adapter, "news"):
+            raise ValueError(f"{ref} doesn't serve news")
+        return list(adapter.news(list(feed.symbols), since))
+
+    return read
 
 
 def _stamp_of(path: Path) -> tuple[int, int] | None:
@@ -668,6 +704,7 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         return 2
     config = desk_jobs(config)  # skips jobs whose plugin is off, adds their watchlists
     scans = desk_scans(config)  # each with its watchlist's symbols
+    news = desk_news(config)
 
     def daily_bars() -> Any:  # opened on the first scan, which may be added while it runs
         from .results import open_data
@@ -734,6 +771,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         criteria=fresh_filter(path, config.filter),
         data=daily_bars,
         scans=fresh_scans(path, scans),
+        news=fresh_news(path, news),
+        read_news=news_reader(args.broker),
     )
     destinations = open_destinations(config, feeds)
     if destinations is None:
@@ -773,6 +812,8 @@ def _run_automation(args: argparse.Namespace, journal_path: str | None) -> int:
         print(f"reading {len(source.chats)} chat(s) from {source.ref}")
     for scan in scans:
         print(f"scan {scan.name}: {scan.describe()}")
+    for feed in news:
+        print(f"news {feed.name}: {feed.describe()}")
     if approvals is not None:
         how = "with Approve and Decline buttons" if approvals.buttons else "to read"
         print(f"sending tickets to {approvals.ref} {how}")

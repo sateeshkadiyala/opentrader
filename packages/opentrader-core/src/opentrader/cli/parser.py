@@ -357,6 +357,32 @@ def build_parser() -> argparse.ArgumentParser:
     scan_try.add_argument("--data", default=os.environ.get("OPENTRADER_DATA") or None)
     scan_try.add_argument("--data-dir", help="folder of <SYMBOL>.csv files, for --data csv")
 
+    news = sub.add_parser("news", help="news feeds: headlines about your symbols, as ideas")
+    news.add_argument("--config", default=str(automation_path()), help=argparse.SUPPRESS)
+    news_sub = news.add_subparsers(dest="news_command")
+    news_sub.add_parser("list", help="this strategy's news feeds (the default)")
+    news_add = news_sub.add_parser("add", help="add a [[news]] feed to automation.toml")
+    news_add.add_argument("name", help="lowercase letters, digits and dashes")
+    news_add.add_argument(
+        "--from",
+        dest="source",
+        required=True,
+        choices=["alpaca", "rss", "sec"],
+        help="alpaca (your Alpaca keys), rss (--url) or sec (EDGAR filings)",
+    )
+    news_add.add_argument("--symbols", action="append", help="tickers; repeat or use commas")
+    news_add.add_argument("--watchlist", help="read news about this watchlist's symbols")
+    news_add.add_argument("--url", help="rss: the feed's address")
+    news_add.add_argument("--account", help="alpaca: whose keys (default alpaca:paper)")
+    news_add.add_argument("--form", action="append", help="sec: 8-K, 4 and the like")
+    news_add.add_argument("--user-agent", help='sec: "Your Name you@example.com"')
+    news_add.add_argument("--keyword", action="append", help="only headlines mentioning one")
+    news_rm = news_sub.add_parser("remove", help="take a news feed out")
+    news_rm.add_argument("name")
+    news_try = news_sub.add_parser("try", help="read a feed now and show what it finds")
+    news_try.add_argument("name")
+    news_try.add_argument("--broker", default=os.environ.get("OPENTRADER_BROKER") or DEFAULT_BROKER)
+
     doctor_cmd = sub.add_parser("doctor", help="check the model, broker, data and settings")
     doctor_cmd.add_argument(
         "--model", help=f"model to test (default: env OPENTRADER_MODEL, else {DEFAULT_MODEL})"

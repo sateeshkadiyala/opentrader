@@ -37,6 +37,7 @@ class StrategyInfo:
     criteria: Any = None  # its [filter], a SignalFilter (None: unread)
     source_filters: tuple[str, ...] = ()  # "discord:main: skip if it mentions yolo"
     scans: tuple[Any, ...] = ()  # its [[scans]], as Scan
+    news: tuple[Any, ...] = ()  # its [[news]] feeds, as News
     rules: tuple[tuple[str, str], ...] = ()  # the rules a scan can run: (name, what it does)
 
 
@@ -76,6 +77,8 @@ class StrategyPanel:
     # (strategy, posted form) -> what happened; raises ValueError
     add_scan: Callable[[str, Mapping[str, str]], str] | None = None
     remove_scan: Callable[[str, str], str] | None = None  # (strategy, scan) -> what happened
+    add_news: Callable[[str, Mapping[str, str]], str] | None = None  # like add_scan
+    remove_news: Callable[[str, str], str] | None = None
     playbook: Callable[[str], Any] = lambda name: None  # a Playbook, or None if not installed
     templates: Callable[[], Sequence[Any]] = lambda: ()  # the starter kits, as Kit
     checklist: Callable[[Any], Sequence[Any]] = lambda kit: ()  # a Kit's Items, for this one

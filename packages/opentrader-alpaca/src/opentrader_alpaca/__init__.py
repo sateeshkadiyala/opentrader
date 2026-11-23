@@ -56,6 +56,7 @@ from opentrader.core import (
     AssetClass,
     Bar,
     Instrument,
+    NewsItem,
     OptionDetails,
     OptionLeg,
     OptionQuote,
@@ -643,6 +644,40 @@ class AlpacaAdapter:
             if not token:
                 return sorted(bars, key=lambda bar: bar.ts)
             params["page_token"] = token
+
+    def news(self, symbols: list[str], since: datetime) -> list[NewsItem]:
+        """Headlines about `symbols` since `since` from Alpaca's news API (Benzinga's wire),
+        oldest first. Free with any Alpaca account; at most 200 a call."""
+        params: dict[str, Any] = {
+            "symbols": ",".join(symbols),
+            "start": _rfc3339(since),
+            "sort": "asc",
+            "limit": 50,
+            "include_content": "false",
+        }
+        items: list[NewsItem] = []
+        while len(items) < 200:
+            page = self._request(self._data, "GET", "/v1beta1/news", params=params) or {}
+            for row in page.get("news") or []:
+                when = _when(row.get("created_at"))
+                if when is None or not row.get("headline"):
+                    continue
+                items.append(
+                    NewsItem(
+                        f"alpaca-{row.get('id')}",
+                        str(row["headline"]),
+                        when,
+                        tuple(str(s).upper() for s in row.get("symbols") or ()),
+                        str(row.get("summary") or ""),
+                        str(row.get("url") or ""),
+                        str(row.get("source") or "Alpaca news").capitalize(),
+                    )
+                )
+            token = page.get("next_page_token")
+            if not token:
+                break
+            params["page_token"] = token
+        return items
 
     def _crypto_quote(self, instrument: Instrument) -> Quote:
         symbol = instrument.symbol

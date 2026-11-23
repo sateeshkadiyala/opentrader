@@ -513,6 +513,8 @@ class WebApp(
             "/strategy/filter",
             "/strategy/scan",
             "/strategy/scan/remove",
+            "/strategy/news",
+            "/strategy/news/remove",
             "/strategy/archive",
             "/strategy/account",
             "/strategy/live",
