@@ -1,5 +1,13 @@
 # opentrader documentation
 
+opentrader is an open-source agent harness for traders: one AI assistant that works across
+your brokers, market data and signal sources, with a risk engine and an approval ticket
+between the model and your money. It trades on paper until you turn on live trading.
+
+![The web UI: equity and positions, with an order ticket in the chat waiting for Approve](images/home.png)
+
+*A paper account with made-up prices and trades.*
+
 Start with [Getting started](getting-started.md): install, set up, check and make a first
 paper trade.
 

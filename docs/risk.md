@@ -4,7 +4,7 @@
 
 Every proposal runs all of these checks: kill switch, account mode (paper unless live is
 enabled), instrument allow and block lists, market hours, a quote and a limit-price band,
-quote age, the loss at the stop-loss, per-order size, buying power, position size as a share
+quote age, the bid/ask spread, the loss at the stop-loss, per-order size, buying power, position size as a share
 of equity, number of open positions, orders per day, daily loss, and duplicate orders. The
 model has no way to change them. Edit `~/.opentrader/risk.toml` to set your own; anything left out keeps its default:
 

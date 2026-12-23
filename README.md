@@ -92,6 +92,8 @@ flowchart TB
 
 ## Documentation
 
+Also a website: <https://sateeshkadiyala.github.io/opentrader/>.
+
 [Getting started](docs/getting-started.md) · [Brokers](docs/brokers.md) ·
 [Risk limits](docs/risk.md) · [Options and crypto](docs/options-and-crypto.md) ·
 [Playbooks and teams](docs/playbooks-and-teams.md) · [Signals](docs/signals.md) ·
