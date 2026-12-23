@@ -4,6 +4,11 @@ An open-source agent harness for traders: one AI assistant that works across you
 market data, signal sources and charting tools, with a risk engine and an approval ticket
 between the model and your money.
 
+![The web UI: equity and positions, with an order ticket in the chat waiting for Approve](docs/images/home.png)
+
+*A paper account with made-up prices and trades. The agent, on a local model, has proposed a
+trade, and nothing happens until you press Approve.*
+
 - **Ask it anything about your account and the market.** It reads quotes, charts and your
   positions instead of guessing, sizes trades to your risk, and puts stops and targets on
   every buy.
@@ -34,13 +39,43 @@ you> Buy 40 AAPL with a stop at 226 and a target at 245
     BUY 40 AAPL market, about $9,260.00 at 231.5
     Protected by: stop-loss 226 (loses about $220.00), take-profit 245; good until canceled
     Why: Holding above 230 support
-    Risk checks: all 14 passed
+    Risk checks: all 17 passed
   Place this order? [y/N]
 ```
 
 Your paper account starts with $100,000 on the built-in simulator. Connect an
 [Alpaca](https://alpaca.markets) or Interactive Brokers paper account when you're ready (see
 [Brokers](docs/brokers.md)).
+
+## How it works
+
+```mermaid
+flowchart LR
+    You([You, in chat]) --> Agent[AI agent]
+    Signals([Signals and<br/>scheduled jobs]) --> Agent
+    Agent -->|proposes| Risk{Risk checks:<br/>fixed rules, no AI}
+    Risk -->|any fail| Blocked[Blocked,<br/>with the reason]
+    Risk -->|all pass| Ticket[Order ticket]
+    Ticket -->|you approve| Broker[(Your broker)]
+    Ticket -->|you decline| Dropped[Nothing is sent]
+```
+
+Every step is written to a journal, so you can look up why a trade was made. The agent, the
+risk checks and the journal are the core, and you choose what connects to it:
+
+```mermaid
+flowchart TB
+    UI["Terminal and web UI"] --> Core
+    Sources["Signals: TradingView, Telegram, Discord"] --> Core
+    Core["<b>opentrader core</b><br/>agent, risk checks, approvals, journal"]
+    Core --> Models["Models: Claude, OpenAI, Ollama"]
+    Core --> Data["Market data: Yahoo Finance or your broker"]
+    Core --> Brokers["Brokers: paper, Alpaca, Interactive Brokers, Schwab"]
+```
+
+| Signals wait for your approval | Charts show your cost, stops and targets |
+| --- | --- |
+| ![A trade idea turned into an order ticket](docs/images/signals.png) | ![A price chart with stop and target lines](docs/images/chart.png) |
 
 ## How it protects your money
 
