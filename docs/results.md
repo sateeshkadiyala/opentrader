@@ -43,7 +43,8 @@ opentrader backtest sma-cross SPY --set fast=10 --set slow=30 --playbook swing -
 
 Built in: `sma-cross` (moving average crossover), `breakout` (close above the 20-day high)
 and `rsi-dip` (oversold dips above the 200-day average). Each sets its stop from the
-average true range.
+average true range. `--end`, `--equity`, `--slippage-bps` and `--fee` (per order) change the
+test's last day, starting money and costs.
 
 `signals` replays the calls your journal received from TradingView, Telegram, Discord or by
 hand, so you can see how following a group would have gone:

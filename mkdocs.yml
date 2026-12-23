@@ -1,5 +1,6 @@
 # The docs site, built from docs/ (the same pages GitHub shows).
-# Preview: uv run --group docs mkdocs serve    Publish: see RELEASING.md
+# Preview: uv run --group docs mkdocs serve
+# Published by .github/workflows/docs.yml on each push to main; see RELEASING.md
 site_name: opentrader
 site_description: An agent harness for retail traders, paper first.
 site_url: https://sateeshkadiyala.github.io/opentrader/

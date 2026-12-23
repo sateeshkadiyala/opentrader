@@ -91,7 +91,7 @@ proposal runs the risk checks first, and if they pass you get a ticket to approv
     BUY 40 AAPL market, about $9,260.00 at 231.5
     Protected by: stop-loss 226 (loses about $220.00), take-profit 245; good until canceled
     Why: Holding above 230 support
-    Risk checks: all 14 passed
+    Risk checks: all 17 passed
   Place this order? [y/N]
 ```
 

@@ -14,6 +14,7 @@ published for operators; `opentrader-evals` is not published.
    `pypi`.
 2. On GitHub, under Settings → Environments, create an environment named `pypi`. Adding
    yourself as a required reviewer makes every release wait for your click.
+3. On GitHub, under Settings → Pages, set Source to "GitHub Actions", for the docs site.
 
 ## Each release
 
@@ -26,17 +27,11 @@ published for operators; `opentrader-evals` is not published.
 
 ## The docs site
 
-The pages in `docs/` are also a website, built with MkDocs (`mkdocs.yml`). Preview it with
-`uv run --group docs mkdocs serve`, then open http://127.0.0.1:8000. The build is strict,
-so a broken link or heading fails it.
+The pages in `docs/` are also a website, https://sateeshkadiyala.github.io/opentrader/, built
+with MkDocs (`mkdocs.yml`) and hosted on GitHub Pages. Preview it with
+`uv run --group docs mkdocs serve`, then open http://127.0.0.1:8000.
 
-To publish it, from an up-to-date main:
-
-1. `uv run --group docs mkdocs gh-deploy` builds the site and pushes it to the `gh-pages`
-   branch.
-2. The first time only: on GitHub, under Settings → Pages, set Source to "Deploy from a
-   branch", with branch `gh-pages` and folder `/ (root)`. The site then appears at
-   https://sateeshkadiyala.github.io/opentrader/.
-
-Run step 1 again whenever the docs change. GitHub copies the branch onto the site with its
-own Actions job, so a publish waits while Actions can't run on the account.
+The docs workflow (`.github/workflows/docs.yml`) publishes it whenever a change to the docs
+reaches main, so it follows main rather than the latest release. On a pull request it only
+builds the site and checks the links: the build is strict, so a broken link or heading fails
+it. To publish again without a change, open Actions → docs and press Run workflow.

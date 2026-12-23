@@ -17,7 +17,7 @@ my AAPL". To look at a chain yourself:
 
 ```shell
 opentrader options AAPL                      # the nearest expiry, 8 strikes a side
-opentrader options AAPL --expiry 2026-12-18 --right put --strikes 12
+opentrader options AAPL --expiry 2027-01-15 --right put --strikes 12
 ```
 
 Contracts are named by OCC symbol, such as `AAPL261120C00190000` (AAPL, Nov 20 2026, call,
