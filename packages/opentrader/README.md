@@ -5,7 +5,7 @@ market data, signal sources and charting tools, with a risk engine and approval 
 the model and your money. Paper trading by default.
 
 ```shell
-uv tool install opentrader      # or: pipx install opentrader
+uv tool install --python 3.12 opentrader   # or: pipx install --python 3.12 opentrader
 opentrader doctor --skip-model
 opentrader chat --model ollama:qwen3:8b
 ```
@@ -14,4 +14,6 @@ This package installs opentrader with every connector: Alpaca, Interactive Broke
 Schwab, Yahoo Finance, Telegram, Discord and Slack. For the core alone, install
 `opentrader-core`.
 
-Documentation: https://github.com/sateeshkadiyala/opentrader
+Documentation: https://sateeshkadiyala.github.io/opentrader/
+
+Source: https://github.com/sateeshkadiyala/opentrader

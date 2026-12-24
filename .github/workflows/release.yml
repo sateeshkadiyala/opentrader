@@ -1,7 +1,7 @@
 name: release
 
 # Push a tag such as v0.1.0 to publish every package at that version to PyPI. Publishing uses
-# PyPI trusted publishing (no API token); RELEASING.md has the one-time setup.
+# PyPI trusted publishing (no API token), except the first release; see RELEASING.md.
 on:
   push:
     tags: ["v*"]
@@ -53,3 +53,8 @@ jobs:
           name: dist
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # Only set for the first release, which has to create the projects. With no such
+          # secret this is empty, and the action uses trusted publishing.
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true  # a rerun after a partial upload carries on where it stopped

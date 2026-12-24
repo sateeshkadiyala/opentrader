@@ -25,7 +25,7 @@ on for one account, and even then every live order needs your explicit confirmat
 ## Quick start
 
 ```shell
-uv tool install opentrader      # or: pipx install opentrader
+uv tool install --python 3.12 opentrader   # or: pipx install --python 3.12 opentrader
 opentrader setup                # pick a model and check everything, a few minutes
 opentrader chat                 # or: opentrader ui, for the browser
 ```

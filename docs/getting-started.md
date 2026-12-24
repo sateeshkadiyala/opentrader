@@ -3,10 +3,11 @@
 ## Install
 
 ```shell
-uv tool install opentrader          # or: pipx install opentrader
+uv tool install --python 3.12 opentrader   # or: pipx install --python 3.12 opentrader
 ```
 
-That installs opentrader with every connector. From a clone of this repository, `uv sync`
+That installs opentrader with every connector. It needs Python 3.11 or newer; uv downloads 3.12
+if you don't have it. From a clone of this repository, `uv sync`
 installs the same, and every command runs as `uv run opentrader ...`.
 
 ## Set up
