@@ -54,6 +54,7 @@ from typing import Any
 
 import yaml
 
+from ..core.paths import replace_file
 from .extras import SUFFIX as EXTRA_KINDS
 from .extras import Extras
 from .loader import (
@@ -965,7 +966,7 @@ def _write_manifest(home: Path, manifest: dict[str, dict[str, Any]]) -> None:
     home.mkdir(parents=True, exist_ok=True)
     tmp = home / (MANIFEST + ".tmp")
     tmp.write_text("\n".join(lines), encoding="utf-8")
-    tmp.replace(home / MANIFEST)
+    replace_file(tmp, home / MANIFEST)
 
 
 def _toml_str(text: str) -> str:

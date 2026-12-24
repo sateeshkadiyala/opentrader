@@ -18,6 +18,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import time
 from pathlib import Path
 
 # File modes such as 0600 mean something on Linux and macOS. Windows has none: a file in the
@@ -106,3 +107,25 @@ def open_no_follow(path: str | os.PathLike[str]) -> int:
     if not nofollow and os.path.islink(path):
         raise OSError(errno.ELOOP, "a link, not a file", str(path))
     return os.open(path, os.O_RDONLY | nofollow)
+
+
+# Seconds replace_file keeps trying. Zero off Windows, where a replace never waits on readers.
+REPLACE_WAIT = 2.0 if os.name == "nt" else 0.0
+
+
+def replace_file(tmp: str | os.PathLike[str], path: str | os.PathLike[str]) -> None:
+    """`os.replace(tmp, path)`: put a finished file in place in one step. Windows refuses with
+    "Access is denied" while anything else (another thread, the UI, a virus scanner) has `path`
+    open or is replacing it, which lasts a moment, so there it is tried again until
+    REPLACE_WAIT is up. A path that really can't be written still raises PermissionError."""
+    deadline = time.monotonic() + REPLACE_WAIT
+    pause = 0.001
+    while True:
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(pause)
+        pause = min(pause * 2, 0.05)

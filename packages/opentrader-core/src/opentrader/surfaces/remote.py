@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from ..core.paths import open_no_follow
+from ..core.paths import open_no_follow, replace_file
 
 LOGIN_FILE = "ui-login.json"
 SESSIONS_FILE = "ui-sessions.json"
@@ -252,7 +252,7 @@ def write_private(path: Path, data: Any) -> None:
             json.dump(data, fh, indent=1)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
 

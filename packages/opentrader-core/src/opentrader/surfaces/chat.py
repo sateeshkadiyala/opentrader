@@ -25,6 +25,7 @@ from typing import Any
 
 from ..core.models import OrderIntent, Side
 from ..core.options import underlying_of
+from ..core.paths import replace_file
 from ..core.spreads import analyze, describe_intent, describe_legs, limit_words
 from ..governance import GATE_APPROVED, Review, StandingRule, Ticket, sync_note
 from ..models.gateway import ToolCall
@@ -291,7 +292,7 @@ class ChatStore:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, default=str)
-            os.replace(tmp, path)
+            replace_file(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
