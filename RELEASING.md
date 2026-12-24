@@ -6,15 +6,27 @@ published for operators; `opentrader-evals` is not published.
 
 ## One-time setup
 
-1. On PyPI, under Your account → Publishing, add a pending trusted publisher for each of
-   these projects: `opentrader`, `opentrader-core`, `opentrader-alpaca`,
-   `opentrader-discord`, `opentrader-hosted`, `opentrader-ibkr`, `opentrader-schwab`,
-   `opentrader-slack`, `opentrader-telegram` and `opentrader-yfinance`. For each one, give
-   owner `sateeshkadiyala`, repository `opentrader`, workflow `release.yml` and environment
-   `pypi`.
-2. On GitHub, under Settings → Environments, create an environment named `pypi`. Adding
-   yourself as a required reviewer makes every release wait for your click.
-3. On GitHub, under Settings → Pages, set Source to "GitHub Actions", for the docs site.
+1. On GitHub, under Settings → Environments, create an environment named `pypi`, with
+   yourself as a required reviewer, so every release waits for your click.
+2. On GitHub, under Settings → Pages, set Source to "GitHub Actions", for the docs site.
+
+## The first release
+
+Later releases use PyPI trusted publishing, with no token. The first can't: PyPI accepts only
+one pending publisher for a given repository, workflow and environment, and there are ten
+projects to create. So the first release uses a token once:
+
+1. On PyPI, under Account settings → API tokens, create a token with the scope "Entire
+   account". Save it on GitHub as a secret named `PYPI_API_TOKEN` **in the `pypi`
+   environment**, not as a repository secret, so only an approved release can read it.
+2. Push the tag, as below, and approve the release when it asks.
+3. Straight after, delete the token on PyPI and the secret on GitHub.
+4. In each project's settings on PyPI, under Publishing, add a trusted publisher: owner
+   `sateeshkadiyala`, repository `opentrader`, workflow `release.yml`, environment `pypi`. The
+   projects are `opentrader`, `opentrader-core`, `opentrader-alpaca`, `opentrader-discord`,
+   `opentrader-hosted`, `opentrader-ibkr`, `opentrader-schwab`, `opentrader-slack`,
+   `opentrader-telegram` and `opentrader-yfinance`. The release run's summary links to each
+   form (enter the environment yourself).
 
 ## Each release
 

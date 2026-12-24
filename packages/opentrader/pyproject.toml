@@ -20,6 +20,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/sateeshkadiyala/opentrader"
+Documentation = "https://sateeshkadiyala.github.io/opentrader/"
 
 # Declared here as well as in opentrader-core: `uv tool install` and `pipx install` only put
 # the installed package's own commands on the PATH.
