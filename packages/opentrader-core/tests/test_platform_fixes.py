@@ -118,6 +118,34 @@ def test_desk_writes_dont_collide_or_undo_each_other(isolated_home):
     assert read_desk(isolated_home).plugins == {"paper", "starter"}
 
 
+def test_a_replace_windows_refuses_for_a_moment_is_tried_again(tmp_path, monkeypatch):
+    """Windows says "Access is denied" while another thread or program has the file open."""
+    from opentrader.core import paths
+
+    real, refusals = os.replace, [3]
+
+    def busy(src, dst):
+        if refusals[0]:
+            refusals[0] -= 1
+            raise PermissionError(13, "Access is denied")
+        real(src, dst)
+
+    monkeypatch.setattr(paths.os, "replace", busy)
+    tmp, target = tmp_path / "new", tmp_path / "saved"
+    tmp.write_text("new")
+    target.write_text("old")
+    monkeypatch.setattr(paths, "REPLACE_WAIT", 5.0)
+    paths.replace_file(tmp, target)
+    assert target.read_text() == "new" and not tmp.exists()
+
+    tmp.write_text("newer")
+    refusals[0] = 10**9  # a file that really can't be written: the error comes through
+    monkeypatch.setattr(paths, "REPLACE_WAIT", 0.02)
+    with pytest.raises(PermissionError):
+        paths.replace_file(tmp, target)
+    assert target.read_text() == "new"
+
+
 def test_two_processes_switching_plugins_dont_undo_each_other(isolated_home, tmp_path):
     """The CLI and the web UI are separate processes: the desk lock holds across them."""
     import subprocess

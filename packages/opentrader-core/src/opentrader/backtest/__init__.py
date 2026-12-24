@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import csv
 import json
-import os
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.models import Bar, Instrument, Side, Signal, Timeframe
+from ..core.paths import replace_file
 from ..core.ports import MarketDataPort
 from ..governance.risk import RiskLimits
 from ..journal.sqlite import Journal
@@ -317,7 +317,7 @@ class BacktestStore:
         data["saved"] = datetime.now(UTC).isoformat()
         tmp = self.folder / f".{run_id}.tmp"
         tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, self.folder / f"{run_id}.json")
+        replace_file(tmp, self.folder / f"{run_id}.json")
         for old in self.list()[self.keep :]:
             (self.folder / f"{old.run_id}.json").unlink(missing_ok=True)
         return run_id

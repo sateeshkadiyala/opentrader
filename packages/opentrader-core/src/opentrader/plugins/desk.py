@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
+from ..core.paths import replace_file
 from ..playbooks.extras import SUFFIX as FILE_KINDS
 from .host import (
     SHIPPED_DIR,
@@ -150,7 +151,7 @@ def write_desk(home: Path, desk: DeskFile, installed: Iterable[str]) -> Path:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(body)
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

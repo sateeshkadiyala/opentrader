@@ -32,7 +32,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..core.paths import MODES_APPLY, home, open_no_follow
+from ..core.paths import MODES_APPLY, home, open_no_follow, replace_file
 from .credentials import KeychainUnavailableError
 
 SECRETS_ENV = "OPENTRADER_SECRETS"  # file, keyring, or auto (unset)
@@ -209,7 +209,7 @@ class FileSecrets:
                 json.dump(out, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
+            replace_file(tmp, self.path)
         finally:
             Path(tmp).unlink(missing_ok=True)
 

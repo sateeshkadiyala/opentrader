@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.models import AssetClass
+from ..core.paths import replace_file
 from .reviewer import Reviewer
 from .risk import REVIEWER_KEYS, RiskLimits
 
@@ -341,7 +342,7 @@ def _write_atomic(path: Path, text: str, prefix: str = ".risk-") -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

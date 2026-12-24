@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from ...core.paths import open_no_follow
+from ...core.paths import open_no_follow, replace_file
 from .app import WebApp
 from .common import MAX_FORM, Response
 from .html import _page
@@ -50,7 +50,7 @@ def login_key(path: Path, new: bool = False) -> tuple[str, str]:
             fh.flush()
             os.fsync(fh.fileno())
         if new or why:
-            os.replace(tmp, path)  # rotate, or replace a file that can't be used
+            replace_file(tmp, path)  # rotate, or replace a file that can't be used
         else:
             try:
                 os.link(tmp, path)  # never over a key another UI just wrote
@@ -58,7 +58,7 @@ def login_key(path: Path, new: bool = False) -> tuple[str, str]:
                 theirs, _ = _read_key(path)
                 if theirs:
                     return theirs, ""
-                os.replace(tmp, path)
+                replace_file(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
     return key, (why or "made a login key") + f", saved in {path}"

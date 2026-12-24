@@ -84,6 +84,7 @@ from ..core.models import (
     TimeInForce,
 )
 from ..core.options import SETTLEMENT_SOURCES, multiplier, resolve_instrument
+from ..core.paths import replace_file
 from ..core.ports import MarketDataPort, Port
 from ..core.serialize import fill_from_json, order_from_json
 from ..core.spreads import analyze, collateral, leg_touch, net_natural, pair_shorts
@@ -933,7 +934,7 @@ class PaperBroker:
         tmp = self._path.with_name(f".{self._path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             tmp.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
-            tmp.replace(self._path)
+            replace_file(tmp, self._path)
         finally:
             tmp.unlink(missing_ok=True)
         self._stamp = _stamp(self._path)

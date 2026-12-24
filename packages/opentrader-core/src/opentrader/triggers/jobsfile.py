@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..core.paths import replace_file
 from .config import AutomationConfig, Job
 from .filters import SignalFilter
 from .news import News
@@ -289,7 +290,7 @@ def _write(path: Path, text: str) -> None:
             fh.write(text)
         if path.exists():
             os.chmod(tmp, path.stat().st_mode & 0o777)
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
